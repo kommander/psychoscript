@@ -4,14 +4,18 @@
 /// Handles lookahead (`(?=...)`, `(?!...)`), fixed-width and bounded variable-width lookbehind
 /// (`(?<=...)`, `(?<!...)`), and backreferences (`\1`..`\9`, `\k<name>`) with `-i` Unicode/ASCII
 /// case-insensitivity, inline flags, captures, anchors, word boundaries, lazy/possessive
-/// quantifiers, and UTF-8 scalar semantics under a hard step budget (`1_000_000` VM steps).
+/// quantifiers, and UTF-8 scalar semantics under a hard step budget shared by a whole search call.
 namespace regex;
 
-/// Raised when a backtracking `-P` match exceeds `PCRE_STEP_BUDGET` choice steps at one start offset.
+/// Raised when a backtracking `-P` search exceeds `PCRE_STEP_BUDGET` choice steps.
 copy struct MatchLimitExceeded {}
 
-/// Maximum backtracking choice steps permitted per start-offset attempt (matching PCRE2's 10,000,000 `match_limit`).
-priv const PCRE_STEP_BUDGET: u64 = 10_000_000;
+/// Maximum backtracking choice steps permitted across ALL start offsets of one search call.
+///
+/// The budget is charged cumulatively by `pcre_search_into_scratch`, not reset per candidate
+/// start offset, so a ReDoS pattern that fails cheaply at every offset still aborts quickly
+/// (2,000,000 steps is <20ms) while every legitimate pattern stays far below it.
+priv const PCRE_STEP_BUDGET: u64 = 2_000_000;
 
 /// Maximum explicit `{m,n}` quantifier bound in PCRE2 (`65535`).
 priv const PCRE_MAX_REPEAT: u64 = 65_535;
@@ -2763,6 +2767,47 @@ fn PcreMatcher.captures_at(m: PcreMatcher, hay: [u8], at: u64) -> Option<Vec<Opt
     Option.Some(move out)
 }
 
+/// Leftmost-first captures of `m` in `hay` at or after byte `at`, failing explicitly when the
+/// backtracking search exceeds `PCRE_STEP_BUDGET`.
+///
+/// `captures_at` answers `Option.None` both for "no match" and for "budget exhausted"; the
+/// fallible form keeps them distinct so `RegExp.prototype.exec` can throw `RangeError` instead
+/// of silently reporting no match.
+fn PcreMatcher.try_captures_at(m: PcreMatcher, hay: [u8], at: u64) -> Option<Vec<Option<Span>>> fails { MatchLimitExceeded } {
+    if at > hay.len { return Option.None };
+    if m.anchored && at > 0 { return Option.None };
+    if hay.len < m.plan.min_line_bytes { return Option.None };
+    let groups: u64 = m.captures + 1;
+    if m.is_linear {
+        let (lo, hi): (u64, u64) = pcre_search_linear(m, hay, at);
+        if lo == PCRE_UNSET { return Option.None };
+        let out: Vec<Option<Span>> = Vec.with_capacity(groups);
+        out.push(Option.Some(Span { lo, hi }));
+        for _g: u64 in 1..groups { out.push(Option.None); };
+        return Option.Some(move out)
+    };
+    let sc: PcreScratch = m.scratch();
+    if !pcre_search_into_scratch(m, hay, at, mut sc) {
+        if pcre_did_exceed_budget(sc) { fail MatchLimitExceeded {} };
+        return Option.None
+    };
+    let out: Vec<Option<Span>> = Vec.with_capacity(groups);
+    for g: u64 in 0..groups {
+        if g <= m.active_captures {
+            let lo: u64 = sc.caps[g * 2];
+            let hi: u64 = sc.caps[g * 2 + 1];
+            if lo != PCRE_UNSET && hi != PCRE_UNSET {
+                out.push(Option.Some(Span { lo, hi }));
+            } else {
+                out.push(Option.None);
+            };
+        } else {
+            out.push(Option.None);
+        };
+    };
+    Option.Some(move out)
+}
+
 /// Reset capture and loop slots to `PCRE_UNSET` after an attempt that wrote without trailing.
 @inline
 priv fn pcre_reset_slots(mut sc: PcreScratch) {
@@ -2896,8 +2941,8 @@ fn PcreMatcher.try_count_all(
 }
 
 /// Search `hay` from `at` for the first match, writing capture offsets into `sc.caps`.
-/// Resets `steps = 0` per candidate start offset `pos` (matching PCRE2's per-attempt `match_limit`)
-/// and sets `sc.budget_hit = true` whenever `PCRE_STEP_BUDGET` is exceeded.
+/// `steps` accumulates across every candidate start offset (a whole-search `match_limit`, not a
+/// per-attempt reset) and `sc.budget_hit = true` whenever `PCRE_STEP_BUDGET` is exceeded.
 priv fn pcre_search_into_scratch(m: PcreMatcher, hay: [u8], at: u64, mut sc: PcreScratch) -> bool {
     sc.search_start = at;
     sc.budget_hit = false;
@@ -2909,11 +2954,11 @@ priv fn pcre_search_into_scratch(m: PcreMatcher, hay: [u8], at: u64, mut sc: Pcr
     let start_floor: u64 = if at > m.plan.min_behind_bytes { at } else { m.plan.min_behind_bytes };
     if start_floor > hay.len { return false };
     let pos: u64 = align_utf8_ceil(hay, start_floor);
+    let steps: u64 = 0;
     if m.anchored {
         if pos > 0 || hay.len < m.plan.min_match_bytes { return false };
         if pos < hay.len && !m.plan.start_mask.allows(hay[pos]) { return false };
         if !pcre_pos_masks_ok(m.plan.pos_masks, hay, 0) { return false };
-        let steps: u64 = 0;
         let out: ExecOutcome = pcre_run_sub_scratch(m, hay, 0u32, 0, 0, PCRE_NO_TARGET, mut sc, mut steps, 0);
         if out is .BudgetExceeded {
             sc.trail.clear();
@@ -2927,7 +2972,6 @@ priv fn pcre_search_into_scratch(m: PcreMatcher, hay: [u8], at: u64, mut sc: Pcr
         if pos != at || hay.len - pos < m.plan.min_match_bytes { return false };
         if pos < hay.len && !m.plan.start_mask.allows(hay[pos]) { return false };
         if !pcre_pos_masks_ok(m.plan.pos_masks, hay, pos) { return false };
-        let steps: u64 = 0;
         let out: ExecOutcome = pcre_run_sub_scratch(m, hay, 0u32, pos, pos, PCRE_NO_TARGET, mut sc, mut steps, 0);
         if out is .BudgetExceeded {
             sc.trail.clear();
@@ -2975,7 +3019,6 @@ priv fn pcre_search_into_scratch(m: PcreMatcher, hay: [u8], at: u64, mut sc: Pcr
             };
         };
         if quick_ok {
-            let steps: u64 = 0;
             let out: ExecOutcome = pcre_run_sub_scratch(
                 m, hay, skip_pc, pos + skip_b, pos, PCRE_NO_TARGET, mut sc, mut steps, 0,
             );
@@ -2991,6 +3034,12 @@ priv fn pcre_search_into_scratch(m: PcreMatcher, hay: [u8], at: u64, mut sc: Pcr
             };
             sc.trail.clear();
             if has_state { pcre_reset_slots(mut sc); };
+            // A failed attempt near the shared budget aborts here instead of retrying every
+            // remaining offset, because the next attempt would start already over the limit.
+            if steps >= PCRE_STEP_BUDGET {
+                sc.budget_hit = true;
+                return false
+            };
         };
         if pos >= hay.len { return false };
         pos = pcre_step_utf8(hay, pos);

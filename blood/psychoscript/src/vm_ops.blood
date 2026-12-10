@@ -348,7 +348,9 @@ fn ops_index_read(mut vm: Vm, id: u32, idx: u64) -> Option<Slot> {
         let view: Option<TypedViewObj> = ops_typed_view(vm, id)
         if view is .Some(v) {
             if idx >= v.elem_len { return .None }
-            let got: Option<Slot> = bi_typed_get_elem(vm, id, idx)
+            // The allocating reader, because BigInt64Array and BigUint64Array elements are BigInts:
+            // the immutable reader refuses those kinds, which made every element read undefined.
+            let got: Option<Slot> = bi_typed_get_elem_mut(mut vm, id, idx)
             if got is .Some(x) { return .Some(x) }
             return .Some(SLOT_UNDEF)
         }
@@ -986,6 +988,16 @@ fn ops_add(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { PsHostAbi, std.
         if sy is .None { return .None }
         let ia: u32 = if sx is .Some(v) { v } else { ATOM_EMPTY }
         let ib: u32 = if sy is .Some(v) { v } else { ATOM_EMPTY }
+        // Fail closed before allocating: a concatenation whose result would already exceed the
+        // heap budget is a memory-limit failure, not a transient allocation the meter catches later.
+        if vm.limits.has_max_heap_bytes {
+            let la: u64 = str_len_utf16(vm.strs, ia)
+            let lb: u64 = str_len_utf16(vm.strs, ib)
+            if la + lb > vm.limits.max_heap_bytes {
+                vm_set_heap_fatal(mut vm)
+                return .None
+            }
+        }
         return .Some(val_str(str_concat(mut vm.strs, ia, ib)))
     }
     let na: Option<Slot> = ops_to_numeric(mut vm, x)
@@ -1250,7 +1262,8 @@ fn ops_set_exotic(mut vm: Vm, id: u32, kind: u8, recv: Slot, key: u32, is_sym: b
             if want_opt is .None { return OPS_SET_BAD }
             let want: u64 = if want_opt is .Some(x) { x } else { 0u64 }
             let len: u64 = ops_arr_len(vm, id)
-            if want > len && (vm.heap.objs[id.to_u64()].flags & OBJ_SEALED) != 0u8 {
+            // Growing an array adds indices, which a sealed or merely non-extensible array refuses.
+            if want > len && (vm.heap.objs[id.to_u64()].flags & (OBJ_SEALED | OBJ_NON_EXTENSIBLE)) != 0u8 {
                 ops_throw_readonly(mut vm, key, is_sym)
                 return OPS_SET_BAD
             }
@@ -1277,7 +1290,9 @@ fn ops_set_exotic(mut vm: Vm, id: u32, kind: u8, recv: Slot, key: u32, is_sym: b
                 }
                 let idx: u64 = x.to_u64()
                 let len: u64 = ops_arr_len(vm, id)
-                if idx >= len && (vm.heap.objs[id.to_u64()].flags & OBJ_SEALED) != 0u8 {
+                // Appending past the current length is a new index: sealed and non-extensible both
+                // refuse it, with the strict-mode TypeError `ops_throw_readonly` raises.
+                if idx >= len && (vm.heap.objs[id.to_u64()].flags & (OBJ_SEALED | OBJ_NON_EXTENSIBLE)) != 0u8 {
                     ops_throw_readonly(mut vm, key, is_sym)
                     return OPS_SET_BAD
                 }
@@ -1297,15 +1312,35 @@ fn ops_set_exotic(mut vm: Vm, id: u32, kind: u8, recv: Slot, key: u32, is_sym: b
     }
     if kind == KIND_ARGUMENTS {
         if !is_sym {
+            // An arguments object is an ordinary exotic object as far as integrity levels go: a
+            // frozen one refuses every write, and a sealed or non-extensible one refuses new indices.
+            let flags: u8 = vm.heap.objs[id.to_u64()].flags
             if key == ATOM_LENGTH {
+                if (flags & OBJ_FROZEN) != 0u8 {
+                    ops_throw_readonly(mut vm, key, is_sym)
+                    return OPS_SET_BAD
+                }
+                let len: u64 = ops_args_len(vm, id)
                 let want_opt: Option<u64> = ops_array_len_value(mut vm, val)
                 if want_opt is .None { return OPS_SET_BAD }
                 let want: u64 = if want_opt is .Some(x) { x } else { 0u64 }
+                if want > len && (flags & (OBJ_SEALED | OBJ_NON_EXTENSIBLE)) != 0u8 {
+                    ops_throw_readonly(mut vm, key, is_sym)
+                    return OPS_SET_BAD
+                }
                 if !ops_dense_set_len(mut vm, id, want) { return OPS_SET_BAD }
                 return OPS_SET_OK
             }
             let at: Option<u32> = str_parse_array_index(vm.strs, key)
             if at is .Some(x) {
+                if (flags & OBJ_FROZEN) != 0u8 {
+                    ops_throw_readonly(mut vm, key, is_sym)
+                    return OPS_SET_BAD
+                }
+                if x.to_u64() >= ops_args_len(vm, id) && (flags & (OBJ_SEALED | OBJ_NON_EXTENSIBLE)) != 0u8 {
+                    ops_throw_readonly(mut vm, key, is_sym)
+                    return OPS_SET_BAD
+                }
                 if val_is_obj(val) {
                     if ops_check_cycle(mut vm, recv, val, "Object assignment result") { return OPS_SET_BAD }
                 }
@@ -1549,6 +1584,19 @@ fn ops_del_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool) -> Option<bool> {
                         return .None
                     }
                     return .Some(true)
+                }
+                // A frozen array or arguments object owns its dense elements: deleting one is a
+                // strict-mode TypeError whether the element lives in the element list or not.
+                let flags: u8 = vm.heap.objs[id.to_u64()].flags
+                if (flags & OBJ_FROZEN) != 0u8 && ops_dense_has(vm, id, idx) {
+                    let name: str = ops_key_text(vm, key, is_sym)
+                    vm_throw_type(mut vm, "Cannot delete property '${name}'.")
+                    return .None
+                }
+                if (flags & OBJ_SEALED) != 0u8 && ops_dense_has(vm, id, idx) {
+                    let name: str = ops_key_text(vm, key, is_sym)
+                    vm_throw_type(mut vm, "Cannot delete property '${name}'.")
+                    return .None
                 }
                 ops_dense_delete(mut vm, id, idx)
                 return .Some(true)

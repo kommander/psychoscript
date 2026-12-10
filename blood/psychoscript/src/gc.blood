@@ -153,8 +153,10 @@ fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, cells: Vec<Sl
 /// * every live reachable user object: `HEAP_OBJECT_BYTES + props * HEAP_PROPERTY_BYTES + kind`;
 /// * its kind's side arena: elements, entries, or a shared `BytesStorage`;
 /// * each shared `BytesStorage` byte exactly once, however many typed-array views alias it;
-/// * each live non-base `StrId` exactly once: `HEAP_STRING_BYTES + 2 * utf16_units`;
-/// * each reachable bigint wider than 128 bits: `HEAP_BIGINT_BYTES + ceil(bits / 8)`.
+/// * each live non-base `StrId` exactly once: `HEAP_STRING_BYTES + utf8 bytes + 2 * utf16_units`;
+/// * every bigint in the bigint arena whose limbs are wider than the inline value: its
+///   `heap_bigint_bytes`. The arena has no free list, so a dead bigint still occupies memory and
+///   must still count, or dead-BigInt churn would never respect `max_heap_bytes`.
 ///
 /// Built-in objects (below `heap.builtin_watermark` or flagged `OBJ_BUILTIN`), built-in prototypes,
 /// and the base atoms count zero: they are the runtime's fixed cost, identical for every program.
@@ -187,12 +189,14 @@ fn gc_measure_bytes(heap: Heap, strs: StrTable, cells: Vec<Slot>, roots: Vec<Slo
     for i in strs.base_count.to_u64()..strs.entries.len() {
         if !strs.entries[i].alive { continue }
         if marks.str_marked[i] != GC_BLACK { continue }
-        total += HEAP_STRING_BYTES + 2u64 * strs.entries[i].utf16.len()
+        let utf16_bytes: u64 = 2u64 * strs.entries[i].utf16.len()
+        let text_bytes: u64 = strs.entries[i].utf8.len
+        total = gc_add_saturating(total, HEAP_STRING_BYTES + gc_add_saturating(utf16_bytes, text_bytes))
     }
     for i in 0..big_count {
-        if big_marks[i] == 0u8 { continue }
-        let bits: u64 = big_bit_len(heap.bigints[i])
-        if bits > 128u64 { total += HEAP_BIGINT_BYTES + (bits + 7u64) / 8u64 }
+        let bytes: u64 = heap_bigint_bytes(heap.bigints[i])
+        if bytes <= HEAP_BIGINT_BYTES { continue }
+        total = gc_add_saturating(total, bytes)
     }
     total
 }
@@ -318,6 +322,38 @@ priv fn gc_mark_slot(mut gc: GcState, mut grey: Vec<u32>, mut big_marks: Vec<u8>
         let at: u64 = val_as_id(s).to_u64()
         if at < big_count { big_marks[at] = 1u8 }
     }
+}
+
+/// Mark whatever a `Slot` refers to and report whether it actually changed: `true` only when the
+/// value went from unmarked to marked.
+///
+/// The ephemeron fixpoint uses this instead of setting `changed` after every candidate, so a value
+/// that was already marked (or an id outside its arena, which marks nothing) cannot make the loop
+/// spin. That is what bounds `gc_ephemerons` to at most one round per newly reachable value.
+priv fn gc_mark_slot_changed(mut gc: GcState, mut grey: Vec<u32>, mut big_marks: Vec<u8>, big_count: u64, s: Slot) -> bool {
+    if val_is_obj(s) {
+        let at: u64 = val_as_id(s).to_u64()
+        if at >= gc.colors.len() { return false }
+        if gc.colors[at] != GC_WHITE { return false }
+        gc.colors[at] = GC_GREY
+        grey.push(val_as_id(s))
+        return true
+    }
+    if val_is_str(s) {
+        let at: u64 = val_as_id(s).to_u64()
+        if at >= gc.str_marked.len() { return false }
+        if gc.str_marked[at] == GC_BLACK { return false }
+        gc.str_marked[at] = GC_BLACK
+        return true
+    }
+    if val_is_big(s) {
+        let at: u64 = val_as_id(s).to_u64()
+        if at >= big_count { return false }
+        if big_marks[at] != 0u8 { return false }
+        big_marks[at] = 1u8
+        return true
+    }
+    false
 }
 
 /// Mark a cell once and then its contents. `cell_marked` is what stops `cell -> closure -> cell`
@@ -609,11 +645,12 @@ priv fn gc_ephemerons(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, cells: Ve
             for j in 0..ne {
                 if !heap.maps[p].entries[j].alive { continue }
                 let key: Slot = heap.maps[p].entries[j].key
-                if !gc_slot_live(gc, key) { continue }
+                if !gc_slot_live(gc, big_marks, big_count, key) { continue }
                 let val: Slot = heap.maps[p].entries[j].val
-                if gc_slot_live(gc, val) { continue }
-                gc_mark_slot(mut gc, mut grey, mut big_marks, big_count, val)
-                changed = true
+                if gc_slot_live(gc, big_marks, big_count, val) { continue }
+                if gc_mark_slot_changed(mut gc, mut grey, mut big_marks, big_count, val) {
+                    changed = true
+                }
             }
         }
     }
@@ -621,18 +658,25 @@ priv fn gc_ephemerons(mut gc: GcState, heap: Heap, mut grey: Vec<u32>, cells: Ve
 
 // --- sweep -------------------------------------------------------------------------------------
 
-/// True when `s` is already known live: a marked object, a marked string, or a primitive that needs
-/// no heap to exist.
-priv fn gc_slot_live(gc: GcState, s: Slot) -> bool {
+/// True when `s` is already known live: a marked object, a marked string, a marked bigint, or a
+/// primitive that needs no heap to exist.
+///
+/// An id past its arena is treated as live. A stale or hostile slot cannot then look like a fresh
+/// value the ephemeron fixpoint has to mark, so the loop always finishes in bounded steps.
+priv fn gc_slot_live(gc: GcState, big_marks: Vec<u8>, big_count: u64, s: Slot) -> bool {
     if val_is_obj(s) {
         let at: u64 = val_as_id(s).to_u64()
-        if at >= gc.colors.len() { return false }
+        if at >= gc.colors.len() { return true }
         let color: u8 = gc.colors[at]
         color == GC_GREY || color == GC_BLACK
     } else if val_is_str(s) {
         let at: u64 = val_as_id(s).to_u64()
-        if at >= gc.str_marked.len() { return false }
+        if at >= gc.str_marked.len() { return true }
         gc.str_marked[at] == GC_BLACK
+    } else if val_is_big(s) {
+        let at: u64 = val_as_id(s).to_u64()
+        if at >= big_count { return true }
+        big_marks[at] != 0u8
     } else {
         true
     }

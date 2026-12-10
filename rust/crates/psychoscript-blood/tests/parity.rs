@@ -491,3 +491,222 @@ fn host_value_conversions() {
         }
     );
 }
+
+// ---------------------------------------------------------------------------
+// Stage 2 Adversarial Security & DoS Regression Tests
+// ---------------------------------------------------------------------------
+
+fn fnv1a_u64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn wrap_psb1_snapshot(payload_json: &str) -> Vec<u8> {
+    let payload = payload_json.as_bytes();
+    let mut out = Vec::with_capacity(16 + payload.len());
+    out.extend_from_slice(b"PSB1");
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&fnv1a_u64(payload).to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+#[test]
+fn panicking_host_callback_is_caught_safely() {
+    let rt = Runtime::new().host_fn(
+        "boom",
+        HostFunction::new(|_args, _lent| -> Result<HostValue, HostError> {
+            panic!("intentional host panic");
+        }),
+    );
+    let out = rt.execute("return boom();");
+    let err = out
+        .result
+        .expect_err("panicking host callback must return error, not abort");
+    assert_eq!(err.kind, "ExecutionFailure");
+    assert!(
+        err.message.contains("panicked") || err.message.contains("intentional host panic"),
+        "unexpected error message: {}",
+        err.message
+    );
+}
+
+#[test]
+fn empty_uint8array_lends_as_some_empty_slice() {
+    let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen_flag = seen.clone();
+    let rt = Runtime::new().host_fn(
+        "inspect_empty",
+        HostFunction::new(move |_args, lent| {
+            let typed = lent.ok_or_else(|| HostError::new("TypeError", "expected lent slice"))?;
+            assert_eq!(typed.elem_kind, 0);
+            assert!(typed.bytes.is_empty());
+            seen_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(HostValue::Number(typed.bytes.len() as f64))
+        }),
+    );
+    let out = rt.execute("return inspect_empty(new Uint8Array(0));");
+    assert_same(&out.result.unwrap(), &json!(0));
+    assert!(seen.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
+fn hostile_snapshots_are_rejected_without_trapping() {
+    // Take a real snapshot first to get valid baseline fields (builtin_watermark, str_base, source).
+    let (session, start) = Runtime::new().session("let n = 1; return { get() { return n; } }");
+    assert!(start.result.is_ok());
+    let valid_bytes = session.to_bytes().expect("valid snapshot");
+    let payload_str = std::str::from_utf8(&valid_bytes[16..]).expect("utf8 payload");
+
+    // 1. Huge arena object id (OOM/hang vector)
+    let huge_id = payload_str.replacen(
+        "\"user_objs\":[",
+        "\"user_objs\":[{\"id\":1099511627776,\"proto\":-1,\"flags\":0,\"kind\":0,\"alive\":true,\"props\":[]},",
+        1,
+    );
+    assert!(
+        Runtime::new()
+            .from_bytes(&wrap_psb1_snapshot(&huge_id))
+            .is_err()
+    );
+
+    // 2. Overflowing next_call_id (u64::MAX)
+    let mut v: Json = serde_json::from_str(payload_str).unwrap();
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("next_call_id".to_owned(), json!(u64::MAX));
+    }
+    let bad_cid = wrap_psb1_snapshot(&serde_json::to_string(&v).unwrap());
+    assert!(Runtime::new().from_bytes(&bad_cid).is_err());
+
+    // 3. OOB TypedViewObj pointing at non-existent storage
+    let oob_tv = payload_str.replacen(
+        "\"user_objs\":[",
+        "\"user_objs\":[{\"id\":9999,\"proto\":-1,\"flags\":0,\"kind\":14,\"alive\":true,\"props\":[],\"store_id\":999999,\"byte_offset\":0,\"byte_len\":64,\"elem_len\":16,\"elem_kind\":4,\"buffer_obj\":-1},",
+        1,
+    );
+    assert!(
+        Runtime::new()
+            .from_bytes(&wrap_psb1_snapshot(&oob_tv))
+            .is_err()
+    );
+
+    // 4. Cyclic prototype chain
+    let cyclic = payload_str.replacen(
+        "\"user_objs\":[",
+        "\"user_objs\":[{\"id\":9001,\"proto\":9002,\"flags\":0,\"kind\":0,\"alive\":true,\"props\":[]},{\"id\":9002,\"proto\":9001,\"flags\":0,\"kind\":0,\"alive\":true,\"props\":[]},",
+        1,
+    );
+    assert!(
+        Runtime::new()
+            .from_bytes(&wrap_psb1_snapshot(&cyclic))
+            .is_err()
+    );
+}
+
+#[test]
+fn hostile_parser_and_compiler_dos_return_diagnostics() {
+    let rt = Runtime::new();
+
+    // Deeply nested array pattern: var [[[[...]]]] = 1
+    let deep_pat = format!("var {}x{} = 1;", "[".repeat(400), "]".repeat(400));
+    assert!(rt.execute(&deep_pat).result.is_err());
+
+    // Deeply nested right-associative **
+    let deep_pow = format!("return {}1;", "1**".repeat(400));
+    assert!(rt.execute(&deep_pow).result.is_err());
+
+    // Deeply chained `new new ...`
+    let deep_new = format!("return {}Object();", "new ".repeat(400));
+    assert!(rt.execute(&deep_new).result.is_err());
+
+    // Deeply nested ternary `a?1:a?1:...`
+    let deep_cond = format!("return {}0;", "true?1:".repeat(400));
+    assert!(rt.execute(&deep_cond).result.is_err());
+
+    // Exponential try/finally bytecode blowup (22 nested try/finally)
+    let mut try_fin = String::from("let x = 0;");
+    for _ in 0..22 {
+        try_fin.push_str("try { ");
+    }
+    try_fin.push_str("x = 1;");
+    for _ in 0..22 {
+        try_fin.push_str(" } finally { x++; }");
+    }
+    try_fin.push_str("return x;");
+    let _ = rt.execute(&try_fin); // must finish quickly with diagnostic or value, never OOM!
+
+    // Deep member spine `a.a.a...`
+    let deep_member = format!("let a = {{}}; return a{};", ".a".repeat(600));
+    assert!(rt.execute(&deep_member).result.is_err());
+
+    // Deep `Function.prototype.bind` chain (5000 links -> RangeError, never SIGSEGV!)
+    let deep_bind = r#"
+        let f = (x) => x + 1;
+        for (let i = 0; i < 4200; i++) { f = f.bind(null); }
+        try { f(1); return "no-throw"; } catch (e) { return e.name; }
+    "#;
+    let out = rt.execute(deep_bind);
+    assert_same(&out.result.unwrap(), &json!("RangeError"));
+}
+
+#[test]
+fn hostile_buffer_array_integrity_and_redos_do_not_trap() {
+    let rt = Runtime::new();
+
+    // Buffer.write oversize length clamped safely
+    let w = rt.execute(
+        "const b = Buffer.alloc(4); return [b.write('A'.repeat(100), 0, 100), b.toString('utf8')];",
+    );
+    assert_same(&w.result.unwrap(), &json!([4, "AAAA"]));
+
+    // Buffer.readUInt8(2e19) throws RangeError instead of trapping
+    let r = rt.execute(
+        "try { Buffer.alloc(8).readUInt8(2e19); return 'no'; } catch (e) { return e.name; }",
+    );
+    assert_same(&r.result.unwrap(), &json!("RangeError"));
+
+    // Buffer.toString with start > end returns "" safely
+    let s = rt.execute("return Buffer.from('hello').toString('utf8', 5, 2);");
+    assert_same(&s.result.unwrap(), &json!(""));
+
+    // Frozen Object.defineProperty throws TypeError
+    let f = rt.execute("const o = Object.freeze({ a: 1 }); try { Object.defineProperty(o, 'b', { value: 2 }); return 'no'; } catch (e) { return e.name; }");
+    assert_same(&f.result.unwrap(), &json!("TypeError"));
+
+    // Array.prototype.fill shrinking via valueOf does not trap OOB
+    let af = rt.execute("const a = [1, 2, 3, 4, 5]; a.fill(9, { valueOf() { a.length = 1; return 0; } }, 5); return a.length;");
+    assert_same(&af.result.unwrap(), &json!(1));
+
+    // ReDoS catastrophic backtracking hits cumulative budget and throws catchable RangeError!
+    let re = rt.execute(
+        "try { /(a+)+$/.test('a'.repeat(30) + '!'); return 'no'; } catch (e) { return e.name; }",
+    );
+    assert_same(&re.result.unwrap(), &json!("RangeError"));
+}
+
+#[test]
+fn failed_session_stays_poisoned_and_refuses_snapshot() {
+    let (session, start) = Runtime::new()
+        .limits(Limits {
+            max_steps: Some(500),
+            ..Limits::default()
+        })
+        .session("return { spin() { while (true) {} }, ok() { return 42; } }");
+    assert!(start.result.is_ok());
+
+    let killed = session.call("spin", &json!([]));
+    let err1 = killed.result.expect_err("spin must hit StepExceeded");
+    assert_eq!(err1.kind, "StepExceeded");
+
+    // Subsequent call on the same session must stay permanently failed!
+    let after = session.call("ok", &json!([]));
+    let err2 = after.result.expect_err("failed session must stay failed");
+    assert_eq!(err2.kind, "StepExceeded");
+
+    // Snapshotting a failed session must be refused!
+    assert!(session.to_bytes().is_err());
+}

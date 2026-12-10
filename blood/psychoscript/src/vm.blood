@@ -206,6 +206,12 @@ struct Vm {
     metadata_json: str
     native_depth: u32
     session_exports: Slot
+    has_running_job: bool
+    running_job: Job
+    pending_promises: u64
+    carried_active_us: u64
+    carried_slice_us: u64
+    ns_cache: Map<str, u32>
 }
 
 // ---------------------------------------------------------------------------
@@ -234,6 +240,16 @@ const VM_STATIC_FIELDS_NAME: str = "!static_fields"
 
 /// Maximum frames a captured stack trace records.
 const VM_MAX_STACK_FRAMES: u64 = 32u64
+
+/// Deepest `f.bind().bind()...` chain a single call unwraps. Each link is one loop turn, never one
+/// native stack frame, so a crafted chain of this length is still a catchable RangeError.
+const VM_MAX_BOUND_CHAIN: u32 = 4096u32
+
+/// Most bound arguments a single call may accumulate while unwrapping a bound chain.
+const VM_MAX_BOUND_ARGS: u64 = 1_000_000u64
+
+/// Bytes one queued microtask counts as, so a queue that never drains is charged to the heap budget.
+const VM_JOB_SIZE: u64 = 64u64
 
 /// `SavedFrame.yield_pc` while a generator is suspended at a yield, so re-entering the yield
 /// instruction reads the `(value, kind)` request the resumer left on its operand stack.
@@ -290,6 +306,28 @@ fn vm_builtin_protos_blank() -> BuiltinProtos {
         url_proto: 0u32
         search_params_proto: 0u32
         headers_proto: 0u32
+    }
+}
+
+/// A blank job: no reaction handlers, no derived promise, no pending thenable. It is the
+/// placeholder `Vm.running_job` holds while no microtask is executing.
+fn vm_job_blank() -> Job {
+    let no_reaction: Reaction = Reaction {
+        kind: REACT_THEN
+        on_fulfill: SLOT_UNDEF
+        on_reject: SLOT_UNDEF
+        child_promise: -1i32
+        aux_id: 0u32
+        aux_idx: 0u32
+    }
+    Job {
+        kind: JOB_REACTION
+        reaction: no_reaction
+        is_reject: false
+        value: SLOT_UNDEF
+        promise_id: VM_NO_PROMISE
+        thenable: SLOT_UNDEF
+        then_fn: SLOT_UNDEF
     }
 }
 
@@ -359,6 +397,12 @@ fn vm_new(limits: Limits, translate: TranslateCfg) -> Vm needs { std.sys.Clock }
         metadata_json: ""
         native_depth: 0u32
         session_exports: SLOT_UNDEF
+        has_running_job: false
+        running_job: vm_job_blank()
+        pending_promises: 0u64
+        carried_active_us: 0u64
+        carried_slice_us: 0u64
+        ns_cache: Map.new()
     }
 }
 
@@ -531,6 +575,10 @@ fn vm_load_program(mut vm: Vm, move prog: ProgramData) {
     vm.program_rejected = false
     vm.start_ns = 0u64
     vm.slice_start_ns = 0u64
+    vm.carried_active_us = 0u64
+    vm.carried_slice_us = 0u64
+    vm.has_running_job = false
+    vm.running_job = vm_job_blank()
 }
 
 // ---------------------------------------------------------------------------
@@ -807,7 +855,15 @@ fn vm_capture_stack(mut vm: Vm, err_id: u32) {
         text.push("\n    at $fname (${vm.program.module_name}:${line}:${col})")
         shown += 1u64
     }
-    vm.heap.errors[payload].stack_str = str_intern(mut vm.strs, text)
+    let stack_id: u32 = str_intern(mut vm.strs, text)
+    let at_payload: u64 = vm.heap.objs[err_id.to_u64()].payload.to_u64()
+    if at_payload < vm.heap.errors.len() {
+        vm.heap.errors[at_payload].stack_str = stack_id
+    }
+    // ECMAScript's V8-style error exposes the formatted trace as an own, non-enumerable, writable
+    // data property. Defining it here (rather than only keeping `stack_str`) is what makes
+    // `new Error("s").stack` observable to program code.
+    obj_define_prop(mut vm.heap, err_id, ATOM_STACK, false, val_str(stack_id), PROP_HIDDEN)
 }
 
 /// Builds an error object of `kind_name` with `msg`.
@@ -1138,19 +1194,66 @@ fn vm_call_async_inner(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>
 }
 
 /// Calls `callee` with `this_val` and `args`.
+///
+/// A `KIND_BOUND` wrapper is unwrapped iteratively, never by recursing back into `vm_call`: a chain
+/// of `f.bind().bind()...` costs one loop turn per link, so even a crafted chain is a catchable
+/// RangeError instead of a native stack overflow.
 fn vm_call(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     if vm.has_exception || vm.has_fatal {
         return .None
     }
-    if !val_is_obj(callee) {
-        vm_throw_not_fn(mut vm, callee)
-        return .None
+    let target: Slot = callee
+    let recv: Slot = this_val
+    let call_args: Vec<Slot> = args.clone()
+    let links: u32 = 0u32
+    let unwrapping: bool = true
+    while unwrapping {
+        if !val_is_obj(target) {
+            vm_throw_not_fn(mut vm, target)
+            return .None
+        }
+        let tid: u32 = val_as_id(target)
+        if !vm_obj_alive(vm, tid) {
+            vm_throw_not_fn(mut vm, target)
+            return .None
+        }
+        if vm.heap.objs[tid.to_u64()].kind != KIND_BOUND {
+            unwrapping = false
+        } else {
+            if links >= VM_MAX_BOUND_CHAIN {
+                vm_throw_range(mut vm, "Maximum call stack size exceeded")
+                return .None
+            }
+            links += 1u32
+            let layer: u64 = vm.heap.objs[tid.to_u64()].payload.to_u64()
+            if layer >= vm.heap.bounds.len() {
+                vm_throw_not_fn(mut vm, target)
+                return .None
+            }
+            let next_target: Slot = vm.heap.bounds[layer].target
+            recv = vm.heap.bounds[layer].this_arg
+            let merged: Vec<Slot> = []
+            let bn: u64 = vm.heap.bounds[layer].args.len()
+            let bi: u64 = 0u64
+            while bi < bn {
+                merged.push(vm.heap.bounds[layer].args[bi])
+                bi += 1u64
+            }
+            let an: u64 = call_args.len()
+            let ai: u64 = 0u64
+            while ai < an {
+                merged.push(call_args[ai])
+                ai += 1u64
+            }
+            if merged.len() > VM_MAX_BOUND_ARGS {
+                vm_throw_range(mut vm, "Maximum call stack size exceeded")
+                return .None
+            }
+            call_args = merged
+            target = next_target
+        }
     }
-    let id: u32 = val_as_id(callee)
-    if !vm_obj_alive(vm, id) {
-        vm_throw_not_fn(mut vm, callee)
-        return .None
-    }
+    let id: u32 = val_as_id(target)
     let kind: u8 = vm.heap.objs[id.to_u64()].kind
     if kind == KIND_CLOSURE {
         let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
@@ -1164,12 +1267,12 @@ fn vm_call(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>) -> Option<
             return .None
         }
         if vm.program.protos[proto_id.to_u64()].is_generator {
-            return .Some(vm_gen_new(mut vm, callee, this_val, args))
+            return .Some(vm_gen_new(mut vm, target, recv, call_args))
         }
         if vm.program.protos[proto_id.to_u64()].is_async {
-            return vm_call_async(mut vm, callee, this_val, args)
+            return vm_call_async(mut vm, target, recv, call_args)
         }
-        return vm_invoke_closure(mut vm, callee, this_val, args, false, SLOT_UNDEF)
+        return vm_invoke_closure(mut vm, target, recv, call_args, false, SLOT_UNDEF)
     }
     if kind == KIND_NATIVE {
         let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
@@ -1185,7 +1288,7 @@ fn vm_call(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>) -> Option<
                 return .None
             }
             vm.native_depth += 1u32
-            let out: Slot = host_invoke_fn(mut vm, host_idx, args)
+            let out: Slot = host_invoke_fn(mut vm, host_idx, call_args)
             vm.native_depth -= 1u32
             if vm.has_exception || vm.has_fatal {
                 return .None
@@ -1197,33 +1300,14 @@ fn vm_call(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>) -> Option<
             return .None
         }
         vm.native_depth += 1u32
-        let out: Slot = vm_dispatch_native(mut vm, native_id, data, this_val, args, false)
+        let out: Slot = vm_dispatch_native(mut vm, native_id, data, recv, call_args, false)
         vm.native_depth -= 1u32
         if vm.has_exception || vm.has_fatal {
             return .None
         }
         return .Some(out)
     }
-    if kind == KIND_BOUND {
-        let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
-        let target: Slot = vm.heap.bounds[payload].target
-        let this_arg: Slot = vm.heap.bounds[payload].this_arg
-        let merged: Vec<Slot> = []
-        let bn: u64 = vm.heap.bounds[payload].args.len()
-        let i: u64 = 0u64
-        while i < bn {
-            merged.push(vm.heap.bounds[payload].args[i])
-            i += 1u64
-        }
-        let an: u64 = args.len()
-        i = 0u64
-        while i < an {
-            merged.push(args[i])
-            i += 1u64
-        }
-        return vm_call(mut vm, target, this_arg, merged)
-    }
-    vm_throw_not_fn(mut vm, callee)
+    vm_throw_not_fn(mut vm, target)
     .None
 }
 
@@ -1255,38 +1339,64 @@ fn vm_new_instance(mut vm: Vm, ctor: Slot) -> Slot needs { PsHostAbi, std.sys.Cl
 
 /// `new ctor(...args)`: runs the constructor with a fresh instance as `this` (a derived class
 /// constructor starts with `this` uninitialised and binds it at `super()`).
+///
+/// A bound constructor's chain is unwrapped iteratively for the same reason `vm_call` does it:
+/// `new (C.bind().bind()...)` must never recurse once per link.
 fn vm_construct(mut vm: Vm, ctor: Slot, args: Vec<Slot>) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     if vm.has_exception || vm.has_fatal {
         return .None
     }
-    if !val_is_obj(ctor) {
-        vm_throw_type(mut vm, "value is not a constructor")
-        return .None
+    let target: Slot = ctor
+    let call_args: Vec<Slot> = args.clone()
+    let links: u32 = 0u32
+    let unwrapping: bool = true
+    while unwrapping {
+        if !val_is_obj(target) {
+            vm_throw_type(mut vm, "value is not a constructor")
+            return .None
+        }
+        let tid: u32 = val_as_id(target)
+        if !vm_obj_alive(vm, tid) {
+            vm_throw_type(mut vm, "value is not a constructor")
+            return .None
+        }
+        if vm.heap.objs[tid.to_u64()].kind != KIND_BOUND {
+            unwrapping = false
+        } else {
+            if links >= VM_MAX_BOUND_CHAIN {
+                vm_throw_range(mut vm, "Maximum call stack size exceeded")
+                return .None
+            }
+            links += 1u32
+            let layer: u64 = vm.heap.objs[tid.to_u64()].payload.to_u64()
+            if layer >= vm.heap.bounds.len() {
+                vm_throw_type(mut vm, "value is not a constructor")
+                return .None
+            }
+            let next_target: Slot = vm.heap.bounds[layer].target
+            let merged: Vec<Slot> = []
+            let bn: u64 = vm.heap.bounds[layer].args.len()
+            let bi: u64 = 0u64
+            while bi < bn {
+                merged.push(vm.heap.bounds[layer].args[bi])
+                bi += 1u64
+            }
+            let an: u64 = call_args.len()
+            let ai: u64 = 0u64
+            while ai < an {
+                merged.push(call_args[ai])
+                ai += 1u64
+            }
+            if merged.len() > VM_MAX_BOUND_ARGS {
+                vm_throw_range(mut vm, "Maximum call stack size exceeded")
+                return .None
+            }
+            call_args = merged
+            target = next_target
+        }
     }
-    let id: u32 = val_as_id(ctor)
-    if !vm_obj_alive(vm, id) {
-        vm_throw_type(mut vm, "value is not a constructor")
-        return .None
-    }
+    let id: u32 = val_as_id(target)
     let kind: u8 = vm.heap.objs[id.to_u64()].kind
-    if kind == KIND_BOUND {
-        let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
-        let target: Slot = vm.heap.bounds[payload].target
-        let merged: Vec<Slot> = []
-        let bn: u64 = vm.heap.bounds[payload].args.len()
-        let i: u64 = 0u64
-        while i < bn {
-            merged.push(vm.heap.bounds[payload].args[i])
-            i += 1u64
-        }
-        let an: u64 = args.len()
-        i = 0u64
-        while i < an {
-            merged.push(args[i])
-            i += 1u64
-        }
-        return vm_construct(mut vm, target, merged)
-    }
     if kind == KIND_NATIVE {
         let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
         let native_id: u32 = vm.heap.natives[payload].native_id
@@ -1296,7 +1406,7 @@ fn vm_construct(mut vm: Vm, ctor: Slot, args: Vec<Slot>) -> Option<Slot> needs {
             vm_throw_type(mut vm, "value is not a constructor")
             return .None
         }
-        let out: Slot = vm_dispatch_native(mut vm, native_id, data, SLOT_UNDEF, args, true)
+        let out: Slot = vm_dispatch_native(mut vm, native_id, data, SLOT_UNDEF, call_args, true)
         if vm.has_exception || vm.has_fatal {
             return .None
         }
@@ -1323,14 +1433,14 @@ fn vm_construct(mut vm: Vm, ctor: Slot, args: Vec<Slot>) -> Option<Slot> needs {
     if derived {
         this_arg = SLOT_UNINIT
     } else {
-        inst = vm_new_instance(mut vm, ctor)
+        inst = vm_new_instance(mut vm, target)
         if vm.has_exception {
             return .None
         }
         this_arg = inst
     }
     let mark: u64 = vm.stack.len()
-    if !vm_push_closure_frame(mut vm, ctor, this_arg, args, FRAME_NORMAL, 0u32, true, ctor) {
+    if !vm_push_closure_frame(mut vm, target, this_arg, call_args, FRAME_NORMAL, 0u32, true, target) {
         return .None
     }
     vm_resume_loop(mut vm)
@@ -1547,6 +1657,22 @@ fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
         }
         i += 1u64
     }
+    // The microtask currently executing: its handlers, its derived promise, the settled value it
+    // carries and, for a JOB_THENABLE job, the thenable and its then. A collector running inside a
+    // reaction callback must never free any of them.
+    if vm.has_running_job {
+        roots.push(vm.running_job.reaction.on_fulfill)
+        roots.push(vm.running_job.reaction.on_reject)
+        if vm.running_job.reaction.child_promise >= 0i32 {
+            roots.push(val_obj(vm.running_job.reaction.child_promise.to_u32()))
+        }
+        if vm.running_job.promise_id != VM_NO_PROMISE {
+            roots.push(val_obj(vm.running_job.promise_id))
+        }
+        roots.push(vm.running_job.value)
+        roots.push(vm.running_job.thenable)
+        roots.push(vm.running_job.then_fn)
+    }
     roots.push(vm.exception)
     roots.push(vm.program_result)
     roots.push(vm.session_exports)
@@ -1575,12 +1701,27 @@ fn vm_gc_if_needed(mut vm: Vm) {
     }
     let roots: Vec<Slot> = vm_collect_roots(vm)
     gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, vm.cells, roots)
+    // A pending promise the collector just freed would otherwise leave the incremental counter
+    // high forever; the walk here is already linear, so recalibrating costs nothing extra.
+    let recount: u64 = prom_pending_recount(vm)
+    vm.pending_promises = recount
     let again: Vec<Slot> = vm_collect_roots(vm)
-    let measured: u64 = gc_measure_bytes(vm.heap, vm.strs, vm.cells, again, vm.log_bytes)
+    let queued: u64 = vm_job_queue_bytes(vm)
+    let measured: u64 = gc_measure_bytes(vm.heap, vm.strs, vm.cells, again, vm.log_bytes + queued)
     let over: bool = gc_meter_record(mut vm.meter, measured, vm.heap.objs.len(), vm.strs.entries.len())
     if over {
         vm_set_heap_fatal(mut vm)
     }
+}
+
+/// Bytes the microtask queue still holds. A job is `JOB_SIZE` bytes of native queue, counted as
+/// part of the heap so an unbounded queue trips `max_heap_bytes` instead of growing forever.
+@overflow(wrap)
+fn vm_job_queue_bytes(vm: Vm) -> u64 {
+    let total: u64 = vm.jobs.len()
+    let head: u64 = vm.jobs_head
+    let live: u64 = if head < total { total - head } else { 0u64 }
+    live * VM_JOB_SIZE
 }
 
 /// Measures the reachable heap and reports whether it is still under `max_heap_bytes`.
@@ -1588,8 +1729,10 @@ fn vm_check_heap_limit(mut vm: Vm) -> bool {
     if !vm.limits.has_max_heap_bytes {
         return true
     }
+    let queued: u64 = vm_job_queue_bytes(vm)
+    let log_bytes: u64 = vm.log_bytes + queued
     let roots: Vec<Slot> = vm_collect_roots(vm)
-    let measured: u64 = gc_measure_bytes(vm.heap, vm.strs, vm.cells, roots, vm.log_bytes)
+    let measured: u64 = gc_measure_bytes(vm.heap, vm.strs, vm.cells, roots, log_bytes)
     let over: bool = gc_meter_record(mut vm.meter, measured, vm.heap.objs.len(), vm.strs.entries.len())
     if over || measured > vm.limits.max_heap_bytes {
         vm_set_heap_fatal(mut vm)
@@ -1622,7 +1765,10 @@ fn vm_check_limits(mut vm: Vm, step_cost: u64) -> bool needs { std.sys.Clock } {
         }
     }
     if vm.limits.has_timeout_ms {
-        let elapsed: u64 = (now - vm.start_ns) / 1_000_000u64
+        // Time already spent before a suspend/snapshot round trip is carried, so a script cannot
+        // reset its wall-clock budget by parking on a durable host call.
+        let charged: u64 = now - vm.start_ns + vm.carried_active_us * 1000u64
+        let elapsed: u64 = charged / 1_000_000u64
         if elapsed >= vm.limits.timeout_ms {
             vm.has_fatal = true
             vm.fatal = diag_new(DIAG_TIMEOUT_EXCEEDED, "Execution exceeded the configured timeoutMs budget.")
@@ -1630,7 +1776,8 @@ fn vm_check_limits(mut vm: Vm, step_cost: u64) -> bool needs { std.sys.Clock } {
         }
     }
     if vm.limits.has_slice_ms {
-        let elapsed: u64 = (now - vm.slice_start_ns) / 1_000_000u64
+        let charged: u64 = now - vm.slice_start_ns + vm.carried_slice_us * 1000u64
+        let elapsed: u64 = charged / 1_000_000u64
         if elapsed >= vm.limits.slice_ms {
             vm.has_fatal = true
             vm.fatal = diag_new(DIAG_SLICE_EXCEEDED, "This session call exceeded the configured sliceMs budget.")
@@ -2190,6 +2337,11 @@ fn vm_elem_width(kind: u8) -> u64 {
 
 /// Element `idx` of the typed view at `tid` read straight out of its bytes. `.None` when the view
 /// is another kind, out of range or detached, so the caller falls back to `ops_get_elem`.
+///
+/// The address arithmetic wraps, and every term is proved against the storage length before a byte
+/// is read: `byte_offset <= data_len`, `width <= data_len - byte_offset` and `idx < elem_len`. A
+/// crafted view can therefore never read out of bounds or trap on an overflowing product.
+@overflow(wrap)
 fn vm_typed_elem_get(vm: Vm, tid: u64, idx: u64) -> Option<Slot> {
     if tid >= vm.heap.typed_views.len() {
         return .None
@@ -2199,16 +2351,27 @@ fn vm_typed_elem_get(vm: Vm, tid: u64, idx: u64) -> Option<Slot> {
         return .None
     }
     let kind: u8 = view.elem_kind
-    let width: u64 = vm_elem_width(kind)
-    if width == 0u64 {
+    let byte_len: u64 = vm_elem_width(kind)
+    if byte_len == 0u64 {
         return .None
     }
     let st: u64 = view.store_id.to_u64()
     if st >= vm.heap.storages.len() || vm.heap.storages[st].detached {
         return .None
     }
-    let at: u64 = view.byte_offset + idx * width
-    if at + width > vm.heap.storages[st].data.len() {
+    let data_len: u64 = vm.heap.storages[st].data.len()
+    let byte_offset: u64 = view.byte_offset
+    if byte_offset > data_len {
+        return .None
+    }
+    if byte_len > data_len - byte_offset {
+        return .None
+    }
+    let at: u64 = byte_offset + idx * byte_len
+    if at > data_len {
+        return .None
+    }
+    if byte_len > data_len - at {
         return .None
     }
     if kind == ELEM_F32 {
@@ -2246,16 +2409,27 @@ fn vm_typed_elem_set(mut vm: Vm, tid: u64, idx: u64, val: Slot) -> bool {
         return false
     }
     let kind: u8 = view.elem_kind
-    let width: u64 = vm_elem_width(kind)
-    if width == 0u64 {
+    let byte_len: u64 = vm_elem_width(kind)
+    if byte_len == 0u64 {
         return false
     }
     let st: u64 = view.store_id.to_u64()
     if st >= vm.heap.storages.len() || vm.heap.storages[st].detached {
         return false
     }
-    let at: u64 = view.byte_offset + idx * width
-    if at + width > vm.heap.storages[st].data.len() {
+    let data_len: u64 = vm.heap.storages[st].data.len()
+    let byte_offset: u64 = view.byte_offset
+    if byte_offset > data_len {
+        return false
+    }
+    if byte_len > data_len - byte_offset {
+        return false
+    }
+    let at: u64 = byte_offset + idx * byte_len
+    if at > data_len {
+        return false
+    }
+    if byte_len > data_len - at {
         return false
     }
     let x: f64 = val_as_num(val)
@@ -3366,6 +3540,11 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                         }
                         if !keep && !vm.has_exception {
                             vm.frames[fi].pc = b
+                            if b.to_u64() <= pc {
+                                if !vm_check_limits(mut vm, 1u64) {
+                                    return
+                                }
+                            }
                         }
                     } else if op == OP_FOR_LOOP_LE {
                         let bound: Slot = vm_pop(mut vm)
@@ -3385,6 +3564,11 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                         }
                         if !keep && !vm.has_exception {
                             vm.frames[fi].pc = b
+                            if b.to_u64() <= pc {
+                                if !vm_check_limits(mut vm, 1u64) {
+                                    return
+                                }
+                            }
                         }
                     } else if op == OP_ADD_I {
                         let rhs: Slot = vm_pop(mut vm)
@@ -3424,15 +3608,33 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     if op < 112u8 {
                         if op == OP_JUMP {
                             vm.frames[fi].pc = a
+                            // Every backward jump re-checks the budgets, so a loop whose body holds
+                            // no call and fewer than FUEL_CHECK_INTERVAL instructions still stops
+                            // on max_steps, timeout_ms and slice_ms.
+                            if a.to_u64() <= pc {
+                                if !vm_check_limits(mut vm, 1u64) {
+                                    return
+                                }
+                            }
                         } else if op == OP_JUMP_IF_FALSE {
                             let cond: Slot = vm_pop(mut vm)
                             if !ops_truthy(vm, cond) {
                                 vm.frames[fi].pc = a
+                                if a.to_u64() <= pc {
+                                    if !vm_check_limits(mut vm, 1u64) {
+                                        return
+                                    }
+                                }
                             }
                         } else if op == OP_JUMP_IF_TRUE {
                             let cond: Slot = vm_pop(mut vm)
                             if ops_truthy(vm, cond) {
                                 vm.frames[fi].pc = a
+                                if a.to_u64() <= pc {
+                                    if !vm_check_limits(mut vm, 1u64) {
+                                        return
+                                    }
+                                }
                             }
                         } else if op == OP_JUMP_IF_FALSE_KEEP {
                             let cond: Slot = vm_peek(vm)

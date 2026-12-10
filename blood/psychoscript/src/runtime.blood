@@ -28,6 +28,8 @@ struct PsRuntime {
     is_session: bool
     last_heap_bytes: u64
     closed: bool
+    session_failed: bool
+    session_fatal: Diagnostic
 }
 
 /// A runtime with default budgets, no host registrations, no compiled programs and an idle VM.
@@ -46,6 +48,8 @@ fn rt_new() -> PsRuntime needs { std.sys.Clock, std.sys.Time } {
         is_session: false
         last_heap_bytes: 0u64
         closed: false
+        session_failed: false
+        session_fatal: diag_new(DIAG_EXECUTION_FAILURE, "")
     }
 }
 
@@ -200,6 +204,7 @@ fn rt_resume_call(mut rt: PsRuntime, call_id: u64, is_err: bool, err_kind: str, 
     if settled is .Some(msg) {
         return rt_fail(mut rt, msg)
     }
+    rt_stamp_clocks(mut rt.active_vm)
     vm_resume_loop(mut rt.active_vm)
     prom_drain_jobs(mut rt.active_vm)
     if rt.active_vm.has_fatal || rt.active_vm.has_exception || rt.active_vm.program_rejected {
@@ -218,7 +223,13 @@ fn rt_resume_call(mut rt: PsRuntime, call_id: u64, is_err: bool, err_kind: str, 
 }
 
 /// The active run as snapshot bytes ("PSB1" wire format) for `rt_snapshot_from_bytes`.
+///
+/// A session a fatal limit already killed is refused: the bytes would describe a VM that can never
+/// run again, and restoring them would resurrect it with its budgets spent.
 fn rt_snapshot_to_bytes(rt: PsRuntime) -> Result<Vec<u8>, str> {
+    if rt.session_failed {
+        return .Err("This session was stopped by a fatal limit and can no longer be snapshotted.")
+    }
     if !rt.has_active_vm {
         return .Err("This runtime has no active run to snapshot.")
     }
@@ -237,6 +248,11 @@ fn rt_snapshot_from_bytes(mut rt: PsRuntime, bytes: [u8]) -> Option<str> needs {
     }
     rt_rebind_hosts(mut vm, rt.host_fns.clone(), rt.host_nss.clone())
     rt.is_session = !val_is_undef(vm.session_exports)
+    rt.session_failed = false
+    rt.session_fatal = diag_new(DIAG_EXECUTION_FAILURE, "")
+    // The clocks restart here: the time the run was parked in snapshot bytes is host time, not
+    // program time, and carrying it would charge a restore for time nobody ran.
+    rt_stamp_clocks(mut vm)
     rt.active_vm = vm
     rt.has_active_vm = true
     let measured: u64 = rt_measure(mut rt.active_vm)
@@ -251,6 +267,8 @@ fn rt_session_start(mut rt: PsRuntime, source: str) -> OutcomeData needs { PsHos
     rt_drop_run(mut rt)
     let vm: Vm = rt_boot_vm(mut rt)
     if vm.has_fatal {
+        // Startup failure (a refused host registration) leaves a session that can never run.
+        rt_session_mark_failed(mut rt, vm.fatal.clone())
         return rt_finish_vm(mut rt, mut vm)
     }
     let comp: CompileResult = rt_compile_vm(mut vm, source, "<program>", rt.limits.max_source_bytes)
@@ -259,7 +277,11 @@ fn rt_session_start(mut rt: PsRuntime, source: str) -> OutcomeData needs { PsHos
     }
     vm_load_program(mut vm, move comp.program)
     vm_run_program(mut vm)
-    if vm.has_fatal || vm.has_exception || vm.program_rejected {
+    if vm.has_fatal {
+        rt_session_mark_failed(mut rt, vm.fatal.clone())
+        return rt_finish_vm(mut rt, mut vm)
+    }
+    if vm.has_exception || vm.program_rejected {
         return rt_finish_vm(mut rt, mut vm)
     }
     if !vm.program_done {
@@ -277,6 +299,9 @@ fn rt_session_start(mut rt: PsRuntime, source: str) -> OutcomeData needs { PsHos
 /// A returned promise is awaited by draining microtasks. The session survives a throwing call, so a
 /// host can keep working in it.
 fn rt_session_call(mut rt: PsRuntime, name: str, args_json: str) -> OutcomeData needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if rt.session_failed {
+        return rt_fail_session(mut rt)
+    }
     if !rt.has_active_vm || !rt.is_session {
         return rt_fail(mut rt, "No session is active.")
     }
@@ -288,7 +313,7 @@ fn rt_session_call(mut rt: PsRuntime, name: str, args_json: str) -> OutcomeData 
     let key: u32 = rt_intern(mut rt.active_vm, name)
     let found: Option<Slot> = ops_get_prop(mut rt.active_vm, exports, key, false)
     if rt.active_vm.has_exception || rt.active_vm.has_fatal {
-        return rt_finish_session(mut rt)
+        return rt_session_killed(mut rt)
     }
     let callee: Slot = if found is .Some(f) { f } else { SLOT_UNDEF }
     if val_is_undef(callee) {
@@ -304,7 +329,7 @@ fn rt_session_call(mut rt: PsRuntime, name: str, args_json: str) -> OutcomeData 
     }
     let called: Option<Slot> = vm_call(mut rt.active_vm, callee, exports, args)
     if rt.active_vm.has_fatal || rt.active_vm.has_exception {
-        return rt_finish_session(mut rt)
+        return rt_session_killed(mut rt)
     }
     let returned: Slot = match called {
         .Some(v) => v,
@@ -314,7 +339,7 @@ fn rt_session_call(mut rt: PsRuntime, name: str, args_json: str) -> OutcomeData 
     if rt_promise_status(rt.active_vm, returned) != RT_PROM_NONE {
         prom_drain_jobs(mut rt.active_vm)
         if rt.active_vm.has_fatal {
-            return rt_finish_session(mut rt)
+            return rt_session_killed(mut rt)
         }
         let status: u8 = rt_promise_status(rt.active_vm, returned)
         if status == RT_PROM_PENDING {
@@ -339,6 +364,9 @@ fn rt_session_call(mut rt: PsRuntime, name: str, args_json: str) -> OutcomeData 
 /// captured variables and its own function prototypes. Like `rt_session_start`, the envelope
 /// reports `null` rather than the module's callable state.
 fn rt_session_eval_module(mut rt: PsRuntime, name: str, source: str) -> OutcomeData needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if rt.session_failed {
+        return rt_fail_session(mut rt)
+    }
     if !rt.has_active_vm || !rt.is_session {
         return rt_fail(mut rt, "No session is active.")
     }
@@ -357,7 +385,7 @@ fn rt_session_eval_module(mut rt: PsRuntime, name: str, source: str) -> OutcomeD
     let failed: bool = rt.active_vm.has_fatal || rt.active_vm.has_exception || rt.active_vm.program_rejected
     let finished: bool = rt.active_vm.program_done
     let out: OutcomeData = if failed {
-        rt_finish_session(mut rt)
+        rt_session_killed(mut rt)
     } else if !finished {
         rt_fail(mut rt, "The module did not finish; a host call suspended it before it returned.")
     } else {
@@ -442,11 +470,36 @@ priv fn rt_reset_call_budget(mut vm: Vm) needs { std.sys.Clock } {
     vm.steps = 0u64
     vm.start_ns = now
     vm.slice_start_ns = now
+    vm.carried_active_us = 0u64
+    vm.carried_slice_us = 0u64
     vm.has_fatal = false
     vm.fatal = diag_new(DIAG_EXECUTION_FAILURE, "")
     vm.has_exception = false
     vm.exception = SLOT_UNDEF
     vm.suspended = false
+}
+
+/// Restarts both clocks at "now" without touching the carried totals.
+priv fn rt_stamp_clocks(mut vm: Vm) needs { std.sys.Clock } {
+    let now: u64 = vm_mono_ns()
+    vm.start_ns = now
+    vm.slice_start_ns = now
+}
+
+/// Moves the time spent since the last stamp into `carried_active_us` / `carried_slice_us` and
+/// restarts the clocks, so `timeout_ms` and `slice_ms` survive a suspend plus snapshot round trip.
+/// Called at every point the VM stops running the program, never at snapshot time: the host time a
+/// parked run spends as bytes must not be charged to the program.
+priv fn rt_carry_elapsed(mut vm: Vm) needs { std.sys.Clock } {
+    let now: u64 = vm_mono_ns()
+    if vm.start_ns != 0u64 && now > vm.start_ns {
+        vm.carried_active_us = vm.carried_active_us + (now - vm.start_ns) / 1000u64
+    }
+    if vm.slice_start_ns != 0u64 && now > vm.slice_start_ns {
+        vm.carried_slice_us = vm.carried_slice_us + (now - vm.slice_start_ns) / 1000u64
+    }
+    vm.start_ns = now
+    vm.slice_start_ns = now
 }
 
 /// Sizes the template cache for the program image `vm` now holds, one uninitialized slot per site.
@@ -530,6 +583,8 @@ priv fn rt_drop_run(mut rt: PsRuntime) needs { std.sys.Clock } {
     rt.active_vm = vm_new(lim, rt.translate)
     rt.has_active_vm = false
     rt.is_session = false
+    rt.session_failed = false
+    rt.session_fatal = diag_new(DIAG_EXECUTION_FAILURE, "")
 }
 
 /// Whether any host call is still waiting for an answer.
@@ -774,11 +829,45 @@ priv fn rt_finish_session(mut rt: PsRuntime) -> OutcomeData needs { PsHostAbi, s
     rt_store(mut rt, out)
 }
 
+/// Records that a session was stopped by a fatal limit. From then on the session can never run
+/// again: every call reports this diagnostic and it can no longer be snapshotted.
+priv fn rt_session_mark_failed(mut rt: PsRuntime, fatal: Diagnostic) {
+    rt.session_failed = true
+    rt.session_fatal = fatal.clone()
+}
+
+/// The outcome of a call on a session a fatal limit already stopped: the same diagnostic, every
+/// time, with the logs the session had printed before it died.
+priv fn rt_fail_session(mut rt: PsRuntime) -> OutcomeData {
+    let err: Diagnostic = rt.session_fatal.clone()
+    if rt.has_active_vm {
+        let fatal: Diagnostic = err.clone()
+        let logs: Vec<str> = rt.active_vm.logs.clone()
+        let warns: Vec<Diagnostic> = rt.active_vm.warnings.clone()
+        let meta: str = rt.active_vm.metadata_json
+        let out: OutcomeData = diag_outcome_err(fatal, logs, warns, false, meta)
+        return rt_store(mut rt, out)
+    }
+    let no_logs: Vec<str> = []
+    let no_warn: Vec<Diagnostic> = []
+    rt_store(mut rt, diag_outcome_err(err, no_logs, no_warn, false, ""))
+}
+
+/// Finishes a session operation that stopped on a fatal limit: the session is marked dead first, so
+/// no later call, snapshot or module evaluation can revive it.
+priv fn rt_session_killed(mut rt: PsRuntime) -> OutcomeData needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if rt.active_vm.has_fatal {
+        let fatal: Diagnostic = rt.active_vm.fatal.clone()
+        rt_session_mark_failed(mut rt, fatal)
+    }
+    rt_finish_session(mut rt)
+}
+
 /// A successful session outcome whose value is `null` (a session's state is callable, not JSON),
 /// or the error outcome when the last statement failed.
 priv fn rt_finish_session_null(mut rt: PsRuntime) -> OutcomeData needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     if rt.active_vm.has_fatal || rt.active_vm.has_exception || rt.active_vm.program_rejected {
-        return rt_finish_session(mut rt)
+        return rt_session_killed(mut rt)
     }
     let out: OutcomeData = diag_outcome_ok("null", rt.active_vm.logs.clone(), rt.active_vm.warnings.clone(), false, rt.active_vm.metadata_json)
     if rt.limits.has_max_output_bytes {
@@ -801,6 +890,9 @@ priv fn rt_finish_session_thrown(mut rt: PsRuntime, thrown: Slot) -> OutcomeData
 /// Keeps the active run suspended and records the `"suspended":true` envelope.
 priv fn rt_suspend(mut rt: PsRuntime) -> OutcomeData needs { std.sys.Clock, std.sys.Time } {
     rt.has_active_vm = true
+    // The program stops here: bank the time it burned into the carried totals before the VM is
+    // parked, so a resume (or a snapshot of it) continues on the same timeout/slice budget.
+    rt_carry_elapsed(mut rt.active_vm)
     let measured: u64 = rt_measure(mut rt.active_vm)
     rt.last_heap_bytes = measured
     rt.last_outcome_json = rt_suspended_json(rt.active_vm)
@@ -852,7 +944,7 @@ priv fn rt_unwrap_session_promise(mut rt: PsRuntime) -> OutcomeData needs { PsHo
     }
     prom_drain_jobs(mut rt.active_vm)
     if rt.active_vm.has_fatal {
-        return rt_finish_session(mut rt)
+        return rt_session_killed(mut rt)
     }
     let status: u8 = rt_promise_status(rt.active_vm, awaited)
     if status == RT_PROM_PENDING {

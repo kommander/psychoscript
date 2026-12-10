@@ -313,7 +313,9 @@ fn val_digit_value(b: u8, radix: u32) -> i32 {
 ///
 /// This is not Unicode White_Space: U+0085 is excluded and U+FEFF is included.
 fn val_is_js_space(c: u32) -> bool {
-    if c == 9u32 || (c >= 11u32 && c <= 13u32) || c == 32u32 || c == 160u32 || c == 5760u32 {
+    if c == 0x09u32 || c == 0x0Au32 || c == 0x0Bu32 || c == 0x0Cu32 || c == 0x0Du32 {
+        true
+    } else if c == 0x20u32 || c == 0xA0u32 || c == 0x1680u32 {
         true
     } else if c >= 8192u32 && c <= 8202u32 {
         true

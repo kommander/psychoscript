@@ -628,6 +628,15 @@ fn heap_alloc_bigint(mut heap: Heap, move b: BigIntVal) -> u32 {
     idx
 }
 
+/// The bytes one BigInt costs in the bigint arena: the value header plus four bytes per limb.
+///
+/// The heap has no bigint free list, so a bigint's limbs live until the run ends; the meter charges
+/// them here so dead-BigInt churn still counts against `max_heap_bytes`.
+@overflow(wrap)
+fn heap_bigint_bytes(b: BigIntVal) -> u64 {
+    16u64 + b.limbs.len() * 4u64
+}
+
 fn heap_alloc_regexp(mut heap: Heap, proto: i32, pattern: u32, flags: u8) -> u32 {
     let idx: u32 = heap.regexps.len().to_u32()
     heap.regexps.push(RegExpObj {
@@ -957,7 +966,11 @@ fn omap_key_hash_bigints(strs: StrTable, bigints: Vec<BigIntVal>, key: Slot) -> 
         return omap_mix(str_hash(strs, val_as_id(key)) ^ 0x9e37_79b9_7f4a_7c15u64)
     }
     if val_is_big(key) {
-        return omap_mix(big_hash(bigints[val_as_id(key).to_u64()]) ^ 0xc2b2_ae3d_27d4_eb4fu64)
+        let at: u64 = val_as_id(key).to_u64()
+        if at >= bigints.len() {
+            return 0u64
+        }
+        return omap_mix(big_hash(bigints[at]) ^ 0xc2b2_ae3d_27d4_eb4fu64)
     }
     if val_is_sym(key) {
         return omap_mix(val_as_id(key).to_u64() ^ 0x1656_67b1_9e44_570du64)
@@ -986,7 +999,12 @@ fn omap_key_eq_bigints(strs: StrTable, bigints: Vec<BigIntVal>, a: Slot, b: Slot
         return str_eq(strs, val_as_id(a), val_as_id(b))
     }
     if val_is_big(a) && val_is_big(b) {
-        return big_eq(bigints[val_as_id(a).to_u64()], bigints[val_as_id(b).to_u64()])
+        let ia: u64 = val_as_id(a).to_u64()
+        let ib: u64 = val_as_id(b).to_u64()
+        if ia >= bigints.len() || ib >= bigints.len() {
+            return false
+        }
+        return big_eq(bigints[ia], bigints[ib])
     }
     false
 }

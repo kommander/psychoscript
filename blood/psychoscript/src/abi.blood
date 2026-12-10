@@ -212,7 +212,7 @@ priv fn abi_snapshot_out(held: PsRuntime, mut out_buf: [u8]) -> i64 needs { std.
 }
 
 priv fn abi_snapshot_in(mut held: PsRuntime, snap: [u8]) -> i32 needs { std.sys.Clock, std.sys.Time } {
-    if snap.len == 0u64 { return PS_ERR_ARG.to_i32() }
+    if snap.len == 0u64 || snap.len > 67_108_864u64 { return PS_ERR_ARG.to_i32() }
     match rt_snapshot_from_bytes(mut held, snap) {
         .None => 0i32,
         .Some(_) => PS_ERR_ARG.to_i32(),

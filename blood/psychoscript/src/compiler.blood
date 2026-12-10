@@ -163,6 +163,17 @@ const COMP_ARGS_ARRAY: u32 = 0xffff_ffffu32
 /// Arguments above this count travel as one array (`OP_CALL_SPREAD`).
 const COMP_MAX_ARGS: u32 = 250u32
 
+/// Deepest AST recursion one compile takes. Every expression and statement level costs
+/// several native frames, so a source that nests deeper is refused instead of crashing.
+const COMP_MAX_DEPTH: u32 = 300u32
+
+/// An instruction budget per source byte, plus a base, ceilings the whole program.
+const COMP_INSTS_PER_BYTE: u64 = 64u64
+const COMP_INSTS_BASE: u64 = 65_536u64
+
+/// The absolute ceiling on emitted instructions, whatever the source size.
+const COMP_MAX_INSTS: u64 = 2_000_000u64
+
 /// Local binding kinds.
 const COMP_LK_VAR: u8      = 0u8
 const COMP_LK_LET: u8      = 1u8
@@ -299,6 +310,15 @@ struct Comp {
     pending_labels: Vec<u32>
     failed: bool
     error: Diagnostic
+    /// Instructions this program may emit, and how many it has emitted.
+    max_insts: u64
+    total_insts: u64
+    /// Current AST recursion depth, bounded by `COMP_MAX_DEPTH`.
+    comp_depth: u32
+    /// Set by the depth guard or the instruction ceiling; see `comp_set_err`.
+    has_err: bool
+    err_msg: str
+    err_pos: u32
 }
 
 // ---------------------------------------------------------------------------
@@ -315,6 +335,33 @@ priv fn comp_diag(kind: u8, message: str) -> Diagnostic {
         line: 0u32
         col: 0u32
         suggestions: []
+    }
+}
+
+/// Records the first fatal compile error. The first message wins: later attempts to
+/// report one are dropped, so the diagnostic names the real cause.
+priv fn comp_set_err(mut c: Comp, message: str, pos: u32) {
+    if c.has_err { return }
+    c.has_err = true
+    c.err_msg = message.clone()
+    c.err_pos = pos
+}
+
+/// Enters one AST level; false when the level is too deep to compile safely.
+priv fn comp_enter(mut c: Comp, pos: u32) -> bool {
+    if c.has_err { return false }
+    if c.comp_depth >= COMP_MAX_DEPTH {
+        comp_set_err(mut c, "Program is nested too deeply to compile.", pos)
+        return false
+    }
+    c.comp_depth = c.comp_depth + 1u32
+    return true
+}
+
+/// Leaves one AST level entered by `comp_enter`.
+priv fn comp_leave(mut c: Comp) {
+    if c.comp_depth > 0u32 {
+        c.comp_depth = c.comp_depth - 1u32
     }
 }
 
@@ -338,6 +385,12 @@ priv fn comp_emit(mut c: Comp, op: u8, a: u32, b: u32, pos: u32) {
 }
 
 priv fn comp_emit_at(mut c: Comp, op: u8, a: u32, b: u32, pos: u32) -> u32 {
+    if c.has_err { return 0u32 }
+    c.total_insts = c.total_insts + 1u64
+    if c.total_insts > c.max_insts {
+        comp_set_err(mut c, "Program bytecode exceeds compile size limit.", pos)
+        return 0u32
+    }
     let pi: u32 = c.cur_proto
     let at: u32 = c.prog.protos[pi].code.len().to_u32()
     c.prog.protos[pi].code.push(Inst { op: op, a: a, b: b })
@@ -352,12 +405,18 @@ priv fn comp_here(c: Comp) -> u32 {
 
 /// Points the jump at `pc` at `target`.
 priv fn comp_patch(mut c: Comp, pc: u32, target: u32) {
-    c.prog.protos[c.cur_proto].code[pc].a = target
+    let pi: u32 = c.cur_proto
+    if pc.to_u64() < c.prog.protos[pi].code.len() {
+        c.prog.protos[pi].code[pc].a = target
+    }
 }
 
 /// Points operand `b` of `pc` at `target` (`OP_ITER_STEP`, `OP_FOR_IN`, ...).
 priv fn comp_patch_b(mut c: Comp, pc: u32, target: u32) {
-    c.prog.protos[c.cur_proto].code[pc].b = target
+    let pi: u32 = c.cur_proto
+    if pc.to_u64() < c.prog.protos[pi].code.len() {
+        c.prog.protos[pi].code[pc].b = target
+    }
 }
 
 /// Points the jump at `pc` at the current position.
@@ -730,8 +789,16 @@ priv fn comp_scan_pat_range(mut c: Comp, a: AstArena, mut strs: StrTable, start:
     }
 }
 
-/// Scans one binding pattern.
+/// Scans one binding pattern, one compile level deep.
 priv fn comp_scan_pat(mut c: Comp, a: AstArena, mut strs: StrTable, pid: u32, mut ns: NameTable) {
+    if pid == AST_NONE { return }
+    if comp_enter(mut c, a.pats[pid].pos) == false { return }
+    comp_scan_pat_body(mut c, a, mut strs, pid, mut ns)
+    comp_leave(mut c)
+}
+
+/// Scans one binding pattern.
+priv fn comp_scan_pat_body(mut c: Comp, a: AstArena, mut strs: StrTable, pid: u32, mut ns: NameTable) {
     if pid == AST_NONE { return }
     let k: u8 = a.pats[pid].kind
     if k == PAT_IDENT {
@@ -822,8 +889,16 @@ priv fn comp_scan_members(mut c: Comp, a: AstArena, mut strs: StrTable, start: u
     }
 }
 
-/// Scans one statement.
+/// Scans one statement, one compile level deep.
 priv fn comp_scan_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, mut ns: NameTable) {
+    if sid == AST_NONE { return }
+    if comp_enter(mut c, a.stmts[sid].pos) == false { return }
+    comp_scan_stmt_body(mut c, a, mut strs, sid, mut ns)
+    comp_leave(mut c)
+}
+
+/// Scans one statement.
+priv fn comp_scan_stmt_body(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, mut ns: NameTable) {
     if sid == AST_NONE { return }
     let k: u8 = a.stmts[sid].kind
     if k == STMT_BLOCK {
@@ -939,8 +1014,17 @@ priv fn comp_scan_object(mut c: Comp, a: AstArena, mut strs: StrTable, start: u3
     }
 }
 
-/// Scans one expression.
+/// Scans one expression, one compile level deep. A left-leaning member or binary
+/// spine recurses once per link, so the depth guard bounds it.
 priv fn comp_scan_expr(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32, mut ns: NameTable) {
+    if eid == AST_NONE { return }
+    if comp_enter(mut c, a.exprs[eid].pos) == false { return }
+    comp_scan_expr_body(mut c, a, mut strs, eid, mut ns)
+    comp_leave(mut c)
+}
+
+/// Scans one expression.
+priv fn comp_scan_expr_body(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32, mut ns: NameTable) {
     if eid == AST_NONE { return }
     let k: u8 = a.exprs[eid].kind
     if k == EXPR_IDENT {
@@ -1465,7 +1549,7 @@ priv fn comp_class(mut c: Comp, a: AstArena, mut strs: StrTable, key: u64, name_
             if fid != AST_NONE {
                 let key_sid: u32 = if a.props[idx].computed { ATOM_EMPTY } else { str_intern(mut strs, a.props[idx].key_str) }
                 let mp: u32 = comp_fn_begin(mut c, comp_key_prop(idx, COMP_TAG_METHOD), key_sid, a.exprs[fid].flag_a, a.exprs[fid].flag_b, false, CLASS_NONE, false, a.props[idx].pos, end_pos)
-                comp_fn_body(mut c, a, mut strs, a.exprs[fid].b, comp_func_plen(a, fid), a.exprs[fid].c, comp_func_blen(a, fid), AST_NONE, a.exprs[fid].flag_b, false, CLASS_NONE, false)
+                comp_fn_body(mut c, a, mut strs, a.exprs[fid].b, comp_func_plen(a, fid), a.exprs[fid].c, comp_func_blen(a, fid), AST_NONE, a.exprs[fid].flag_b, false, CLASS_NONE, false, ATOM_EMPTY, a.props[idx].pos)
                 comp_fn_end(mut c)
                 if a.props[idx].computed {
                     comp_expr(mut c, a, mut strs, a.props[idx].key_expr)
@@ -1505,7 +1589,7 @@ priv fn comp_class_ctor(mut c: Comp, a: AstArena, mut strs: StrTable, key: u64, 
     if ctor_at != COMP_NONE {
         let fid: u32 = a.props[ctor_at].val_expr
         let proto: u32 = comp_fn_begin(mut c, comp_key_prop(ctor_at, COMP_TAG_METHOD), ATOM_CONSTRUCTOR, a.exprs[fid].flag_a, a.exprs[fid].flag_b, false, ck, false, pos, end_pos)
-        comp_fn_body(mut c, a, mut strs, a.exprs[fid].b, comp_func_plen(a, fid), a.exprs[fid].c, comp_func_blen(a, fid), AST_NONE, a.exprs[fid].flag_b, has_fields, ck, false)
+        comp_fn_body(mut c, a, mut strs, a.exprs[fid].b, comp_func_plen(a, fid), a.exprs[fid].c, comp_func_blen(a, fid), AST_NONE, a.exprs[fid].flag_b, has_fields, ck, false, ATOM_EMPTY, pos)
         comp_fn_end(mut c)
         return proto
     }
@@ -1551,8 +1635,19 @@ priv fn comp_has_opt(a: AstArena, eid: u32) -> bool {
     false
 }
 
-/// Compiles an expression, starting a short-circuit chain when it has one.
+/// Compiles an expression one compile level deep.
 priv fn comp_expr(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
+    if eid == AST_NONE {
+        comp_emit(mut c, OP_UNDEF, 0u32, 0u32, 0u32)
+        return
+    }
+    if comp_enter(mut c, a.exprs[eid].pos) == false { return }
+    comp_expr_body(mut c, a, mut strs, eid)
+    comp_leave(mut c)
+}
+
+/// Compiles an expression, starting a short-circuit chain when it has one.
+priv fn comp_expr_body(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
     if eid == AST_NONE {
         comp_emit(mut c, OP_UNDEF, 0u32, 0u32, 0u32)
         return
@@ -1612,9 +1707,17 @@ priv fn comp_member_tail(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32,
     }
 }
 
+/// Compiles one node of an optional chain, one compile level deep.
+priv fn comp_chain(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32, keep: bool) {
+    if eid == AST_NONE { return }
+    if comp_enter(mut c, a.exprs[eid].pos) == false { return }
+    comp_chain_body(mut c, a, mut strs, eid, keep)
+    comp_leave(mut c)
+}
+
 /// Compiles one node of an optional chain. Every short-circuit jump is recorded in
 /// `c.chain_pcs` and patched by the chain's owner.
-priv fn comp_chain(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32, keep: bool) {
+priv fn comp_chain_body(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32, keep: bool) {
     let k: u8 = a.exprs[eid].kind
     if k == EXPR_OPT_MEMBER {
         comp_chain(mut c, a, mut strs, a.exprs[eid].a, false)
@@ -1679,8 +1782,16 @@ priv fn comp_chain_opt_call(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u
     }
 }
 
-/// A call node: receiver, callee, arguments, `OP_CALL`.
+/// A call node, one compile level deep.
 priv fn comp_call_core(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
+    if eid == AST_NONE { return }
+    if comp_enter(mut c, a.exprs[eid].pos) == false { return }
+    comp_call_core_body(mut c, a, mut strs, eid)
+    comp_leave(mut c)
+}
+
+/// A call node: receiver, callee, arguments, `OP_CALL`.
+priv fn comp_call_core_body(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
     let pos: u32 = a.exprs[eid].pos
     let callee: u32 = a.exprs[eid].a
     if callee == AST_NONE {
@@ -2456,8 +2567,11 @@ priv fn comp_func_expr(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
     let end_pos: u32 = a.exprs[eid].end_pos
     let name: str = a.exprs[eid].str_val.clone()
     let name_sid: u32 = if name.len > 0u64 { str_intern(mut strs, name) } else { ATOM_EMPTY }
+    // A function expression's own name is visible inside it (so it can recurse); an
+    // object-literal method carries `op = 1` and binds no name of its own.
+    let self_sid: u32 = if a.exprs[eid].op == 0u8 { name_sid } else { ATOM_EMPTY }
     let proto: u32 = comp_fn_begin(mut c, comp_key_expr(eid), name_sid, a.exprs[eid].flag_a, a.exprs[eid].flag_b, false, CLASS_NONE, false, pos, end_pos)
-    comp_fn_body(mut c, a, mut strs, a.exprs[eid].b, comp_func_plen(a, eid), a.exprs[eid].c, comp_func_blen(a, eid), AST_NONE, a.exprs[eid].flag_b, false, CLASS_NONE, false)
+    comp_fn_body(mut c, a, mut strs, a.exprs[eid].b, comp_func_plen(a, eid), a.exprs[eid].c, comp_func_blen(a, eid), AST_NONE, a.exprs[eid].flag_b, false, CLASS_NONE, false, self_sid, pos)
     comp_fn_end(mut c)
     comp_emit(mut c, OP_CLOSURE, proto, 0u32, pos)
 }
@@ -2468,9 +2582,9 @@ priv fn comp_arrow(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
     let end_pos: u32 = a.exprs[eid].end_pos
     let proto: u32 = comp_fn_begin(mut c, comp_key_expr(eid), ATOM_EMPTY, a.exprs[eid].flag_a, false, true, CLASS_NONE, false, pos, end_pos)
     if a.exprs[eid].flag_b {
-        comp_fn_body(mut c, a, mut strs, a.exprs[eid].b, comp_func_plen(a, eid), 0u32, 0u32, a.exprs[eid].a, false, false, CLASS_NONE, true)
+        comp_fn_body(mut c, a, mut strs, a.exprs[eid].b, comp_func_plen(a, eid), 0u32, 0u32, a.exprs[eid].a, false, false, CLASS_NONE, true, ATOM_EMPTY, 0u32)
     } else {
-        comp_fn_body(mut c, a, mut strs, a.exprs[eid].b, comp_func_plen(a, eid), a.exprs[eid].c, a.exprs[eid].a, AST_NONE, false, false, CLASS_NONE, true)
+        comp_fn_body(mut c, a, mut strs, a.exprs[eid].b, comp_func_plen(a, eid), a.exprs[eid].c, a.exprs[eid].a, AST_NONE, false, false, CLASS_NONE, true, ATOM_EMPTY, 0u32)
     }
     comp_fn_end(mut c)
     comp_emit(mut c, OP_CLOSURE, proto, 0u32, pos)
@@ -2948,7 +3062,7 @@ priv fn comp_func_decl(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
     let name: str = a.stmts[sid].str_val.clone()
     let name_sid: u32 = if name.len > 0u64 { str_intern(mut strs, name) } else { ATOM_EMPTY }
     let proto: u32 = comp_fn_begin(mut c, comp_key_stmt(sid), name_sid, a.stmts[sid].flag_a, a.stmts[sid].flag_b, false, CLASS_NONE, false, a.stmts[sid].pos, a.stmts[sid].end_pos)
-    comp_fn_body(mut c, a, mut strs, a.stmts[sid].a, a.stmts[sid].b, a.stmts[sid].c, a.stmts[sid].d, AST_NONE, a.stmts[sid].flag_b, false, CLASS_NONE, false)
+    comp_fn_body(mut c, a, mut strs, a.stmts[sid].a, a.stmts[sid].b, a.stmts[sid].c, a.stmts[sid].d, AST_NONE, a.stmts[sid].flag_b, false, CLASS_NONE, false, ATOM_EMPTY, a.stmts[sid].pos)
     comp_fn_end(mut c)
     comp_emit(mut c, OP_CLOSURE, proto, 0u32, a.stmts[sid].pos)
     if name.len > 0u64 {
@@ -3003,6 +3117,23 @@ priv fn comp_arguments_local(mut c: Comp, mut strs: StrTable) {
     }
 }
 
+/// The read-only binding a named function expression makes for its own name, so
+/// `(function f() { return f(); })()` can call itself. `OP_CALLEE` is the running
+/// closure; the name is a cell when a nested function captures it.
+priv fn comp_self_bind(mut c: Comp, sid: u32, pos: u32) {
+    let f: u32 = c.cur_fn
+    let key: u64 = c.fns[f].key
+    // A parameter of the same name shadows the function's own name.
+    if comp_find_scope(c, comp_scope_start(c), sid) != COMP_NONE { return }
+    let cell: bool = comp_is_captured(c, key, sid)
+    let slot: u32 = comp_declare(mut c, sid, COMP_LK_CONST, false, true, cell)
+    comp_emit(mut c, OP_CALLEE, 0u32, 0u32, pos)
+    comp_emit(mut c, OP_SET_LOCAL, slot, 0u32, pos)
+    if cell {
+        comp_emit(mut c, OP_NEW_CELL, slot, 0u32, pos)
+    }
+}
+
 /// Binds the parameter list into slots 0..nparams-1.
 priv fn comp_fn_params(mut c: Comp, a: AstArena, mut strs: StrTable, ps: u32, pl: u32) {
     let f: u32 = c.cur_fn
@@ -3054,10 +3185,14 @@ priv fn comp_fn_params(mut c: Comp, a: AstArena, mut strs: StrTable, ps: u32, pl
     c.prog.protos[pi].length = length
 }
 
-/// Compiles the body of the running function.
-priv fn comp_fn_body(mut c: Comp, a: AstArena, mut strs: StrTable, ps: u32, pl: u32, bs: u32, bl: u32, expr_body: u32, is_gen: bool, ctor_fields: bool, ctor_kind: u8, is_arrow: bool) {
+/// Compiles the body of the running function. `self_sid` is a named function
+/// expression's own name atom (`ATOM_EMPTY` when it binds none), `self_pos` its position.
+priv fn comp_fn_body(mut c: Comp, a: AstArena, mut strs: StrTable, ps: u32, pl: u32, bs: u32, bl: u32, expr_body: u32, is_gen: bool, ctor_fields: bool, ctor_kind: u8, is_arrow: bool, self_sid: u32, self_pos: u32) {
     let f: u32 = c.cur_fn
     comp_fn_params(mut c, a, mut strs, ps, pl)
+    if self_sid != ATOM_EMPTY {
+        comp_self_bind(mut c, self_sid, self_pos)
+    }
     if is_arrow == false && c.fns[f].is_program == false {
         comp_arguments_local(mut c, mut strs)
     }
@@ -3447,8 +3582,16 @@ priv fn comp_switch_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32)
     comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
 }
 
-/// `try { } catch (e) { } finally { }`.
+/// `try { } catch (e) { } finally { }`, one compile level deep.
 priv fn comp_try_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
+    if sid == AST_NONE { return }
+    if comp_enter(mut c, a.stmts[sid].pos) == false { return }
+    comp_try_stmt_body(mut c, a, mut strs, sid)
+    comp_leave(mut c)
+}
+
+/// `try { } catch (e) { } finally { }`.
+priv fn comp_try_stmt_body(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
     let f: u32 = c.cur_fn
     let pos: u32 = a.stmts[sid].pos
     let ts: u32 = a.stmts[sid].a
@@ -3686,8 +3829,19 @@ priv fn comp_program_imports(mut c: Comp, a: AstArena, mut strs: StrTable, start
 // Statement dispatch
 // ---------------------------------------------------------------------------
 
-/// Compiles one statement, leaving exactly one completion value on the stack.
+/// Compiles one statement one compile level deep.
 priv fn comp_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
+    if sid == AST_NONE {
+        comp_emit(mut c, OP_UNDEF, 0u32, 0u32, 0u32)
+        return
+    }
+    if comp_enter(mut c, a.stmts[sid].pos) == false { return }
+    comp_stmt_body(mut c, a, mut strs, sid)
+    comp_leave(mut c)
+}
+
+/// Compiles one statement, leaving exactly one completion value on the stack.
+priv fn comp_stmt_body(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
     if sid == AST_NONE {
         comp_emit(mut c, OP_UNDEF, 0u32, 0u32, 0u32)
         return
@@ -3785,6 +3939,10 @@ priv fn comp_program_body(mut c: Comp, a: AstArena, mut strs: StrTable, start: u
 /// Compiles an already parsed program body into a fresh program image.
 fn comp_compile_ast(arena: AstArena, body_start: u32, body_len: u32, src: str, module_name: str, mut strs: StrTable) -> CompileResult {
     let program: ProgramData = bc_program_new(src, module_name)
+    // A program may emit 64 instructions per source byte plus a base, never more than
+    // the absolute ceiling: nested `try/finally` multiplies bytecode per source byte.
+    let budget: u64 = src.len * COMP_INSTS_PER_BYTE + COMP_INSTS_BASE
+    let max_insts: u64 = if budget > COMP_MAX_INSTS { COMP_MAX_INSTS } else { budget }
     let c: Comp = Comp {
         prog: program
         fns: []
@@ -3797,12 +3955,30 @@ fn comp_compile_ast(arena: AstArena, body_start: u32, body_len: u32, src: str, m
         pending_labels: []
         failed: false
         error: comp_diag(DIAG_PARSE_ERROR, "")
+        max_insts: max_insts
+        total_insts: 0u64
+        comp_depth: 0u32
+        has_err: false
+        err_msg: ""
+        err_pos: 0u32
     }
     comp_scan_program(mut c, arena, mut strs, body_start, body_len)
+    if c.has_err {
+        let msg: str = c.err_msg.clone()
+        let at: u32 = c.err_pos
+        let err: Diagnostic = diag_parse(msg, src, at)
+        return comp_fail(move c.prog, move err)
+    }
     let name_id: u32 = str_intern(mut strs, module_name)
     comp_fn_begin(mut c, 0u64, name_id, true, false, false, CLASS_NONE, true, 0u32, src.len.to_u32())
     comp_program_body(mut c, arena, mut strs, body_start, body_len)
     comp_fn_end(mut c)
+    if c.has_err {
+        let msg: str = c.err_msg.clone()
+        let at: u32 = c.err_pos
+        let err: Diagnostic = diag_parse(msg, src, at)
+        return comp_fail(move c.prog, move err)
+    }
     comp_ok(move c.prog)
 }
 

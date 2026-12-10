@@ -392,6 +392,8 @@ Promise.resolve().then(function () { log.push("a") });
 log.push("b");
 (async function () { log.push("c"); await null; log.push("d") })();
 log.push("e");
+await null;
+await null;
 log.join(",")
 """)
         assert got == "b,c,e,a,d"

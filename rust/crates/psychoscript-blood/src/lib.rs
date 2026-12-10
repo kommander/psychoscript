@@ -33,9 +33,11 @@ pub use serde_json::{self, Map, Value as Json};
 
 use std::cell::RefCell;
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 /// The ABI version the linked `libpsychoscript_blood` implements.
@@ -663,13 +665,32 @@ const OUT_BUF_INITIAL: usize = 64 * 1024;
 /// How many times a buffer too small is grown before the call gives up.
 const GROW_ATTEMPTS: usize = 4;
 
+/// The largest answer a callback caches for Blood's retry. Blood never retries past 16 MiB (and
+/// refuses an answer above the run's heap budget first), so a larger answer would never be read back.
+const CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// FNV-1a's 64-bit offset basis and prime, for the `keys` answers a path names.
+const FNV_OFFSET: u64 = 0x0000_cbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// What a callback's oversized answer is cached as, so Blood's retry with a bigger buffer reads the
+/// answer instead of running the host body a second time: the call it answered, and its JSON bytes.
+type AnswerCache = Mutex<Option<(u64, Vec<u8>)>>;
+
 struct HostBinding {
     function: HostFunction,
+    /// The answer a call asked more room for, waiting for Blood to repeat the same `call_id`.
+    cache: AnswerCache,
+    /// The run's `timeout_ms` budget in milliseconds, `0` for none. Shared with `Handle` so a limit
+    /// installed after the function was registered still bounds the async call it drives.
+    timeout_ms: Arc<AtomicU64>,
 }
 
 struct NamespaceBinding {
     name: String,
     namespace: Namespace,
+    /// The last oversized answer (a `keys` list or a `call` value), served to Blood's retry.
+    cache: AnswerCache,
 }
 
 /// One handle to a `PsRuntime`, and the boxed Rust callbacks its registrations point at. The
@@ -682,6 +703,9 @@ struct Handle {
     host_fns: RefCell<Vec<Box<HostBinding>>>,
     #[allow(clippy::vec_box)]
     namespaces: RefCell<Vec<Box<NamespaceBinding>>>,
+    /// The run's `timeout_ms` budget in milliseconds, `0` for none, shared with every binding so an
+    /// async host call parks against the same deadline the Blood VM enforces.
+    timeout_ms: Arc<AtomicU64>,
 }
 
 impl Drop for Handle {
@@ -740,6 +764,7 @@ impl Runtime {
                 rt,
                 host_fns: RefCell::new(Vec::new()),
                 namespaces: RefCell::new(Vec::new()),
+                timeout_ms: Arc::new(AtomicU64::new(0)),
             }),
         })
     }
@@ -800,7 +825,15 @@ impl Runtime {
                 limits.slice_ms.unwrap_or(0),
             )
         };
-        abi_result(code as i64)
+        let accepted = abi_result(code as i64);
+        if accepted.is_ok() {
+            // The Blood VM enforces `timeout_ms` on its own; an async host body runs outside it, so
+            // the same deadline bounds `block_on_with_timeout`.
+            self.handle
+                .timeout_ms
+                .store(limits.timeout_ms.unwrap_or(0), Ordering::Relaxed);
+        }
+        accepted
     }
 
     /// Sets how host calls translate program functions and promises.
@@ -839,15 +872,23 @@ impl Runtime {
 
     /// Registers a host function, or says why the runtime refused it.
     pub fn try_host_fn(&self, name: &str, function: HostFunction) -> Result<(), String> {
-        let flags = if function.durable {
-            ffi::HOST_FLAG_DURABLE | ffi::HOST_FLAG_ASYNC
-        } else if function.async_fn.is_some() {
-            ffi::HOST_FLAG_ASYNC
-        } else {
-            ffi::HOST_FLAG_SYNC
-        };
+        // `HOST_FLAG_IDEMPOTENT` lets Blood repeat a call whose answer needed more room than its
+        // buffer. The answer cache serves that repeat, so the body runs exactly once: the flag
+        // describes the retry, not the host's own side effects.
+        let flags = ffi::HOST_FLAG_IDEMPOTENT
+            | if function.durable {
+                ffi::HOST_FLAG_DURABLE | ffi::HOST_FLAG_ASYNC
+            } else if function.async_fn.is_some() {
+                ffi::HOST_FLAG_ASYNC
+            } else {
+                ffi::HOST_FLAG_SYNC
+            };
         let length = function.length;
-        let binding = Box::new(HostBinding { function });
+        let binding = Box::new(HostBinding {
+            function,
+            cache: Mutex::new(None),
+            timeout_ms: Arc::clone(&self.handle.timeout_ms),
+        });
         let user_data = (&*binding as *const HostBinding) as usize as u64;
         let callback = host_invoke_trampoline as *const () as usize as u64;
         let code = unsafe {
@@ -882,6 +923,7 @@ impl Runtime {
         let binding = Box::new(NamespaceBinding {
             name: name.to_owned(),
             namespace,
+            cache: Mutex::new(None),
         });
         let user_data = (&*binding as *const NamespaceBinding) as usize as u64;
         let keys = ns_keys_trampoline as *const () as usize as u64;
@@ -1359,18 +1401,22 @@ enum HostAnswer {
     Suspend,
 }
 
-/// Runs a host function's body: a durable function never runs, an async one is driven to its end, a
-/// sync one reads a lent typed array in place.
+/// Runs a host function's body: a durable function never runs, an async one is driven to its end
+/// under the run's remaining `timeout_ms`, a sync one reads a lent typed array in place.
 fn answer_host(
     function: &HostFunction,
     args: Vec<HostValue>,
     lent: Option<TypedArray<'_>>,
+    timeout_ms: Option<u64>,
 ) -> Result<HostAnswer, HostError> {
     if function.durable {
         return Ok(HostAnswer::Suspend);
     }
     if let Some(body) = &function.async_fn {
-        return Ok(HostAnswer::Value(block_on(body(args))?));
+        return Ok(HostAnswer::Value(block_on_with_timeout(
+            body(args),
+            timeout_ms,
+        )??));
     }
     if let Some(body) = &function.sync {
         return Ok(HostAnswer::Value(body(args, lent)?));
@@ -1381,9 +1427,17 @@ fn answer_host(
     ))
 }
 
+/// The `timeout_ms` a binding's async calls are bounded by, `None` when the run has no deadline.
+fn binding_timeout(binding: &HostBinding) -> Option<u64> {
+    match binding.timeout_ms.load(Ordering::Relaxed) {
+        0 => None,
+        millis => Some(millis),
+    }
+}
+
 unsafe extern "C" fn host_invoke_trampoline(
     user_data: u64,
-    _call_id: u64,
+    call_id: u64,
     _path_ptr: *const u8,
     _path_len: usize,
     args_ptr: *const u8,
@@ -1394,28 +1448,50 @@ unsafe extern "C" fn host_invoke_trampoline(
     out_ptr: *mut u8,
     out_len: usize,
 ) -> i64 {
-    // SAFETY: `user_data` is the `HostBinding` box `Runtime::try_host_fn` keeps alive for the
-    // runtime's life; Blood passes back exactly what was registered, and never calls after the free.
-    let binding: &HostBinding = unsafe { &*(user_data as *const HostBinding) };
+    // SAFETY: `out_ptr`/`out_len` is the buffer Blood owns for the duration of this call, and it is
+    // also where a caught panic's message goes below.
     let out: &mut [u8] = unsafe { out_bytes(out_ptr, out_len) };
-    let args: &[u8] = unsafe { view(args_ptr, args_len) };
-    let mut values = parse_host_args(args);
-    let lent = lend(lent_ptr, lent_len, lent_elem_kind);
-    if let Some(typed) = lent {
-        let copy = HostValue::TypedBytes {
-            elem_kind: typed.elem_kind,
-            bytes: typed.bytes.to_vec(),
-        };
-        if values.is_empty() {
-            values.push(copy);
-        } else {
-            values[0] = copy;
+    // A host body is arbitrary Rust: a panic in it must become a callback error, never an unwind
+    // across this `extern "C"` frame (which aborts the whole process).
+    let answered = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `user_data` is the `HostBinding` box `Runtime::try_host_fn` keeps alive for the
+        // runtime's life; Blood passes back exactly what was registered, and never calls after the free.
+        let binding: &HostBinding = unsafe { &*(user_data as *const HostBinding) };
+        if let Some(bytes) = take_cached(&binding.cache, call_id, out.len()) {
+            return write_out(out, &bytes, false);
         }
-    }
-    match answer_host(&binding.function, values, lent) {
-        Ok(HostAnswer::Suspend) => ffi::PS_CB_SUSPEND,
-        Ok(HostAnswer::Value(value)) => write_json_out(out, &value.to_json()),
-        Err(error) => write_host_error(out, &error),
+        let args: &[u8] = unsafe { view(args_ptr, args_len) };
+        let mut values = parse_host_args(args);
+        let lent = lend(lent_ptr, lent_len, lent_elem_kind);
+        if let Some(typed) = lent {
+            let copy = HostValue::TypedBytes {
+                elem_kind: typed.elem_kind,
+                bytes: typed.bytes.to_vec(),
+            };
+            if values.is_empty() {
+                values.push(copy);
+            } else {
+                values[0] = copy;
+            }
+        }
+        let timeout_ms = binding_timeout(binding);
+        match answer_host(&binding.function, values, lent, timeout_ms) {
+            Ok(HostAnswer::Suspend) => {
+                clear_cached(&binding.cache);
+                ffi::PS_CB_SUSPEND
+            }
+            Ok(HostAnswer::Value(value)) => {
+                write_cached_json_out(out, &binding.cache, call_id, &value.to_json())
+            }
+            Err(error) => {
+                clear_cached(&binding.cache);
+                write_host_error(out, &error)
+            }
+        }
+    }));
+    match answered {
+        Ok(code) => code,
+        Err(payload) => write_host_panic(out, &payload),
     }
 }
 
@@ -1427,23 +1503,39 @@ unsafe extern "C" fn ns_keys_trampoline(
     out_len: usize,
 ) -> i64 {
     // SAFETY: as in `host_invoke_trampoline`: the namespace box outlives the registration.
-    let binding: &NamespaceBinding = unsafe { &*(user_data as *const NamespaceBinding) };
     let out: &mut [u8] = unsafe { out_bytes(out_ptr, out_len) };
-    let raw: &[u8] = unsafe { view(path_ptr, path_len) };
-    let raw_text = parse_path(raw);
-    let path = relative_path(&binding.name, &raw_text);
-    match (binding.namespace.keys)(path) {
-        Ok(keys) => write_json_out(
-            out,
-            &Json::Array(keys.into_iter().map(Json::String).collect()),
-        ),
-        Err(error) => write_host_error(out, &error),
+    let answered = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let binding: &NamespaceBinding = unsafe { &*(user_data as *const NamespaceBinding) };
+        let raw: &[u8] = unsafe { view(path_ptr, path_len) };
+        let raw_text = parse_path(raw);
+        let path = relative_path(&binding.name, &raw_text);
+        // `keys` has no call id in the ABI, so its answer is cached under the path it names.
+        let key = keys_cache_key(path.as_bytes());
+        if let Some(bytes) = take_cached(&binding.cache, key, out.len()) {
+            return write_out(out, &bytes, false);
+        }
+        match (binding.namespace.keys)(path) {
+            Ok(keys) => write_cached_json_out(
+                out,
+                &binding.cache,
+                key,
+                &Json::Array(keys.into_iter().map(Json::String).collect()),
+            ),
+            Err(error) => {
+                clear_cached(&binding.cache);
+                write_host_error(out, &error)
+            }
+        }
+    }));
+    match answered {
+        Ok(code) => code,
+        Err(payload) => write_host_panic(out, &payload),
     }
 }
 
 unsafe extern "C" fn ns_call_trampoline(
     user_data: u64,
-    _call_id: u64,
+    call_id: u64,
     path_ptr: *const u8,
     path_len: usize,
     args_ptr: *const u8,
@@ -1455,35 +1547,47 @@ unsafe extern "C" fn ns_call_trampoline(
     out_len: usize,
 ) -> i64 {
     // SAFETY: as in `host_invoke_trampoline`.
-    let binding: &NamespaceBinding = unsafe { &*(user_data as *const NamespaceBinding) };
     let out: &mut [u8] = unsafe { out_bytes(out_ptr, out_len) };
-    let raw: &[u8] = unsafe { view(path_ptr, path_len) };
-    let args: &[u8] = unsafe { view(args_ptr, args_len) };
-    let raw_text = parse_path(raw);
-    let path = relative_path(&binding.name, &raw_text).to_owned();
-    let mut values = parse_host_args(args);
-    let lent = lend(lent_ptr, lent_len, lent_elem_kind);
-    if let Some(typed) = lent {
-        let copy = HostValue::TypedBytes {
-            elem_kind: typed.elem_kind,
-            bytes: typed.bytes.to_vec(),
-        };
-        if values.is_empty() {
-            values.push(copy);
-        } else {
-            values[0] = copy;
+    let answered = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let binding: &NamespaceBinding = unsafe { &*(user_data as *const NamespaceBinding) };
+        if let Some(bytes) = take_cached(&binding.cache, call_id, out.len()) {
+            return write_out(out, &bytes, false);
         }
-    }
-    match (binding.namespace.call)(&path, values, lent) {
-        Ok(value) => write_json_out(out, &value.to_json()),
-        Err(error) => write_host_error(out, &error),
+        let raw: &[u8] = unsafe { view(path_ptr, path_len) };
+        let args: &[u8] = unsafe { view(args_ptr, args_len) };
+        let raw_text = parse_path(raw);
+        let path = relative_path(&binding.name, &raw_text).to_owned();
+        let mut values = parse_host_args(args);
+        let lent = lend(lent_ptr, lent_len, lent_elem_kind);
+        if let Some(typed) = lent {
+            let copy = HostValue::TypedBytes {
+                elem_kind: typed.elem_kind,
+                bytes: typed.bytes.to_vec(),
+            };
+            if values.is_empty() {
+                values.push(copy);
+            } else {
+                values[0] = copy;
+            }
+        }
+        match (binding.namespace.call)(&path, values, lent) {
+            Ok(value) => write_cached_json_out(out, &binding.cache, call_id, &value.to_json()),
+            Err(error) => {
+                clear_cached(&binding.cache);
+                write_host_error(out, &error)
+            }
+        }
+    }));
+    match answered {
+        Ok(code) => code,
+        Err(payload) => write_host_panic(out, &payload),
     }
 }
 
 /// A typed array the program lent to a synchronous call, when it lent one. Blood passes
 /// `ffi::HOST_NO_LEND_KIND` when it lent nothing.
 fn lend<'a>(ptr: *const u8, len: usize, elem_kind: u32) -> Option<TypedArray<'a>> {
-    if elem_kind == ffi::HOST_NO_LEND_KIND || (len == 0 && elem_kind == 0) {
+    if elem_kind == ffi::HOST_NO_LEND_KIND {
         return None;
     }
     // SAFETY: Blood lent `len` valid bytes at `ptr` for the duration of this callback.
@@ -1526,7 +1630,104 @@ fn relative_path<'a>(name: &str, path: &'a str) -> &'a str {
     }
 }
 
+/// Computes a stable cache key for `ns_keys` (which has no `call_id` in the C ABI).
+fn keys_cache_key(path: &[u8]) -> u64 {
+    let mut h: u64 = FNV_OFFSET;
+    for &b in path {
+        h ^= b as u64;
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h | (1u64 << 63)
+}
+
+/// Returns and removes a cached oversized response when `key` matches and `out_len` is big enough.
+fn take_cached(cache: &AnswerCache, key: u64, out_len: usize) -> Option<Vec<u8>> {
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_key, bytes)) = guard.as_ref()
+        && *cached_key == key
+        && bytes.len() <= out_len
+    {
+        return guard.take().map(|(_, b)| b);
+    }
+    None
+}
+
+fn clear_cached(cache: &AnswerCache) {
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
+
+/// Serializes `value` as JSON; if it overflows `out`, caches it under `key` so a retry avoids
+/// double-executing the host closure.
+fn write_cached_json_out(out: &mut [u8], cache: &AnswerCache, key: u64, value: &Json) -> i64 {
+    let text = serde_json::to_vec(value).unwrap_or_else(|_| b"null".to_vec());
+    if text.len() > out.len() {
+        let len = text.len() as i64;
+        if text.len() <= CACHE_MAX_BYTES {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some((key, text));
+        }
+        return len;
+    }
+    clear_cached(cache);
+    write_out(out, &text, false)
+}
+
+/// Converts a caught Rust panic payload into a `PS_CB_ERR_GENERIC` error message in `out`.
+fn write_host_panic(out: &mut [u8], payload: &(dyn std::any::Any + Send)) -> i64 {
+    let detail = if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_owned()
+    };
+    let msg = format!("Host callback panicked: {detail}");
+    write_out(out, msg.as_bytes(), true);
+    ffi::PS_CB_ERR_GENERIC
+}
+
+/// Drives an async host future to completion, bounded by `timeout_ms` when set.
+fn block_on_with_timeout<F: Future>(
+    future: F,
+    timeout_ms: Option<u64>,
+) -> Result<F::Output, HostError> {
+    struct Unpark(std::thread::Thread);
+    impl std::task::Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker: std::task::Waker = Arc::new(Unpark(std::thread::current())).into();
+    let mut context = Context::from_waker(&waker);
+    let mut future = Box::pin(future);
+    let deadline =
+        timeout_ms.map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+    loop {
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(value) => return Ok(value),
+            Poll::Pending => match deadline {
+                Some(dl) => {
+                    let now = std::time::Instant::now();
+                    if now >= dl {
+                        return Err(HostError::new(
+                            "TimeoutExceeded",
+                            "Async host call timed out.",
+                        ));
+                    }
+                    std::thread::park_timeout(dl.saturating_duration_since(now));
+                }
+                None => std::thread::park(),
+            },
+        }
+    }
+}
+
 /// Writes a value's JSON into `out`, answers the whole length it needed.
+#[allow(dead_code)]
 fn write_json_out(out: &mut [u8], value: &Json) -> i64 {
     let text = serde_json::to_vec(value).unwrap_or_else(|_| b"null".to_vec());
     write_out(out, &text, false)
@@ -1600,6 +1801,7 @@ unsafe fn out_bytes<'a>(ptr: *mut u8, len: usize) -> &'a mut [u8] {
 }
 
 /// Drives a host function's future to its end on this thread, parking until it is woken.
+#[allow(dead_code)]
 fn block_on<F: Future>(future: F) -> F::Output {
     struct Unpark(std::thread::Thread);
     impl std::task::Wake for Unpark {

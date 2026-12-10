@@ -250,6 +250,25 @@ fn bi_typed_charge(mut vm: Vm, bytes: u64) -> bool {
     true
 }
 
+/// Keeps `id` reachable while a user callback runs, answering its previous flags.
+///
+/// A native's receiver and its buffer object live only in Rust locals while `ToNumber` /
+/// `ToInteger` run a nested interpreter loop that collects garbage, so both must be pinned.
+priv fn bi_typed_hold(mut vm: Vm, id: u32) -> u8 {
+    let at: u64 = id.to_u64()
+    if at >= vm.heap.objs.len() { return 0u8 }
+    let old: u8 = vm.heap.objs[at].flags
+    vm.heap.objs[at].flags = old | OBJ_BUILTIN
+    old
+}
+
+/// Drops the temporary pin `bi_typed_hold` took.
+priv fn bi_typed_release(mut vm: Vm, id: u32, old: u8) {
+    let at: u64 = id.to_u64()
+    if at >= vm.heap.objs.len() { return }
+    if (old & OBJ_BUILTIN) == 0u8 { vm.heap.objs[at].flags = vm.heap.objs[at].flags & 0x7fu8 }
+}
+
 // -- argument helpers --------------------------------------------------------
 
 /// Argument `i` as a number and whether it was supplied. `.None` when ToNumber failed.
@@ -388,6 +407,24 @@ fn bi_typed_fits(vm: Vm, store_id: u64, at: u64, width: u64) -> bool {
     let n: u64 = vm.heap.storages[store_id].data.len()
     if at > n { return false }
     n - at >= width
+}
+
+/// Whether `view`'s whole window still lies inside a live, attached store.
+///
+/// A `detach()` or a shrinking store can strand a view: the byte window is re-checked
+/// against the current store length (and the element count against the byte window) before
+/// any native touches storage bytes directly.
+fn bi_typed_view_fits(vm: Vm, view: TypedViewObj) -> bool {
+    let sid: u64 = view.store_id.to_u64()
+    if sid >= vm.heap.storages.len() { return false }
+    if vm.heap.storages[sid].detached { return false }
+    let n: u64 = vm.heap.storages[sid].data.len()
+    if view.byte_offset > n { return false }
+    if view.byte_len > n - view.byte_offset { return false }
+    if view.elem_kind == ELEM_DATA_VIEW || view.elem_kind == ELEM_ARRAY_BUFFER { return true }
+    let esz: u64 = obj_elem_size(view.elem_kind)
+    if esz == 0u64 { return false }
+    view.elem_len <= view.byte_len / esz
 }
 
 /// `2^k` for the widths a sign extension needs.
@@ -641,10 +678,18 @@ fn bi_typed_read_all(mut vm: Vm, obj_id: u32) -> Vec<Slot> {
 }
 
 /// Copy bytes `[from, to)` of `store_id` into a fresh owner.
+///
+/// `to <= from` is the empty range: `Buffer.from('hello').toString('utf8', 5, 2)` must answer
+/// `""` rather than underflow `to - from` and trap on the capacity request.
 fn bi_typed_copy_range(vm: Vm, store_id: u64, from: u64, to: u64) -> Vec<u8> {
-    let out: Vec<u8> = std.Vec.with_capacity<u8>(to - from)
+    if to <= from { return std.Vec.new<u8>() }
+    if store_id >= vm.heap.storages.len() { return std.Vec.new<u8>() }
+    let n: u64 = vm.heap.storages[store_id].data.len()
+    let hi: u64 = if to > n { n } else { to }
+    if from >= hi { return std.Vec.new<u8>() }
+    let out: Vec<u8> = std.Vec.with_capacity<u8>(hi - from)
     let i: u64 = from
-    while i < to {
+    while i < hi {
         out.push(vm.heap.storages[store_id].data[i])
         i += 1u64
     }
@@ -771,7 +816,7 @@ fn bi_typed_dv_get(mut vm: Vm, t: u32, this_val: Slot, args: Vec<Slot>) -> Slot 
                 let view_opt: Option<TypedViewObj> = bi_typed_view_of(vm, view_id)
                 if view_opt is .Some(view) {
                     let width: u64 = bi_typed_dv_width(t)
-                    if at0 + width > view.byte_len {
+                    if at0 + width > view.byte_len || !bi_typed_view_fits(vm, view) {
                         vm_throw_range(mut vm, "Offset is outside the bounds of the DataView")
                         return SLOT_UNDEF
                     }
@@ -803,7 +848,7 @@ fn bi_typed_dv_set(mut vm: Vm, t: u32, this_val: Slot, args: Vec<Slot>) -> Slot 
                     let view_opt: Option<TypedViewObj> = bi_typed_view_of(vm, view_id)
                     if view_opt is .Some(view) {
                         let width: u64 = bi_typed_dv_width(t)
-                        if at0 + width > view.byte_len {
+                        if at0 + width > view.byte_len || !bi_typed_view_fits(vm, view) {
                             vm_throw_range(mut vm, "Offset is outside the bounds of the DataView")
                             return SLOT_UNDEF
                         }
@@ -1576,15 +1621,34 @@ fn bi_typed_ta_method_view(mut vm: Vm, op: u32, this_val: Slot, id: u32, view: T
         return SLOT_UNDEF
     }
     if op == 4u32 {
+        // ToNumber on the value and ToInteger on start/end run user valueOf callbacks that can
+        // detach the buffer, collect the receiver, or shrink the store: pin both objects across
+        // the conversions, then re-read and re-validate the view before writing any byte.
         let val: Slot = if args.len() > 0u64 { args[0] } else { SLOT_UNDEF }
+        let keep_view: u8 = bi_typed_hold(mut vm, id)
+        let boff: i32 = view.buffer_obj
+        let keep_buf: u8 = if boff >= 0i32 { bi_typed_hold(mut vm, boff.to_u64().to_u32()) } else { 0u8 }
         let bits: Option<u64> = bi_typed_slot_to_bits(mut vm, kind, val)
         if bits is .Some(b) {
             let r: Option<(u64, u64)> = bi_typed_range2(mut vm, args, 1u64, n)
             if r is .Some(rp) {
-                bi_typed_fill_bits(mut vm, view, rp.0, rp.1, b)
-                return this_val
+                let live: Option<TypedViewObj> = bi_typed_view_of(vm, id)
+                if live is .Some(lv) {
+                    if bi_typed_view_fits(vm, lv) {
+                        let hi: u64 = if rp.1 > lv.elem_len { lv.elem_len } else { rp.1 }
+                        let lo: u64 = if rp.0 > hi { hi } else { rp.0 }
+                        if lo < hi {
+                            bi_typed_fill_bits(mut vm, lv, lo, hi, b)
+                        }
+                        if boff >= 0i32 { bi_typed_release(mut vm, boff.to_u64().to_u32(), keep_buf) }
+                        bi_typed_release(mut vm, id, keep_view)
+                        return this_val
+                    }
+                }
             }
         }
+        if boff >= 0i32 { bi_typed_release(mut vm, boff.to_u64().to_u32(), keep_buf) }
+        bi_typed_release(mut vm, id, keep_view)
         return SLOT_UNDEF
     }
     if op == 5u32 {
@@ -2288,6 +2352,7 @@ fn bi_typed_chunk_slot(mut vm: Vm, opt: Slot, label: str) -> Option<u32> needs {
 
 /// Write `bytes` into the start of `view` and answer how many were written.
 fn bi_typed_u8_set_bytes(mut vm: Vm, view: TypedViewObj, bytes: Vec<u8>) -> u64 {
+    if !bi_typed_view_fits(vm, view) { return 0u64 }
     let n: u64 = view.elem_len
     let count: u64 = if bytes.len() < n { bytes.len() } else { n }
     let sid: u64 = view.store_id.to_u64()
@@ -2931,6 +2996,7 @@ fn bi_typed_append_bytes(mut vm: Vm, s: Slot, mut out: Vec<u8>, take: u64) -> bo
     if uv is .Some(vid) {
         let vopt: Option<TypedViewObj> = bi_typed_view_of(vm, vid)
         if vopt is .Some(view) {
+            if !bi_typed_view_fits(vm, view) { return false }
             let sid: u64 = view.store_id.to_u64()
             let n2: u64 = if view.byte_len < take { view.byte_len } else { take }
             let k: u64 = 0
@@ -2945,11 +3011,13 @@ fn bi_typed_append_bytes(mut vm: Vm, s: Slot, mut out: Vec<u8>, take: u64) -> bo
     let ab: Option<u32> = bi_typed_array_buffer_of(vm, s)
     if ab is .Some(bobj) {
         let sid2: u32 = vm.heap.objs[bobj.to_u64()].payload
-        let full: u64 = vm.heap.storages[sid2.to_u64()].data.len()
+        let srow: u64 = sid2.to_u64()
+        if srow >= vm.heap.storages.len() || vm.heap.storages[srow].detached { return false }
+        let full: u64 = vm.heap.storages[srow].data.len()
         let n3: u64 = if full < take { full } else { take }
         let j: u64 = 0
         while j < n3 {
-            out.push(vm.heap.storages[sid2.to_u64()].data[j])
+            out.push(vm.heap.storages[srow].data[j])
             j += 1u64
         }
         return true
@@ -3120,6 +3188,7 @@ fn bi_typed_buf_to_string(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot n
                 }
                 let r: Option<(u64, u64)> = bi_typed_range2(mut vm, args, 1u64, view.byte_len)
                 if r is .Some(rp) {
+                    if rp.1 <= rp.0 { return val_str(ATOM_EMPTY) }
                     let bytes: Vec<u8> = bi_typed_copy_range(vm, view.store_id.to_u64(), view.byte_offset + rp.0, view.byte_offset + rp.1)
                     let sid: u32 = bi_typed_decode_bytes(mut vm, bytes, code)
                     return val_str(sid)
@@ -3283,7 +3352,7 @@ fn bi_typed_buf_write(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
                         return SLOT_UNDEF
                     }
                     let second_is_str: bool = args.len() > 2u64 && val_is_str(args[2])
-                    let len: u64 = if second_is_str || args.len() <= 2u64 || val_is_undef(args[2]) {
+                    let raw_len: u64 = if second_is_str || args.len() <= 2u64 || val_is_undef(args[2]) {
                         total - offset
                     } else {
                         let lv: Option<f64> = ops_to_number(mut vm, args[2])
@@ -3293,12 +3362,19 @@ fn bi_typed_buf_write(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
                             return SLOT_UNDEF
                         }
                     }
+                    // Clamp the requested length to the bytes left after `offset` so a long
+                    // string with an oversize length can never write past the view.
+                    let len: u64 = if offset >= total { 0u64 } else if raw_len > total - offset { total - offset } else { raw_len }
                     let enc_index: u64 = if second_is_str { 2u64 } else { 3u64 }
                     let enc: Option<u8> = bi_typed_enc_arg(mut vm, args, enc_index)
                     if enc is .Some(code) {
                         let bytes: Option<Vec<u8>> = bi_typed_encode_str(mut vm, sid, code)
                         if bytes is .Some(b) {
                             let keep: u64 = if b.len() < len { b.len() } else { len }
+                            if !bi_typed_view_fits(vm, view) {
+                                vm_throw_range(mut vm, "The value of \"offset\" is out of range")
+                                return SLOT_UNDEF
+                            }
                             let store: u64 = view.store_id.to_u64()
                             let i: u64 = 0
                             while i < keep {
@@ -3499,8 +3575,14 @@ fn bi_typed_buf_read(mut vm: Vm, code: u32, this_val: Slot, args: Vec<Slot>) -> 
             let width: u64 = bi_typed_rw_width(code)
             let oi: Option<(bool, f64)> = bi_typed_arg_integer(mut vm, args, 0u64)
             if oi is .Some(op) {
+                // ToInteger may answer 2e19: refuse anything negative, non-finite or past the
+                // view BEFORE it is cast to u64, where it would wrap and index out of bounds.
+                if op.0 && (op.1 < 0.0f64 || !std.f64.is_finite(op.1) || op.1 > view.byte_len.to_f64()) {
+                    vm_throw_range(mut vm, "The value of \"offset\" is out of range")
+                    return SLOT_UNDEF
+                }
                 let off: u64 = if op.0 && op.1 > 0.0f64 { op.1.to_u64() } else { 0u64 }
-                if off + width > view.byte_len {
+                if off + width > view.byte_len || !bi_typed_view_fits(vm, view) {
                     vm_throw_range(mut vm, "The value of \"offset\" is out of range")
                     return SLOT_UNDEF
                 }
@@ -3527,8 +3609,12 @@ fn bi_typed_buf_write_num(mut vm: Vm, code: u32, this_val: Slot, args: Vec<Slot>
                 let width: u64 = bi_typed_rw_width(code)
                 let oi: Option<(bool, f64)> = bi_typed_arg_integer(mut vm, args, 0u64)
                 if oi is .Some(op) {
+                    if op.0 && (op.1 < 0.0f64 || !std.f64.is_finite(op.1) || op.1 > view.byte_len.to_f64()) {
+                        vm_throw_range(mut vm, "The value of \"offset\" is out of range")
+                        return SLOT_UNDEF
+                    }
                     let off: u64 = if op.0 && op.1 > 0.0f64 { op.1.to_u64() } else { 0u64 }
-                    if off + width > view.byte_len {
+                    if off + width > view.byte_len || !bi_typed_view_fits(vm, view) {
                         vm_throw_range(mut vm, "The value of \"offset\" is out of range")
                         return SLOT_UNDEF
                     }

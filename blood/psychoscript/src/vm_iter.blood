@@ -12,8 +12,10 @@
 /// Cross-module convention with `vm.blood` (the only other writer of `GenObj`/`SavedFrame`):
 /// `OP_YIELD` saves the generator frame, sets `GenObj.state = GEN_SUSPENDED_YIELD` and leaves the
 /// yielded value in `vm.program_result`; finishing the base frame leaves the return value there
-/// too. `SavedFrame.handlers` are restored with their `sp` as recorded, so the VM records them
-/// frame-relative (`Handler.frame_idx` is rewritten here to the resumed frame index).
+/// too. `SavedFrame.handlers` are restored frame-relative: each `sp` is clipped to the frame's own
+/// slot count and the frame base is added, so `Handler.sp` always lands inside the resumed stack
+/// (and inside a `u32`) no matter what a restored frame recorded. `Handler.frame_idx` is rewritten
+/// here to the resumed frame's index.
 namespace ps;
 
 // -- native ids (100..=199) ---------------------------------------------------------------
@@ -1344,10 +1346,18 @@ fn iter_gen_resume(mut vm: Vm, gen_obj_id: u32, req_kind: u8, arg: Slot) -> Slot
 
     let hbase: u64 = vm.handlers.len()
     let fbase: u64 = vm.frames.len()
+    // A handler's saved `sp` is relative to the frame, so it must land inside this frame's slots;
+    // a restored one may name anything at all. Clamping it here (as `prom_restore_handlers` does)
+    // keeps `sp + base` inside a `u32` and leaves every unwinding cut inside the stack.
+    let frame_slots: u64 = saved.locals.len() + saved.stack.len()
     for h in saved.handlers {
+        let want: u64 = h.sp.to_u64()
+        let relative: u64 = if want > frame_slots { frame_slots } else { want }
+        let absolute: u64 = gc_add_saturating(base, relative)
+        let sp: u64 = if absolute > std.u32.MAX.to_u64() { std.u32.MAX.to_u64() } else { absolute }
         vm.handlers.push(Handler {
             pc: h.pc,
-            sp: h.sp + base.to_u32(),
+            sp: sp.to_u32(),
             is_finally: h.is_finally,
             frame_idx: fbase.to_u32(),
         })

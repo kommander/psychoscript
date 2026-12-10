@@ -109,10 +109,10 @@ test "builtins: object create defineProperty descriptor freeze and seal" {
         assert tbi_text(mut rt, "(()=>{const d=Object.getOwnPropertyDescriptor({a:1},'a'); return d.value===1 && d.writable && d.enumerable && d.configurable})()") == "true"
         assert tbi_text(mut rt, "(()=>{const o={}; let v=0; Object.defineProperty(o,'x',{get(){return v},set(n){v=n}}); o.x=7; return o.x})()") == "7"
         assert tbi_text(mut rt, "(()=>{const o={}; Object.defineProperty(o,'x',{get(){return 1}}); const d=Object.getOwnPropertyDescriptor(o,'x'); return typeof d.get==='function' && d.set===undefined})()") == "true"
-        assert tbi_text(mut rt, "(()=>{const o=Object.freeze({a:1}); o.a=2; return o.a===1 && Object.isFrozen(o)})()") == "true"
-        assert tbi_text(mut rt, "(()=>{const o=Object.seal({a:1}); o.a=2; o.b=3; delete o.a; return Object.keys(o).join('')==='a' && o.a===2 && Object.isSealed(o) && !Object.isFrozen(o)})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const o=Object.freeze({a:1}); let threw=false; try{o.a=2}catch(e){threw=e instanceof TypeError} return threw && o.a===1 && Object.isFrozen(o)})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const o=Object.seal({a:1}); o.a=2; let t1=false,t2=false; try{o.b=3}catch(e){t1=e instanceof TypeError} try{delete o.a}catch(e){t2=e instanceof TypeError} return t1 && t2 && Object.keys(o).join('')==='a' && o.a===2 && Object.isSealed(o) && !Object.isFrozen(o)})()") == "true"
         assert tbi_text(mut rt, "Object.isExtensible({}) && !Object.isExtensible(Object.preventExtensions({}))") == "true"
-        assert tbi_text(mut rt, "(()=>{const a=Object.freeze([1,2]); a[0]=9; return a[0]===1 && Object.isFrozen(a)})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const a=Object.freeze([1,2]); let t=false; try{a[0]=9}catch(e){t=e instanceof TypeError} return t && a[0]===1 && Object.isFrozen(a)})()") == "true"
         assert tbi_text(mut rt, "(()=>{try{Object.defineProperty(Object.preventExtensions({}),'x',{value:1}); return false}catch(e){return e instanceof TypeError}})()") == "true"
     }
 }
@@ -244,7 +244,7 @@ test "builtins: json parse reviver stringify replacer and space" {
         assert tbi_text(mut rt, "JSON.stringify([undefined,function(){}])") == "[null,null]"
         assert tbi_text(mut rt, "JSON.stringify({toJSON(){return 42}})") == "42"
         assert tbi_text(mut rt, "JSON.stringify([new Date(0)])") == "[\"1970-01-01T00:00:00.000Z\"]"
-        assert tbi_text(mut rt, "(()=>{const a={}; a.self=a; try{JSON.stringify(a); return false}catch(e){return e instanceof TypeError}})()") == "true"
+        assert tbi_text(mut rt, "(()=>{const a={}; try{a.self=a; return false}catch(e){return e instanceof TypeError}})()") == "true"
         assert tbi_text(mut rt, "(()=>{try{JSON.stringify(1n); return false}catch(e){return e instanceof TypeError}})()") == "true"
         assert tbi_text(mut rt, "(()=>{try{JSON.parse('{'); return false}catch(e){return e instanceof SyntaxError}})()") == "true"
     }

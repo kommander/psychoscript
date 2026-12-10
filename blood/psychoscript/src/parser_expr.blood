@@ -59,7 +59,7 @@ namespace ps;
 // only the ?? / || / && mixing rule reads that bit.
 
 const AST_NONE: u32 = 0xffff_ffffu32
-const MAX_PARSE_DEPTH: u32 = 512u32
+const MAX_PARSE_DEPTH: u32 = 256u32
 
 // Expr kinds
 const EXPR_NUM: u8             = 0u8
@@ -668,7 +668,13 @@ fn pe_parse_yield(mut p: Parser) -> u32 {
     }
     let arg: u32 = AST_NONE
     if delegate || pe_starts_expr(p) {
-        arg = pe_parse_assign(mut p)
+        // yield is right-recursive (yield yield 1), so its operand is bounded too.
+        if pe_enter(mut p, pos) == false {
+            arg = pe_bad_expr(mut p, pos)
+        } else {
+            arg = pe_parse_assign(mut p)
+            pe_leave(mut p)
+        }
     }
     let n: ExprNode = pe_expr_shell(EXPR_YIELD, pos)
     n.flag_a = delegate
@@ -701,10 +707,14 @@ fn pe_parse_cond(mut p: Parser) -> u32 {
     let test_expr: u32 = pe_parse_binary(mut p, 1u8)
     if p.has_err { return test_expr }
     if p.lex.cur.kind != TOK_QUESTION { return test_expr }
+    // The alternate arm of ?: is right-recursive: a?1:a?1:a?1:... nests once per
+    // ternary, so it is bounded like every other right-recursive form.
+    if pe_enter(mut p, pos) == false { return test_expr }
     let _ = pe_take(mut p)
     let consequent: u32 = pe_parse_assign(mut p)
     let _ = pe_expect(mut p, TOK_COLON)
     let alternate: u32 = pe_parse_assign(mut p)
+    pe_leave(mut p)
     let n: ExprNode = pe_expr_shell(EXPR_COND, pos)
     n.a = test_expr
     n.b = consequent
@@ -790,7 +800,14 @@ fn pe_parse_arrow_with_params(mut p: Parser, params: Vec<u32>, is_async: bool, p
         n.a = body.1
     } else {
         n.flag_b = true
-        let body_expr: u32 = pe_parse_assign(mut p)
+        // An expression body is right-recursive: x => x => x => ... nests once per arrow.
+        let body_expr: u32 = AST_NONE
+        if pe_enter(mut p, pos) == false {
+            body_expr = pe_bad_expr(mut p, pos)
+        } else {
+            body_expr = pe_parse_assign(mut p)
+            pe_leave(mut p)
+        }
         n.a = body_expr
         n.c = AST_NONE
     }
@@ -871,7 +888,15 @@ fn pe_parse_binary(mut p: Parser, min_prec: u8) -> u32 {
         } else {
             let _ = pe_take(mut p)
             let next_min: u8 = if k == TOK_STARSTAR { prec } else { prec + 1u8 }
+            // '**' alone is right-associative here, so 1**1**1**... recurses once per
+            // operator: bound it before the native stack runs out.
+            let entered: bool = false
+            if k == TOK_STARSTAR {
+                entered = pe_enter(mut p, pos)
+                if entered == false { break }
+            }
             let right: u32 = pe_parse_binary(mut p, next_min)
+            if entered { pe_leave(mut p) }
             let n: ExprNode = pe_expr_shell(EXPR_BINARY, pos)
             n.op = k
             n.a = left
@@ -935,7 +960,18 @@ fn pe_parse_unary(mut p: Parser) -> u32 {
     return pe_parse_postfix(mut p)
 }
 
+/// A primary with its call, index, and optional-chain tail. Every nested operand of
+/// the tail (an argument, a computed key, a tagged template) re-enters here, so the
+/// level is bounded before `f(f(f(...)))` and `a[b[c[...]]]` can exhaust the stack.
 fn pe_parse_postfix(mut p: Parser) -> u32 {
+    let pos: u32 = p.lex.cur.start
+    if pe_enter(mut p, pos) == false { return pe_bad_expr(mut p, pos) }
+    let out: u32 = pe_parse_postfix_body(mut p)
+    pe_leave(mut p)
+    return out
+}
+
+fn pe_parse_postfix_body(mut p: Parser) -> u32 {
     let expr: u32 = pe_parse_primary(mut p)
     loop {
         if p.has_err { break }
@@ -1338,8 +1374,10 @@ fn pe_parse_object_prop(mut p: Parser) -> ObjPropNode {
         return pe_prop_shell(PROP_KIND_INIT, pos)
     }
     if p.lex.cur.kind == TOK_LPAREN {
+        // A shorthand method is a method, not an initializer; accessors keep their kind.
+        let mkind: u8 = if kind == PROP_KIND_INIT { PROP_KIND_METHOD } else { kind }
         let f: u32 = pe_parse_method_value(mut p, pos, key_str.clone(), is_async, is_gen)
-        let pr: ObjPropNode = pe_prop_shell(kind, pos)
+        let pr: ObjPropNode = pe_prop_shell(mkind, pos)
         pr.computed = computed
         pr.key_str = key_str
         pr.key_expr = key_expr
@@ -1389,7 +1427,9 @@ fn pe_parse_object_prop(mut p: Parser) -> ObjPropNode {
     return pe_prop_shell(PROP_KIND_INIT, pos)
 }
 
-/// A method body: (params) { ... }, returned as an EXPR_FUNC node.
+/// A method body: (params) { ... }, returned as an EXPR_FUNC node. `op = 1` marks a
+/// method definition: unlike a named function expression, a method binds no name of
+/// its own inside its body, so the compiler skips that binding for these nodes.
 fn pe_parse_method_value(mut p: Parser, pos: u32, name: str, is_async: bool, is_gen: bool) -> u32 {
     let params: Vec<u32> = pe_parse_params_vec(mut p)
     let old_async: bool = p.in_async
@@ -1405,6 +1445,7 @@ fn pe_parse_method_value(mut p: Parser, pos: u32, name: str, is_async: bool, is_
     let slice: (u32, u32) = ast_push_ids(mut p.arena, params)
     let n: ExprNode = pe_expr_shell(EXPR_FUNC, pos)
     n.str_val = name.clone()
+    n.op = 1u8
     n.flag_a = is_async
     n.flag_b = is_gen
     n.b = slice.0
@@ -1484,35 +1525,58 @@ fn pe_parse_class_expr(mut p: Parser) -> u32 {
     return ast_push_expr(mut p.arena, move n)
 }
 
+/// `new a.b()`, and `new new A()` for any length of `new` prefixes. The chain is
+/// counted and then folded from the inside out, so its depth costs no native stack.
 fn pe_parse_new(mut p: Parser) -> u32 {
     let pos: u32 = p.lex.cur.start
-    let _ = pe_take(mut p)
-    if p.lex.cur.kind == TOK_DOT {
-        let _ = pe_take(mut p)
-        if lex_tok_is_ident_like(p.lex.cur.kind) {
-            let _ = pe_take(mut p)
+    let positions: Vec<u32> = []
+    loop {
+        if p.lex.cur.kind != TOK_KW_NEW { break }
+        if positions.len() >= MAX_PARSE_DEPTH.to_u64() {
+            pe_error(mut p, "maximum parse depth exceeded", p.lex.cur.start)
+            return pe_bad_expr(mut p, pos)
         }
-        let n: ExprNode = pe_expr_shell(EXPR_UNSUPPORTED, pos)
-        n.str_val = "MetaProperty"
-        n.end_pos = p.lex.cur.start
-        return ast_push_expr(mut p.arena, move n)
+        let at: u32 = p.lex.cur.start
+        positions.push(at)
+        let _ = pe_take(mut p)
+        if p.lex.cur.kind == TOK_DOT {
+            let _ = pe_take(mut p)
+            if lex_tok_is_ident_like(p.lex.cur.kind) {
+                let _ = pe_take(mut p)
+            }
+            let n: ExprNode = pe_expr_shell(EXPR_UNSUPPORTED, at)
+            n.str_val = "MetaProperty"
+            n.end_pos = p.lex.cur.start
+            return ast_push_expr(mut p.arena, move n)
+        }
+        if p.has_err { return pe_bad_expr(mut p, pos) }
     }
-    let callee: u32 = if p.lex.cur.kind == TOK_KW_NEW {
-        pe_parse_new(mut p)
-    } else {
-        pe_parse_member_no_call(mut p)
-    }
+    if positions.len() == 0u64 { return pe_bad_expr(mut p, pos) }
+    let callee: u32 = pe_parse_member_no_call(mut p)
     let args: (u32, u32) = if p.lex.cur.kind == TOK_LPAREN {
         pe_parse_args(mut p)
     } else {
         (0u32, 0u32)
     }
-    let n: ExprNode = pe_expr_shell(EXPR_NEW, pos)
-    n.a = callee
-    n.c = args.0
-    n.d = args.1
-    n.end_pos = p.lex.cur.start
-    return ast_push_expr(mut p.arena, move n)
+    // The innermost `new` owns the argument list; every outer one is bare.
+    let last: u64 = positions.len() - 1u64
+    let inner: ExprNode = pe_expr_shell(EXPR_NEW, positions[last])
+    inner.a = callee
+    inner.c = args.0
+    inner.d = args.1
+    inner.end_pos = p.lex.cur.start
+    let expr: u32 = ast_push_expr(mut p.arena, move inner)
+    let i: u64 = last
+    while i > 0u64 {
+        i = i - 1u64
+        let n: ExprNode = pe_expr_shell(EXPR_NEW, positions[i])
+        n.a = expr
+        n.c = 0u32
+        n.d = 0u32
+        n.end_pos = p.lex.cur.start
+        expr = ast_push_expr(mut p.arena, move n)
+    }
+    return expr
 }
 
 /// A member chain without a trailing call, the callee of new.
@@ -1667,19 +1731,27 @@ fn pe_parse_tagged(mut p: Parser, tag: u32) -> u32 {
 fn pe_parse_pat(mut p: Parser, defaults: bool) -> u32 {
     let pos: u32 = p.lex.cur.start
     if p.has_err { return pe_bad_pat(mut p, pos) }
+    // `var [[[[...]]]]` and `var {{{{...}}}}` nest once per bracket, so they are
+    // bounded before the native stack runs out.
+    if pe_enter(mut p, pos) == false { return pe_bad_pat(mut p, pos) }
     let k: u8 = p.lex.cur.kind
     if k == TOK_ELLIPSIS {
         let _ = pe_take(mut p)
         let inner: u32 = pe_parse_pat(mut p, false)
+        pe_leave(mut p)
         let n: PatNode = pe_pat_shell(PAT_REST, pos)
         n.a = inner
         return ast_push_pat(mut p.arena, move n)
     }
     if k == TOK_LBRACKET {
-        return pe_parse_array_pat(mut p, defaults)
+        let out: u32 = pe_parse_array_pat(mut p, defaults)
+        pe_leave(mut p)
+        return out
     }
     if k == TOK_LBRACE {
-        return pe_parse_object_pat(mut p, defaults)
+        let out: u32 = pe_parse_object_pat(mut p, defaults)
+        pe_leave(mut p)
+        return out
     }
     if k == TOK_IDENT || k == TOK_KW_AWAIT || k == TOK_KW_YIELD {
         // `await` and `yield` are ordinary names wherever they are not the operator.
@@ -1687,10 +1759,13 @@ fn pe_parse_pat(mut p: Parser, defaults: bool) -> u32 {
         let n: PatNode = pe_pat_shell(PAT_IDENT, pos)
         n.str_val = t.str_val
         let base: u32 = ast_push_pat(mut p.arena, move n)
-        if defaults { return pe_pat_default(mut p, base, pos) }
-        return base
+        let out: u32 = base
+        if defaults { out = pe_pat_default(mut p, base, pos) }
+        pe_leave(mut p)
+        return out
     }
     pe_error(mut p, "expected a binding name or pattern", pos)
+    pe_leave(mut p)
     return pe_bad_pat(mut p, pos)
 }
 
@@ -1707,6 +1782,7 @@ fn pe_pat_default(mut p: Parser, base: u32, pos: u32) -> u32 {
 
 fn pe_parse_array_pat(mut p: Parser, defaults: bool) -> u32 {
     let pos: u32 = p.lex.cur.start
+    if pe_enter(mut p, pos) == false { return pe_bad_pat(mut p, pos) }
     let _ = pe_take(mut p)
     let ids: Vec<u32> = []
     loop {
@@ -1731,12 +1807,15 @@ fn pe_parse_array_pat(mut p: Parser, defaults: bool) -> u32 {
     n.a = slice.0
     n.b = slice.1
     let base: u32 = ast_push_pat(mut p.arena, move n)
-    if defaults { return pe_pat_default(mut p, base, pos) }
-    return base
+    let out: u32 = base
+    if defaults { out = pe_pat_default(mut p, base, pos) }
+    pe_leave(mut p)
+    return out
 }
 
 fn pe_parse_object_pat(mut p: Parser, defaults: bool) -> u32 {
     let pos: u32 = p.lex.cur.start
+    if pe_enter(mut p, pos) == false { return pe_bad_pat(mut p, pos) }
     let _ = pe_take(mut p)
     let props: Vec<ObjPropNode> = []
     loop {
@@ -1801,8 +1880,10 @@ fn pe_parse_object_pat(mut p: Parser, defaults: bool) -> u32 {
     n.a = slice.0
     n.b = slice.1
     let base: u32 = ast_push_pat(mut p.arena, move n)
-    if defaults { return pe_pat_default(mut p, base, pos) }
-    return base
+    let out: u32 = base
+    if defaults { out = pe_pat_default(mut p, base, pos) }
+    pe_leave(mut p)
+    return out
 }
 
 /// `(a, b = 1, ...rest)` parameter patterns, collected but not yet copied to id_pool.

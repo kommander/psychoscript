@@ -70,6 +70,13 @@ const BI_OP_TO_STRING: u64 = 3u64;
 const BI_OP_TO_LOCALE: u64 = 4u64;
 const BI_OP_VALUE_OF: u64 = 5u64;
 
+/// Maximum prototype-chain hops any walk follows before it answers "no", so a cycle that slipped
+/// through cannot hang the interpreter.
+const BI_CORE_PROTO_HOPS: u32 = 1024u32
+
+/// Maximum `console.group` nesting depth; deeper calls stop indenting instead of overflowing.
+const BI_CORE_MAX_INDENT: u32 = 64u32
+
 // Function.prototype operations.
 const BI_FP_TO_STRING: u64 = 0u64;
 const BI_FP_CALL: u64 = 1u64;
@@ -1394,23 +1401,41 @@ priv fn bi_core_set_proto_of(mut vm: Vm, args: Vec<Slot>) -> Slot {
         vm_throw_type(mut vm, "Object prototype may only be an Object or null.");
         return SLOT_UNDEF
     }
+    let tid: u64 = val_as_id(target).to_u64()
+    if tid >= vm.heap.objs.len() { return target }
+    if vm.heap.objs[tid].kind == KIND_NAMESPACE {
+        vm_throw_type(mut vm, "Cannot set the prototype of a namespace object.");
+        return SLOT_UNDEF
+    }
+    let tf: u8 = vm.heap.objs[tid].flags
+    let locked: bool = (tf & OBJ_NON_EXTENSIBLE) != 0u8 || (tf & OBJ_SEALED) != 0u8 || (tf & OBJ_FROZEN) != 0u8
+    if locked && vm.heap.objs[tid].proto != proto_id {
+        vm_throw_type(mut vm, "Cannot set the prototype of a non-extensible object.");
+        return SLOT_UNDEF
+    }
     if bi_core_proto_would_cycle(vm, val_as_id(target), proto_id) {
         vm_throw_type(mut vm, "Cyclic __proto__ value.");
         return SLOT_UNDEF
     }
-    vm.heap.objs[val_as_id(target).to_u64()].proto = proto_id;
+    vm.heap.objs[tid].proto = proto_id;
     target
 }
 
 /// Whether setting `target`'s prototype to `proto` would build a cycle.
+///
+/// Every hop is bounds-checked against a live object and capped at `BI_CORE_PROTO_HOPS`, so a
+/// corrupted or very long prototype chain can neither index out of bounds nor spin forever.
 priv fn bi_core_proto_would_cycle(vm: Vm, target: u32, proto: i32) -> bool {
     let cur: i32 = proto;
-    let guard: u64 = 0u64;
+    let guard: u32 = 0u32;
     while cur >= 0i32 {
         if cur.to_u32() == target { return true }
-        cur = vm.heap.objs[cur.to_u64()].proto;
-        guard = guard + 1u64;
-        if guard > 1000000u64 { return true }
+        let at: u64 = cur.to_u64()
+        if at >= vm.heap.objs.len() { return false }
+        if !vm.heap.objs[at].alive { return false }
+        cur = vm.heap.objs[at].proto;
+        guard = guard + 1u32;
+        if guard > BI_CORE_PROTO_HOPS { return true }
     }
     false
 }
@@ -1507,20 +1532,63 @@ priv fn bi_core_apply_descriptor(mut vm: Vm, target: Slot, key: u32, is_sym: boo
 /// Stores one property, routing array indexes and `length` into the element list.
 priv fn bi_core_store_prop(mut vm: Vm, target: Slot, key: u32, is_sym: bool, value: Slot, flags: u8) -> bool needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     let oid: u32 = val_as_id(target);
-    let o_flags: u8 = vm.heap.objs[oid.to_u64()].flags;
-    let exists: bool = bi_core_has_own(vm, target, key, is_sym);
-    if (o_flags & OBJ_NON_EXTENSIBLE) != 0u8 && exists == false {
-        vm_throw_type(mut vm, "Cannot define a property on a non-extensible object.");
+    let oi: u64 = oid.to_u64();
+    if oi >= vm.heap.objs.len() { return false }
+    if vm.heap.objs[oi].kind == KIND_NAMESPACE {
+        vm_throw_type(mut vm, "Cannot define a property on a namespace object.");
         return false
+    }
+    let o_flags: u8 = vm.heap.objs[oi].flags;
+    let frozen: bool = (o_flags & OBJ_FROZEN) != 0u8;
+    let sealed: bool = (o_flags & OBJ_SEALED) != 0u8;
+    let closed: bool = (o_flags & OBJ_NON_EXTENSIBLE) != 0u8;
+    let exists: bool = bi_core_has_own(vm, target, key, is_sym);
+    if exists == false {
+        if closed {
+            vm_throw_type(mut vm, "Cannot define a property on a non-extensible object.");
+            return false
+        }
+    } else {
+        if frozen {
+            vm_throw_type(mut vm, "Cannot modify a property of a frozen object.");
+            return false
+        }
+        let prev: Option<Prop> = obj_get_own(vm.heap, oid, key, is_sym);
+        if prev is .Some(p) {
+            if (p.flags & PROP_FIXED) != 0u8 {
+                // A non-configurable property cannot become configurable, change accessor kind,
+                // or take a different value while it is non-writable.
+                let was_acc: bool = (p.flags & PROP_ACCESSOR) != 0u8
+                let is_acc: bool = (flags & PROP_ACCESSOR) != 0u8
+                if (flags & PROP_FIXED) == 0u8 || was_acc != is_acc {
+                    vm_throw_type(mut vm, "Cannot redefine a non-configurable property.");
+                    return false
+                }
+                if !is_acc && (p.flags & PROP_WRIT) == 0u8 {
+                    if !ops_strict_eq(vm, p.val, value) {
+                        vm_throw_type(mut vm, "Cannot assign to a read-only property.");
+                        return false
+                    }
+                }
+            }
+        }
     }
     if is_sym == false && bi_core_is_indexed(vm, oid) {
         if key == ATOM_LENGTH {
+            if frozen || sealed {
+                vm_throw_type(mut vm, "Cannot modify the length of a frozen or sealed array.");
+                return false
+            }
             return bi_core_set_array_length(mut vm, oid, value)
         }
         if str_parse_array_index(vm.strs, key) is .Some(at) {
-            let idx: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64();
+            let idx: u64 = vm.heap.objs[oi].payload.to_u64();
             let i: u64 = at.to_u64();
             if i < vm.heap.arrays[idx].len() {
+                if frozen || sealed {
+                    vm_throw_type(mut vm, "Cannot modify an element of a frozen or sealed array.");
+                    return false
+                }
                 vm.heap.arrays[idx][i] = value;
                 return true
             }
@@ -1534,17 +1602,37 @@ priv fn bi_core_store_prop(mut vm: Vm, target: Slot, key: u32, is_sym: bool, val
 priv fn bi_core_set_array_length(mut vm: Vm, oid: u32, value: Slot) -> bool needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     let n: Option<f64> = ops_to_number(mut vm, value);
     if n is .None { return false }
-    let want: u64 = val_to_length(if n is .Some(v) { v } else { 0.0 });
+    let raw: f64 = if n is .Some(v) { v } else { 0.0 };
+    // A length is an ArrayLength, not a ToLength clamp: reject NaN, negatives and anything past
+    // 2^32 - 1 BEFORE the cast, so no Vec is ever padded toward 2^53.
+    if std.f64.is_nan(raw) || raw < 0.0f64 || raw > 4294967295.0f64 || raw.trunc() != raw {
+        vm_throw_range(mut vm, "Invalid array length");
+        return false
+    }
+    let want: u64 = raw.to_u64();
+    if want > OPS_MAX_ARRAY_LEN {
+        vm_throw_range(mut vm, "Invalid array length");
+        return false
+    }
     let idx: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64();
     let cur: u64 = vm.heap.arrays[idx].len();
     if want < cur {
         vm.heap.arrays[idx].truncate(want)
-    } else {
-        let i: u64 = cur;
-        while i < want {
-            vm.heap.arrays[idx].push(SLOT_UNDEF);
-            i = i + 1u64
+        return true
+    }
+    if want > cur {
+        if vm.limits.has_max_heap_bytes && want > vm.limits.max_heap_bytes / 16u64 {
+            vm_set_heap_fatal(mut vm);
+            return false
         }
+        if gc_meter_charge(mut vm.meter, (want - cur) * 8u64) {
+            if !vm_check_heap_limit(mut vm) { return false }
+        }
+    }
+    let i: u64 = cur;
+    while i < want {
+        vm.heap.arrays[idx].push(SLOT_UNDEF);
+        i = i + 1u64
     }
     true
 }
@@ -1858,13 +1946,19 @@ priv fn bi_core_is_prototype_of(mut vm: Vm, this_val: Slot, value: Slot) -> Slot
     if !val_is_obj(this_val) { return SLOT_FALSE }
     if !val_is_obj(value) { return SLOT_FALSE }
     let target: u32 = val_as_id(this_val);
-    let cur: i32 = vm.heap.objs[val_as_id(value).to_u64()].proto;
-    let guard: u64 = 0u64;
+    let vid: u64 = val_as_id(value).to_u64()
+    if vid >= vm.heap.objs.len() { return SLOT_FALSE }
+    if !vm.heap.objs[vid].alive { return SLOT_FALSE }
+    let cur: i32 = vm.heap.objs[vid].proto;
+    let guard: u32 = 0u32;
     while cur >= 0i32 {
         if cur.to_u32() == target { return SLOT_TRUE }
-        cur = vm.heap.objs[cur.to_u64()].proto;
-        guard = guard + 1u64;
-        if guard > 1000000u64 { return SLOT_FALSE }
+        let at: u64 = cur.to_u64()
+        if at >= vm.heap.objs.len() { return SLOT_FALSE }
+        if !vm.heap.objs[at].alive { return SLOT_FALSE }
+        cur = vm.heap.objs[at].proto;
+        guard = guard + 1u32;
+        if guard > BI_CORE_PROTO_HOPS { return SLOT_FALSE }
     }
     SLOT_FALSE
 }
@@ -2927,11 +3021,12 @@ priv fn bi_core_console(mut vm: Vm, op: u64, args: Vec<Slot>) needs { PsHostAbi,
     }
 }
 
-/// The 2-space indent for the current group depth.
+/// The 2-space indent for the current group depth, bounded by `BI_CORE_MAX_INDENT`.
 priv fn bi_core_indent(vm: Vm) -> str {
     let out: str = std.text.with_capacity(32u64);
     let i: u32 = 0u32;
-    while i < vm.console.indent {
+    let depth: u32 = if vm.console.indent < BI_CORE_MAX_INDENT { vm.console.indent } else { BI_CORE_MAX_INDENT };
+    while i < depth {
         out.push("  ");
         i = i + 1u32
     }
@@ -3035,6 +3130,7 @@ priv fn bi_core_console_assert(mut vm: Vm, args: Vec<Slot>) needs { PsHostAbi, s
 }
 
 /// `console.count`: increments and logs one named counter.
+@overflow(wrap)
 priv fn bi_core_console_count(mut vm: Vm, args: Vec<Slot>) needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     let label: str = bi_core_console_label(mut vm, args, "default");
     let prev: u64 = vm.console.counts.lookup(label) ?? 0u64;
@@ -3056,11 +3152,14 @@ priv fn bi_core_console_label(mut vm: Vm, args: Vec<Slot>, fallback: str) -> str
 }
 
 /// `console.group` / `console.groupCollapsed`.
+@overflow(wrap)
 priv fn bi_core_console_group(mut vm: Vm, args: Vec<Slot>) needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     if args.len() > 0u64 {
         bi_core_console_emit(mut vm, "", args)
     }
-    vm.console.indent = vm.console.indent + 1u32
+    if vm.console.indent < BI_CORE_MAX_INDENT {
+        vm.console.indent = vm.console.indent + 1u32
+    }
 }
 
 /// `console.trace`: the message then the current call depth.
@@ -3086,6 +3185,7 @@ priv fn bi_core_console_time(mut vm: Vm, args: Vec<Slot>) needs { PsHostAbi, std
 }
 
 /// `console.timeLog` / `console.timeEnd`: reports elapsed milliseconds.
+@overflow(wrap)
 priv fn bi_core_console_time_log(mut vm: Vm, args: Vec<Slot>, end: bool) needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     let label: str = bi_core_console_label(mut vm, args, "default");
     let start: Option<i64> = vm.console.timers.lookup(label);

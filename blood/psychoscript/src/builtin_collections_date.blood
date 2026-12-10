@@ -1426,17 +1426,31 @@ copy struct BiDateFields {
 }
 
 /// Floor division: the quotient rounds toward negative infinity.
+///
+/// `b` is a positive calendar constant at every call site. A zero `b` (which only a hostile time
+/// value could produce) answers `0` rather than trapping, and the wrapping annotation keeps a
+/// saturated input from faulting the arithmetic below.
+@overflow(wrap)
 priv fn bi_date_div_euclid(a: i64, b: i64) -> i64 {
+    if b == 0i64 {
+        return 0i64
+    }
     let q: i64 = a / b
     if a - q * b < 0i64 { q - 1i64 } else { q }
 }
 
 /// Non-negative remainder, in [0, b).
+@overflow(wrap)
 priv fn bi_date_mod_euclid(a: i64, b: i64) -> i64 {
     a - bi_date_div_euclid(a, b) * b
 }
 
 /// Days since 1970-01-01 of a civil date, `m` 1..=12.
+///
+/// `bi_date_make_day` bounds `y` to a few hundred thousand years before calling, so the products
+/// below stay exact; the wrapping annotation is what turns a saturated day number into a garbage
+/// date instead of a fault.
+@overflow(wrap)
 priv fn bi_date_days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let year: i64 = if m <= 2i64 { y - 1i64 } else { y }
     let era: i64 = bi_date_div_euclid(year, 400i64)
@@ -1448,6 +1462,12 @@ priv fn bi_date_days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 }
 
 /// The civil year, month (0..=11) and day of a day number.
+///
+/// `z` comes from a time value already clipped by `bi_date_time_clip`, so its magnitude is at
+/// most about a hundred billion days and every step below is exact. The wrapping annotation is what
+/// turns a saturated day number (from a hostile snapshot or a computed offset) into a nonsense date
+/// instead of a fault.
+@overflow(wrap)
 priv fn bi_date_civil_from_days(z: i64) -> BiDateCivil {
     let z2: i64 = z + 719468i64
     let era: i64 = bi_date_div_euclid(z2, 146097i64)

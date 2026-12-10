@@ -166,15 +166,25 @@ fn host_invoke_fn(mut vm: Vm, host_fn_idx: u32, args: Vec<Slot>) -> Slot needs {
     let text: str = ""
     if rc > 65536i64 {
         let total: u64 = rc.to_u64()
-        let big: std.bytes.Bytes = std.bytes.Bytes.zeroed(total)
-        let big_b: [u8] = big.slice_mut(0u64, total)
-        code = host_invoke_raw(vm, cb_fn, user_data, call_id, path_b, args_b, lend_store, lend_from, lend_to, lend_kind, mut big_b)
-        if code >= 0i64 {
-            let wrote: u64 = code.to_u64()
-            let cap: u64 = if wrote > total { total } else { wrote }
-            text = std.text.from_utf8_lossy(big.view_of()[0u64..cap])
+        let max_cap: u64 = 16_777_216u64
+        let eff_cap: u64 = if vm.limits.has_max_heap_bytes && vm.limits.max_heap_bytes < max_cap { vm.limits.max_heap_bytes } else { max_cap }
+        if (flags & HOST_FLAG_IDEMPOTENT) == 0u32 {
+            code = PS_CB_ERR_RANGE
+            text = "Host response exceeds 64 KiB buffer for non-idempotent callback."
+        } else if total > eff_cap {
+            code = PS_CB_ERR_RANGE
+            text = "Host response exceeds maximum allowed buffer size."
         } else {
-            text = host_out_message(big.view_of())
+            let big: std.bytes.Bytes = std.bytes.Bytes.zeroed(total)
+            let big_b: [u8] = big.slice_mut(0u64, total)
+            code = host_invoke_raw(vm, cb_fn, user_data, call_id, path_b, args_b, lend_store, lend_from, lend_to, lend_kind, mut big_b)
+            if code >= 0i64 {
+                let wrote: u64 = code.to_u64()
+                let cap: u64 = if wrote > total { total } else { wrote }
+                text = std.text.from_utf8_lossy(big.view_of()[0u64..cap])
+            } else {
+                text = host_out_message(big.view_of())
+            }
         }
     } else if rc >= 0i64 {
         text = std.text.from_utf8_lossy(out.view_of()[0u64..rc.to_u64()])
@@ -201,6 +211,7 @@ priv fn host_ns_probe_has_keys(keys_cb: u64, user_data: u64, rel: str) -> bool n
     let rc: i64 = PsHostAbi.ns_keys(keys_cb, user_data, path_b, mut out_b)
     if rc <= 2i64 { return false }
     let want: u64 = rc.to_u64()
+    if want > 1_048_576u64 { return false }
     let text: str = if want <= 4096u64 {
         std.text.from_utf8_lossy(out.view_of()[0u64..want]).trim()
     } else {
@@ -284,8 +295,25 @@ fn host_ns_keys(mut vm: Vm, ns_obj_id: u32) -> Option<Vec<str>> needs { PsHostAb
         return .None
     }
     let wrote: u64 = rc.to_u64()
-    let cap: u64 = if wrote > HOST_OUT_BUF_BYTES { HOST_OUT_BUF_BYTES } else { wrote }
-    let text: str = std.text.from_utf8_lossy(out.view_of()[0u64..cap])
+    let text: str = if wrote <= HOST_OUT_BUF_BYTES {
+        std.text.from_utf8_lossy(out.view_of()[0u64..wrote])
+    } else if wrote > 1_048_576u64 {
+        vm_throw_range(mut vm, "Host namespace keys list exceeds maximum size.")
+        return .None
+    } else {
+        let big: std.bytes.Bytes = std.bytes.Bytes.zeroed(wrote)
+        let big_b: [u8] = big.slice_mut(0u64, wrote)
+        let again: i64 = PsHostAbi.ns_keys(keys_cb, user_data, path_b, mut big_b)
+        if again < 0i64 {
+            let kind2: str = if again == PS_CB_ERR_NOT_FOUND { "NotFound" } else { "HostFailure" }
+            let msg2: str = host_out_message(big.view_of())
+            let err2: Slot = host_make_failure(mut vm, kind2, host_msg_or(msg2, "Not found"))
+            vm_throw(mut vm, err2)
+            return .None
+        }
+        let got: u64 = if again.to_u64() > wrote { wrote } else { again.to_u64() }
+        std.text.from_utf8_lossy(big.view_of()[0u64..got])
+    }
     host_parse_str_array(mut vm, text)
 }
 
@@ -405,9 +433,11 @@ fn host_invoke_raw(vm: Vm, cb_fn: u64, user_data: u64, call_id: u64, path_b: [u8
 }
 
 /// The next durable-call id. Ids are never reused, so a resume cannot settle a later call.
+@overflow(wrap)
 fn host_next_call_id(mut vm: Vm) -> u64 {
     let id: u64 = vm.next_call_id
-    vm.next_call_id = id + 1u64
+    let next: u64 = id + 1u64
+    vm.next_call_id = if next == 0u64 { 1u64 } else { next }
     id
 }
 
@@ -811,22 +841,38 @@ fn host_ns_is_native(vm: Vm, ns_idx: u32) -> bool {
 /// `parent` is negative) with `name`.
 fn host_make_ns(mut vm: Vm, ns_idx: u32, parent: i64, name: str) -> Slot {
     let path: Vec<str> = Vec.new<str>()
+    let key_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    key_b.push_u64(ns_idx.to_u64())
+    key_b.push_byte(0x3au8)
     if parent >= 0i64 {
         let payload: u64 = parent.to_u64()
         if payload < vm.heap.namespaces.len() {
             let n: u64 = vm.heap.namespaces[payload].path.len()
             let i: u64 = 0u64
             while i < n {
-                path.push(vm.heap.namespaces[payload].path[i].clone())
+                let seg: str = vm.heap.namespaces[payload].path[i].clone()
+                if i > 0u64 { key_b.push_byte(0x2eu8) }
+                key_b.push_str(seg)
+                path.push(seg)
                 i = i + 1u64
             }
         }
     }
+    if path.len() > 0u64 { key_b.push_byte(0x2eu8) }
+    key_b.push_str(name)
     path.push(name.clone())
+    let cache_key: str = std.text.from_utf8_lossy(key_b.view_of())
+    let cached: Option<u32> = vm.ns_cache.lookup_str(cache_key)
+    if cached is .Some(cid) {
+        if cid.to_u64() < vm.heap.objs.len() && vm.heap.objs[cid.to_u64()].alive && vm.heap.objs[cid.to_u64()].kind == KIND_NAMESPACE {
+            return val_obj(cid)
+        }
+    }
     let proto: i32 = vm.protos.object_proto.to_i32()
     let id: u32 = heap_alloc_namespace(mut vm.heap, proto, ns_idx)
     let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
     vm.heap.namespaces[payload].path = path
+    vm.ns_cache.insert(cache_key, id)
     val_obj(id)
 }
 

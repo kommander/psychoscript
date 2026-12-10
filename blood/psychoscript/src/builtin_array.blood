@@ -57,9 +57,9 @@ const BI_ARR_KEYS: u32 = 360u32
 const BI_ARR_VALUES: u32 = 361u32
 const BI_ARR_ENTRIES: u32 = 362u32
 
-/// The largest length a method materialises or walks. A dense array cannot hold more without
-/// exhausting memory, and an array-like claiming more is refused like `Array(n)` is.
-const BI_ARR_MAX_LEN: u64 = 268435456u64
+/// The largest length a method materialises or walks, shared with the VM's own array limit so a
+/// native can never build a longer array than `Array(n)` itself accepts.
+const BI_ARR_MAX_LEN: u64 = OPS_MAX_ARRAY_LEN
 
 /// How deep `join` and `flat` follow nested arrays before they stop, so a cycle ends.
 const BI_ARR_NEST_LIMIT: u32 = 64u32
@@ -235,6 +235,79 @@ priv fn bi_arr_drop(mut vm: Vm, s: Slot, old: u8) {
     if (old & OBJ_BUILTIN) == 0u8 { vm.heap.objs[at].flags = vm.heap.objs[at].flags & 0x7fu8 }
 }
 
+/// Whether `n` elements may be reserved at all: a single allocation whose worst-case byte cost
+/// (16 bytes per element) exceeds `maxHeapBytes` fails with `MemoryLimitExceeded` BEFORE any Vec
+/// grows, so `new Array(1048576)` under a 4 MiB budget dies immediately.
+priv fn bi_arr_reserve_ok(mut vm: Vm, n: u64) -> bool {
+    if !vm.limits.has_max_heap_bytes { return true }
+    if n > 0u64 && n > vm.limits.max_heap_bytes / 16u64 {
+        vm_set_heap_fatal(mut vm)
+        return false
+    }
+    true
+}
+
+/// Whether `s` refuses every mutation (frozen, sealed or merely non-extensible).
+///
+/// A strict-mode mutating method throws `TypeError` instead of silently doing nothing.
+priv fn bi_arr_readonly(vm: Vm, s: Slot) -> bool {
+    if !val_is_obj(s) { return false }
+    let at: u64 = val_as_id(s).to_u64()
+    if at >= vm.heap.objs.len() { return false }
+    let f: u8 = vm.heap.objs[at].flags
+    (f & OBJ_FROZEN) != 0u8 || (f & OBJ_SEALED) != 0u8 || (f & OBJ_NON_EXTENSIBLE) != 0u8
+}
+
+/// Refuses a mutating method on a non-writable receiver; `.true` means a `TypeError` is pending.
+priv fn bi_arr_refuse_readonly(mut vm: Vm, s: Slot, name: str) -> bool {
+    if !bi_arr_readonly(vm, s) { return false }
+    let msg: str = "Cannot modify a frozen, sealed or non-extensible array in ${name}."
+    vm_throw_type(mut vm, msg)
+    true
+}
+
+/// Pins one object slot, recording its id and previous flags for `bi_arr_unpin_elems`.
+priv fn bi_arr_pin_one(mut vm: Vm, s: Slot, mut ids: Vec<u32>, mut olds: Vec<u8>) {
+    if !val_is_obj(s) { return }
+    let at: u64 = val_as_id(s).to_u64()
+    if at >= vm.heap.objs.len() { return }
+    let old: u8 = vm.heap.objs[at].flags
+    vm.heap.objs[at].flags = old | OBJ_BUILTIN
+    ids.push(at.to_u32())
+    olds.push(old)
+}
+
+/// Pins every object element of `vals`, recording the ids and their previous flags so
+/// `bi_arr_unpin_elems` can restore them after a user callback returns.
+priv fn bi_arr_pin_elems(mut vm: Vm, vals: Vec<Slot>, mut ids: Vec<u32>, mut olds: Vec<u8>) {
+    let i: u64 = 0
+    while i < vals.len() {
+        let s: Slot = vals[i]
+        if val_is_obj(s) {
+            let at: u64 = val_as_id(s).to_u64()
+            if at < vm.heap.objs.len() {
+                let old: u8 = vm.heap.objs[at].flags
+                vm.heap.objs[at].flags = old | OBJ_BUILTIN
+                ids.push(at.to_u32())
+                olds.push(old)
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Drops the pins `bi_arr_pin_elems` took, newest first.
+priv fn bi_arr_unpin_elems(mut vm: Vm, ids: Vec<u32>, olds: Vec<u8>) {
+    let i: u64 = ids.len()
+    while i > 0u64 {
+        i -= 1u64
+        let at: u64 = ids[i].to_u64()
+        if at < vm.heap.objs.len() {
+            if (olds[i] & OBJ_BUILTIN) == 0u8 { vm.heap.objs[at].flags = vm.heap.objs[at].flags & 0x7fu8 }
+        }
+    }
+}
+
 /// The element `i`, `SLOT_UNINIT` past the end of a dense array (a hole reads the same way).
 priv fn bi_arr_get(mut vm: Vm, s: Slot, i: u64) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     if bi_arr_is_array(vm, s) {
@@ -252,8 +325,15 @@ priv fn bi_arr_get(mut vm: Vm, s: Slot, i: u64) -> Slot needs { PsHostAbi, std.s
 priv fn bi_arr_put(mut vm: Vm, s: Slot, i: u64, v: Slot) -> bool needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     if bi_arr_is_array(vm, s) {
         let p: u64 = bi_arr_payload(vm, s)
+        let cur: u64 = vm.heap.arrays[p].len()
+        if i > cur {
+            let add: u64 = i - cur
+            if !bi_arr_reserve_ok(mut vm, i + 1u64) { return false }
+            if !bi_arr_charge(mut vm, bi_arr_bytes(add)) { return false }
+        }
         while vm.heap.arrays[p].len() < i { vm.heap.arrays[p].push(SLOT_UNINIT) }
         if vm.heap.arrays[p].len() == i {
+            if i >= BI_ARR_MAX_LEN { return false }
             vm.heap.arrays[p].push(v)
             return true
         }
@@ -280,9 +360,15 @@ priv fn bi_arr_del(mut vm: Vm, s: Slot, i: u64) -> bool needs { PsHostAbi, std.s
 priv fn bi_arr_set_len(mut vm: Vm, s: Slot, n: u64) -> bool needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     if bi_arr_is_array(vm, s) {
         let p: u64 = bi_arr_payload(vm, s)
-        if n < vm.heap.arrays[p].len() {
+        let cur: u64 = vm.heap.arrays[p].len()
+        if n < cur {
             vm.heap.arrays[p].truncate(n)
             return true
+        }
+        if n > cur {
+            if n > BI_ARR_MAX_LEN { return false }
+            if !bi_arr_reserve_ok(mut vm, n) { return false }
+            if !bi_arr_charge(mut vm, bi_arr_bytes(n - cur)) { return false }
         }
         while vm.heap.arrays[p].len() < n { vm.heap.arrays[p].push(SLOT_UNINIT) }
         return true
@@ -297,8 +383,13 @@ priv fn bi_arr_new(mut vm: Vm) -> u32 {
 }
 
 /// A fresh dense array of `n` holes, charged to the heap meter.
-priv fn bi_arr_new_len(mut vm: Vm, n: u64) -> u32 {
-    if bi_arr_charge(mut vm, bi_arr_bytes(n)) { () };
+priv fn bi_arr_new_len(mut vm: Vm, n: u64) -> Option<u32> {
+    if n > BI_ARR_MAX_LEN {
+        vm_throw_range(mut vm, "Invalid array length")
+        return .None
+    }
+    if !bi_arr_reserve_ok(mut vm, n) { return .None }
+    if !bi_arr_charge(mut vm, bi_arr_bytes(n)) { return .None }
     let id: u32 = bi_arr_new(mut vm)
     let p: u64 = bi_arr_payload(vm, val_obj(id))
     let i: u64 = 0
@@ -306,7 +397,7 @@ priv fn bi_arr_new_len(mut vm: Vm, n: u64) -> u32 {
         vm.heap.arrays[p].push(SLOT_UNINIT)
         i += 1u64
     }
-    id
+    .Some(id)
 }
 
 /// Copies `n` elements of `src` (holes included) onto the end of the array at `op`.
@@ -461,7 +552,9 @@ priv fn bi_arr_construct(mut vm: Vm, args: Vec<Slot>) -> Slot {
             let x: f64 = val_as_num(first)
             let whole: bool = !std.f64.is_nan(x) && std.f64.fract(x) == 0.0
             if whole && x >= 0.0 && x <= BI_ARR_MAX_LEN.to_f64() {
-                return val_obj(bi_arr_new_len(mut vm, x.to_u64()))
+                let made: Option<u32> = bi_arr_new_len(mut vm, x.to_u64())
+                if made is .Some(id) { return val_obj(id) }
+                return SLOT_UNDEF
             }
             vm_throw_range(mut vm, "Invalid array length")
             return SLOT_UNDEF
@@ -796,6 +889,7 @@ priv fn bi_arr_reject_unsettled(mut vm: Vm, pid: u32) {
 
 /// `push(...items)`: appends to the end and answers the new length.
 priv fn bi_arr_push(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if bi_arr_refuse_readonly(mut vm, this_val, "push") { return SLOT_UNDEF }
     let n: u64 = args.len()
     if bi_arr_is_array(vm, this_val) {
         let p: u64 = bi_arr_payload(vm, this_val)
@@ -831,6 +925,7 @@ priv fn bi_arr_push(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs {
 
 /// `pop()`: removes and answers the last element.
 priv fn bi_arr_pop(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if bi_arr_refuse_readonly(mut vm, this_val, "pop") { return SLOT_UNDEF }
     if bi_arr_is_array(vm, this_val) {
         let p: u64 = bi_arr_payload(vm, this_val)
         let len: u64 = vm.heap.arrays[p].len()
@@ -856,6 +951,7 @@ priv fn bi_arr_pop(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { 
 
 /// `shift()`: removes and answers the first element.
 priv fn bi_arr_shift(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if bi_arr_refuse_readonly(mut vm, this_val, "shift") { return SLOT_UNDEF }
     let len_opt: Option<u64> = bi_arr_len_ok(mut vm, this_val)
     if !(len_opt is .Some(_)) { return SLOT_UNDEF }
     let len: u64 = if len_opt is .Some(x) { x } else { 0u64 }
@@ -891,6 +987,7 @@ priv fn bi_arr_shift(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs 
 
 /// `unshift(...items)`: prepends and answers the new length.
 priv fn bi_arr_unshift(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if bi_arr_refuse_readonly(mut vm, this_val, "unshift") { return SLOT_UNDEF }
     let n: u64 = args.len()
     let len_opt: Option<u64> = bi_arr_len_ok(mut vm, this_val)
     if !(len_opt is .Some(_)) { return SLOT_UNDEF }
@@ -902,18 +999,25 @@ priv fn bi_arr_unshift(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
         return SLOT_UNDEF
     }
     let content: Vec<Slot> = []
+    let pin_ids: Vec<u32> = std.Vec.new<u32>()
+    let pin_olds: Vec<u8> = std.Vec.new<u8>()
     let i: u64 = 0
     while i < n {
         content.push(args[i])
+        bi_arr_pin_one(mut vm, args[i], mut pin_ids, mut pin_olds)
         i += 1u64
     }
     i = 0
     while i < len {
         let v: Slot = bi_arr_get(mut vm, this_val, i)
         content.push(v)
+        bi_arr_pin_one(mut vm, v, mut pin_ids, mut pin_olds)
         i += 1u64
     }
-    if !bi_arr_charge(mut vm, bi_arr_bytes(new_len)) { return SLOT_UNDEF }
+    if !bi_arr_charge(mut vm, bi_arr_bytes(new_len)) {
+        bi_arr_unpin_elems(mut vm, pin_ids, pin_olds)
+        return SLOT_UNDEF
+    }
     if bi_arr_is_array(vm, this_val) {
         let p: u64 = bi_arr_payload(vm, this_val)
         vm.heap.arrays[p].clear()
@@ -923,21 +1027,31 @@ priv fn bi_arr_unshift(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
             vm.heap.arrays[p].push(v)
             i += 1u64
         }
+        bi_arr_unpin_elems(mut vm, pin_ids, pin_olds)
         return val_num(new_len.to_f64())
     }
     i = 0
     while i < new_len {
         let v: Slot = content[i]
-        if !bi_arr_put(mut vm, this_val, i, v) { return SLOT_UNDEF }
+        if !bi_arr_put(mut vm, this_val, i, v) {
+            bi_arr_unpin_elems(mut vm, pin_ids, pin_olds)
+            return SLOT_UNDEF
+        }
         i += 1u64
-        if !vm_check_limits(mut vm, 4u64) { return SLOT_UNDEF }
+        if !vm_check_limits(mut vm, 4u64) {
+            bi_arr_unpin_elems(mut vm, pin_ids, pin_olds)
+            return SLOT_UNDEF
+        }
     }
-    if !bi_arr_set_len(mut vm, this_val, new_len) { return SLOT_UNDEF }
+    let sized: bool = bi_arr_set_len(mut vm, this_val, new_len)
+    bi_arr_unpin_elems(mut vm, pin_ids, pin_olds)
+    if !sized { return SLOT_UNDEF }
     val_num(new_len.to_f64())
 }
 
 /// `splice(start, deleteCount, ...items)`: the removed elements, with the array rewritten.
 priv fn bi_arr_splice(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if bi_arr_refuse_readonly(mut vm, this_val, "splice") { return SLOT_UNDEF }
     let len_opt: Option<u64> = bi_arr_len_ok(mut vm, this_val)
     if !(len_opt is .Some(_)) { return SLOT_UNDEF }
     let len: u64 = if len_opt is .Some(x) { x } else { 0u64 }
@@ -955,34 +1069,50 @@ priv fn bi_arr_splice(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
         return SLOT_UNDEF
     }
     let removed: u32 = bi_arr_new(mut vm)
+    bi_arr_pin(mut vm, removed)
     let rp: u64 = bi_arr_payload(vm, val_obj(removed))
+    let content: Vec<Slot> = []
+    let pin_ids: Vec<u32> = std.Vec.new<u32>()
+    let pin_olds: Vec<u8> = std.Vec.new<u8>()
     let i: u64 = from
     while i < from + del {
         let v: Slot = bi_arr_get(mut vm, this_val, i)
         vm.heap.arrays[rp].push(v)
         i += 1u64
-        if !vm_check_limits(mut vm, 4u64) { return SLOT_UNDEF }
+        if !vm_check_limits(mut vm, 4u64) {
+            bi_arr_unpin(mut vm, removed)
+            return SLOT_UNDEF
+        }
     }
-    let content: Vec<Slot> = []
     i = 0
     while i < from {
         let v: Slot = bi_arr_get(mut vm, this_val, i)
         content.push(v)
+        bi_arr_pin_one(mut vm, v, mut pin_ids, mut pin_olds)
         i += 1u64
     }
     let j: u64 = 0
     while j < ins {
         content.push(args[2u64 + j])
+        bi_arr_pin_one(mut vm, args[2u64 + j], mut pin_ids, mut pin_olds)
         j += 1u64
     }
     i = from + del
     while i < len {
         let v: Slot = bi_arr_get(mut vm, this_val, i)
         content.push(v)
+        bi_arr_pin_one(mut vm, v, mut pin_ids, mut pin_olds)
         i += 1u64
     }
-    if !bi_arr_charge(mut vm, bi_arr_bytes(new_len)) { return SLOT_UNDEF }
-    if !bi_arr_store(mut vm, this_val, mut content, new_len) { return SLOT_UNDEF }
+    if !bi_arr_charge(mut vm, bi_arr_bytes(new_len)) {
+        bi_arr_unpin_elems(mut vm, pin_ids, pin_olds)
+        bi_arr_unpin(mut vm, removed)
+        return SLOT_UNDEF
+    }
+    let stored: bool = bi_arr_store(mut vm, this_val, mut content, new_len)
+    bi_arr_unpin_elems(mut vm, pin_ids, pin_olds)
+    bi_arr_unpin(mut vm, removed)
+    if !stored { return SLOT_UNDEF }
     val_obj(removed)
 }
 
@@ -1027,6 +1157,7 @@ priv fn bi_arr_store(mut vm: Vm, this_val: Slot, mut content: Vec<Slot>, new_len
 
 /// `reverse()`: in place, answering the receiver.
 priv fn bi_arr_reverse(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if bi_arr_refuse_readonly(mut vm, this_val, "reverse") { return SLOT_UNDEF }
     let len_opt: Option<u64> = bi_arr_len_ok(mut vm, this_val)
     if !(len_opt is .Some(_)) { return SLOT_UNDEF }
     let len: u64 = if len_opt is .Some(x) { x } else { 0u64 }
@@ -1067,6 +1198,7 @@ priv fn bi_arr_reverse(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
 
 /// `fill(value, start, end)`.
 priv fn bi_arr_fill(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if bi_arr_refuse_readonly(mut vm, this_val, "fill") { return SLOT_UNDEF }
     let len_opt: Option<u64> = bi_arr_len_ok(mut vm, this_val)
     if !(len_opt is .Some(_)) { return SLOT_UNDEF }
     let len: u64 = if len_opt is .Some(x) { x } else { 0u64 }
@@ -1078,19 +1210,26 @@ priv fn bi_arr_fill(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs {
         let end_x: f64 = bi_arr_to_int(mut vm, args[2u64])
         final = bi_arr_rel_index(end_x, len)
     }
-    if from >= final { return this_val }
-    if !bi_arr_charge(mut vm, bi_arr_bytes(final - from)) { return SLOT_UNDEF }
+    // ToInteger on start/end ran user valueOf callbacks that can shrink the receiver: re-read
+    // its length and clamp the range against the live value before indexing any element.
+    let live_opt: Option<u64> = bi_arr_len_ok(mut vm, this_val)
+    if !(live_opt is .Some(_)) { return SLOT_UNDEF }
+    let live: u64 = if live_opt is .Some(x) { x } else { 0u64 }
+    let stop: u64 = if final > live { live } else { final }
+    let begin: u64 = if from > stop { stop } else { from }
+    if begin >= stop { return this_val }
+    if !bi_arr_charge(mut vm, bi_arr_bytes(stop - begin)) { return SLOT_UNDEF }
     if bi_arr_is_array(vm, this_val) {
         let p: u64 = bi_arr_payload(vm, this_val)
-        let i: u64 = from
-        while i < final {
+        let i: u64 = begin
+        while i < stop && i < vm.heap.arrays[p].len() {
             vm.heap.arrays[p][i] = value
             i += 1u64
         }
         return this_val
     }
-    let i: u64 = from
-    while i < final {
+    let i: u64 = begin
+    while i < stop {
         if !bi_arr_put(mut vm, this_val, i, value) { return SLOT_UNDEF }
         i += 1u64
         if !vm_check_limits(mut vm, 4u64) { return SLOT_UNDEF }
@@ -1100,6 +1239,7 @@ priv fn bi_arr_fill(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs {
 
 /// `copyWithin(target, start, end)`.
 priv fn bi_arr_copy_within(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if bi_arr_refuse_readonly(mut vm, this_val, "copyWithin") { return SLOT_UNDEF }
     let len_opt: Option<u64> = bi_arr_len_ok(mut vm, this_val)
     if !(len_opt is .Some(_)) { return SLOT_UNDEF }
     let len: u64 = if len_opt is .Some(x) { x } else { 0u64 }
@@ -1161,18 +1301,26 @@ priv fn bi_arr_slice(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs 
         final = bi_arr_rel_index(end_x, len)
     }
     let out: u32 = bi_arr_new(mut vm)
+    bi_arr_pin(mut vm, out)
     let op: u64 = bi_arr_payload(vm, val_obj(out))
     if from < final {
         let n: u64 = final - from
-        if !bi_arr_charge(mut vm, bi_arr_bytes(n)) { return SLOT_UNDEF }
+        if !bi_arr_charge(mut vm, bi_arr_bytes(n)) {
+            bi_arr_unpin(mut vm, out)
+            return SLOT_UNDEF
+        }
         let i: u64 = from
         while i < final {
             let v: Slot = bi_arr_get(mut vm, this_val, i)
             vm.heap.arrays[op].push(v)
             i += 1u64
-            if !vm_check_limits(mut vm, 4u64) { return SLOT_UNDEF }
+            if !vm_check_limits(mut vm, 4u64) {
+                bi_arr_unpin(mut vm, out)
+                return SLOT_UNDEF
+            }
         }
     }
+    bi_arr_unpin(mut vm, out)
     val_obj(out)
 }
 
@@ -1337,8 +1485,12 @@ priv fn bi_arr_to_spliced(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot n
         return SLOT_UNDEF
     }
     let out: u32 = bi_arr_new(mut vm)
+    bi_arr_pin(mut vm, out)
     let op: u64 = bi_arr_payload(vm, val_obj(out))
-    if !bi_arr_charge(mut vm, bi_arr_bytes(new_len)) { return SLOT_UNDEF }
+    if !bi_arr_charge(mut vm, bi_arr_bytes(new_len)) {
+        bi_arr_unpin(mut vm, out)
+        return SLOT_UNDEF
+    }
     let i: u64 = 0
     while i < from {
         let v: Slot = bi_arr_get(mut vm, this_val, i)
@@ -1356,6 +1508,7 @@ priv fn bi_arr_to_spliced(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot n
         vm.heap.arrays[op].push(v)
         i += 1u64
     }
+    bi_arr_unpin(mut vm, out)
     val_obj(out)
 }
 
@@ -1373,16 +1526,25 @@ priv fn bi_arr_with(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs {
     let at: u64 = if resolved is .Some(x) { x } else { 0u64 }
     let value: Slot = bi_arr_arg(args, 1u64)
     let out: u32 = bi_arr_new(mut vm)
+    // `out` is reachable only through this local while getters run for the source elements.
+    bi_arr_pin(mut vm, out)
     let op: u64 = bi_arr_payload(vm, val_obj(out))
-    if !bi_arr_charge(mut vm, bi_arr_bytes(len)) { return SLOT_UNDEF }
+    if !bi_arr_charge(mut vm, bi_arr_bytes(len)) {
+        bi_arr_unpin(mut vm, out)
+        return SLOT_UNDEF
+    }
     let i: u64 = 0
     while i < len {
         let v: Slot = bi_arr_get(mut vm, this_val, i)
         vm.heap.arrays[op].push(v)
         i += 1u64
-        if !vm_check_limits(mut vm, 4u64) { return SLOT_UNDEF }
+        if !vm_check_limits(mut vm, 4u64) {
+            bi_arr_unpin(mut vm, out)
+            return SLOT_UNDEF
+        }
     }
-    vm.heap.arrays[op][at] = value
+    if at < vm.heap.arrays[op].len() { vm.heap.arrays[op][at] = value }
+    bi_arr_unpin(mut vm, out)
     val_obj(out)
 }
 
@@ -1629,7 +1791,9 @@ priv fn bi_arr_map(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { 
     let len_opt: Option<u64> = bi_arr_len_ok(mut vm, this_val)
     if !(len_opt is .Some(_)) { return SLOT_UNDEF }
     let len: u64 = if len_opt is .Some(x) { x } else { 0u64 }
-    let out: u32 = bi_arr_new_len(mut vm, len)
+    let made: Option<u32> = bi_arr_new_len(mut vm, len)
+    if made is .None { return SLOT_UNDEF }
+    let out: u32 = if made is .Some(id) { id } else { 0u32 }
     bi_arr_pin(mut vm, out)
     let op: u64 = bi_arr_payload(vm, val_obj(out))
     let dense: bool = bi_arr_is_array(vm, this_val)
@@ -1731,17 +1895,31 @@ priv fn bi_arr_reduce(mut vm: Vm, this_val: Slot, args: Vec<Slot>, right: bool) 
         }
     }
     let i: u64 = start
+    let keep_recv: u8 = bi_arr_hold(mut vm, this_val)
     while i < len {
         let idx: u64 = if right { len - 1u64 - i } else { i }
+        // The accumulator lives only in this local between callbacks: pin the current one (and
+        // the receiver) before the callback can collect, and restore them afterwards.
+        let old_acc: Slot = acc
+        let keep_acc: u8 = bi_arr_hold(mut vm, old_acc)
         let v: Slot = bi_arr_get(mut vm, this_val, idx)
         if !val_is_uninit(v) {
-            let res: Option<Slot> = bi_arr_invoke4(mut vm, cb, acc, v, idx, this_val)
-            if !(res is .Some(_)) { return SLOT_UNDEF }
+            let res: Option<Slot> = bi_arr_invoke4(mut vm, cb, old_acc, v, idx, this_val)
+            if !(res is .Some(_)) {
+                bi_arr_drop(mut vm, old_acc, keep_acc)
+                bi_arr_drop(mut vm, this_val, keep_recv)
+                return SLOT_UNDEF
+            }
             acc = if res is .Some(x) { x } else { SLOT_UNDEF }
         }
+        bi_arr_drop(mut vm, old_acc, keep_acc)
         i += 1u64
-        if !vm_check_limits(mut vm, 4u64) { return SLOT_UNDEF }
+        if !vm_check_limits(mut vm, 4u64) {
+            bi_arr_drop(mut vm, this_val, keep_recv)
+            return SLOT_UNDEF
+        }
     }
+    bi_arr_drop(mut vm, this_val, keep_recv)
     acc
 }
 
@@ -1844,6 +2022,7 @@ priv fn bi_arr_find(mut vm: Vm, this_val: Slot, args: Vec<Slot>, last: bool, wan
 /// and holes after it. Without a comparator the order is numeric when every defined element is a
 /// number or a BigInt, and UTF-16 lexicographic otherwise.
 priv fn bi_arr_sort(mut vm: Vm, this_val: Slot, args: Vec<Slot>, copy: bool) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if !copy { if bi_arr_refuse_readonly(mut vm, this_val, "sort") { return SLOT_UNDEF } }
     let cmp: Slot = bi_arr_arg(args, 0u64)
     let len_opt: Option<u64> = bi_arr_len_ok(mut vm, this_val)
     if !(len_opt is .Some(_)) { return SLOT_UNDEF }
@@ -1862,10 +2041,18 @@ priv fn bi_arr_sort(mut vm: Vm, this_val: Slot, args: Vec<Slot>, copy: bool) -> 
     let defined: u64 = vals.len()
     let keep_target: u8 = bi_arr_hold(mut vm, this_val)
     let keep_cmp: u8 = bi_arr_hold(mut vm, cmp)
+    // The comparator runs user code that can collect: a getter-produced element lives only in
+    // `vals` until it is written back, so pin every object element for the whole sort.
+    let pin_ids: Vec<u32> = std.Vec.new<u32>()
+    let pin_olds: Vec<u8> = std.Vec.new<u8>()
+    bi_arr_pin_elems(mut vm, vals, mut pin_ids, mut pin_olds)
     let sorted_ok: bool = bi_arr_sort_vec(mut vm, mut vals, cmp)
     bi_arr_drop(mut vm, cmp, keep_cmp)
     bi_arr_drop(mut vm, this_val, keep_target)
-    if !sorted_ok { return SLOT_UNDEF }
+    if !sorted_ok {
+        bi_arr_unpin_elems(mut vm, pin_ids, pin_olds)
+        return SLOT_UNDEF
+    }
     let out: u32 = if copy { bi_arr_new(mut vm) } else { 0u32 }
     if copy {
         let op: u64 = bi_arr_payload(vm, val_obj(out))
@@ -1880,9 +2067,12 @@ priv fn bi_arr_sort(mut vm: Vm, this_val: Slot, args: Vec<Slot>, copy: bool) -> 
             vm.heap.arrays[op].push(SLOT_UNDEF)
             i += 1u64
         }
+        bi_arr_unpin_elems(mut vm, pin_ids, pin_olds)
         return val_obj(out)
     }
-    if !bi_arr_sort_write(mut vm, this_val, vals, undefs, len, defined) { return SLOT_UNDEF }
+    let wrote: bool = bi_arr_sort_write(mut vm, this_val, vals, undefs, len, defined)
+    bi_arr_unpin_elems(mut vm, pin_ids, pin_olds)
+    if !wrote { return SLOT_UNDEF }
     this_val
 }
 

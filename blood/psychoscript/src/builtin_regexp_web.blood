@@ -805,7 +805,7 @@ copy struct BiReMatch {
 }
 
 // Build the JS match array for the captures at start_u16; None when there is no match.
-fn bi_re_match_at(mut vm: Vm, re_obj_id: u32, hay_id: u32, start_u16: u64) -> Option<BiReMatch> {
+fn bi_re_match_at(mut vm: Vm, re_obj_id: u32, hay_id: u32, start_u16: u64) -> Option<BiReMatch> fails { regex.MatchLimitExceeded } {
     if !bi_re_is_obj(vm, val_obj(re_obj_id)) { return .None }
     let pidx: u64 = bi_re_payload(vm, re_obj_id)
     let pat_id: u32 = vm.heap.regexps[pidx].pattern
@@ -817,7 +817,7 @@ fn bi_re_match_at(mut vm: Vm, re_obj_id: u32, hay_id: u32, start_u16: u64) -> Op
     let matcher: Option<regex.PcreMatcher> = bi_re_compile(mut vm, pat_id, flags)
     if matcher is .None { return .None }
     let m: regex.PcreMatcher = if matcher is .Some(v) { v } else { return .None }
-    let found: Option<Vec<Option<regex.Span>>> = m.captures_at(hay, start_byte)
+    let found: Option<Vec<Option<regex.Span>>> = m.try_captures_at(hay, start_byte)?
     if found is .None { return .None }
     let caps: Vec<Option<regex.Span>> = if found is .Some(v) { v } else { return .None }
     if caps.len() == 0u64 { return .None }
@@ -928,7 +928,14 @@ fn bi_re_match_at(mut vm: Vm, re_obj_id: u32, hay_id: u32, start_u16: u64) -> Op
 
 // The RegExp match array at or after start_u16, or SLOT_NULL.
 fn bi_re_exec_at(mut vm: Vm, re_obj_id: u32, hay_id: u32, start_u16: u64) -> Option<Slot> {
-    let got: Option<BiReMatch> = bi_re_match_at(mut vm, re_obj_id, hay_id, start_u16)
+    let got: Option<BiReMatch> = try {
+        bi_re_match_at(mut vm, re_obj_id, hay_id, start_u16)?
+    } catch {
+        regex.MatchLimitExceeded { .. } => {
+            vm_throw_range(mut vm, "Regular expression match limit exceeded.")
+            return .None
+        }
+    }
     match got {
         .Some(v) => .Some(v.value),
         .None => .Some(SLOT_NULL),
@@ -989,7 +996,14 @@ fn bi_re_proto_exec(mut vm: Vm, this_val: Slot, args: Vec<Slot>, want_test: bool
         if want_test { return SLOT_FALSE }
         return SLOT_NULL
     }
-    let got: Option<BiReMatch> = bi_re_match_at(mut vm, oid, hay_id, start)
+    let got: Option<BiReMatch> = try {
+        bi_re_match_at(mut vm, oid, hay_id, start)?
+    } catch {
+        regex.MatchLimitExceeded { .. } => {
+            vm_throw_range(mut vm, "Regular expression match limit exceeded.")
+            return SLOT_UNDEF
+        }
+    }
     if got is .None {
         if tracking { bi_re_set_last(mut vm, this_val, 0.0f64) }
         if want_test { return SLOT_FALSE }
@@ -2906,6 +2920,10 @@ fn bi_web_random_values(mut vm: Vm, args: Vec<Slot>) -> Slot {
     }
     if view.byte_len > 65536u64 {
         vm_throw_type(mut vm, "crypto.getRandomValues accepts at most 65536 bytes")
+        return SLOT_UNDEF
+    }
+    if !bi_typed_view_fits(vm, view) {
+        vm_throw_range(mut vm, "The ArrayBuffer is detached or its store shrank.")
         return SLOT_UNDEF
     }
     let store: u64 = view.store_id.to_u64()

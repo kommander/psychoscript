@@ -328,50 +328,81 @@ fn prom_collect_elements(mut vm: Vm, kind: u8, aux: u32, iterable: Slot, out: u3
     let index: u32 = 0u32
     let ok: bool = true
     while more {
-        let stepped: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
-        let item: Slot = SLOT_UNDEF
-        let finished: bool = true
-        let got: bool = false
-        if stepped is .Some(pair) { item = pair.0; finished = pair.1; got = true }
-        if !got {
-            let err: Slot = vm.exception
-            vm.has_exception = false
+        // Every element costs fuel, so an infinite iterator (`Promise.all(gen())`) stops on
+        // max_steps, timeout_ms or slice_ms instead of spinning forever inside one native call.
+        if !vm_check_limits(mut vm, 1u64) {
             iter_close(mut vm, it)
-            prom_reject(mut vm, out, err)
             ok = false
             more = false
-        } else if finished {
-            more = false
         } else {
-            let element: u32 = prom_element(mut vm, item)
-            if element == PROM_BAD {
-                if vm.has_exception {
-                    let err: Slot = vm.exception
-                    vm.has_exception = false
-                    iter_close(mut vm, it)
-                    prom_reject(mut vm, out, err)
-                } else {
-                    iter_close(mut vm, it)
-                }
+            let stepped: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
+            let item: Slot = SLOT_UNDEF
+            let finished: bool = true
+            let got: bool = false
+            if stepped is .Some(pair) { item = pair.0; finished = pair.1; got = true }
+            if !got {
+                let err: Slot = vm.exception
+                vm.has_exception = false
+                iter_close(mut vm, it)
+                prom_reject(mut vm, out, err)
                 ok = false
                 more = false
+            } else if finished {
+                more = false
             } else {
-                vm.heap.combinators[aux.to_u64()].results.push(SLOT_UNDEF)
-                let seen: u32 = vm.heap.combinators[aux.to_u64()].remaining
-                vm.heap.combinators[aux.to_u64()].remaining = seen + 1u32
-                prom_attach_reaction(mut vm, element, Reaction {
-                    kind: prom_comb_reaction(kind),
-                    on_fulfill: SLOT_UNDEF,
-                    on_reject: SLOT_UNDEF,
-                    child_promise: -1i32,
-                    aux_id: aux,
-                    aux_idx: index,
-                })
-                index += 1u32
+                let at: u64 = aux.to_u64()
+                let seen: u32 = vm.heap.combinators[at].remaining
+                // The combinator arena is bounded exactly like the pending-promise set: one element
+                // is one pending promise, so a giant input is refused instead of exhausting memory.
+                if seen >= PROM_MAX_PENDING.to_u32() {
+                    iter_close(mut vm, it)
+                    let limit_err: Slot = prom_range_error(mut vm, "Too many elements in a promise combinator input (limit 10000).")
+                    prom_reject(mut vm, out, limit_err)
+                    ok = false
+                    more = false
+                } else if (seen & 255u32) == 0u32 && !prom_heap_room(mut vm) {
+                    iter_close(mut vm, it)
+                    ok = false
+                    more = false
+                } else {
+                    let element: u32 = prom_element(mut vm, item)
+                    if element == PROM_BAD {
+                        if vm.has_exception {
+                            let err: Slot = vm.exception
+                            vm.has_exception = false
+                            iter_close(mut vm, it)
+                            prom_reject(mut vm, out, err)
+                        } else {
+                            iter_close(mut vm, it)
+                        }
+                        ok = false
+                        more = false
+                    } else {
+                        vm.heap.combinators[at].results.push(SLOT_UNDEF)
+                        let now_seen: u32 = vm.heap.combinators[at].remaining
+                        vm.heap.combinators[at].remaining = now_seen + 1u32
+                        prom_attach_reaction(mut vm, element, Reaction {
+                            kind: prom_comb_reaction(kind),
+                            on_fulfill: SLOT_UNDEF,
+                            on_reject: SLOT_UNDEF,
+                            child_promise: -1i32,
+                            aux_id: aux,
+                            aux_idx: index,
+                        })
+                        index += 1u32
+                    }
+                }
             }
         }
     }
     ok
+}
+
+/// Charges the meter and re-measures the heap while a combinator builds its element list.
+/// `.false` once the run is over its `max_heap_bytes` budget (the VM is then fatally stopped).
+fn prom_heap_room(mut vm: Vm) -> bool {
+    let _ = gc_meter_charge(mut vm.meter, 512u64)
+    vm_check_heap_limit(mut vm)
 }
 
 /// Promise.resolve(item) as the combinators need it: the promise itself, or a fresh one adopting a
@@ -566,21 +597,25 @@ fn prom_native_data(vm: Vm, fn_slot: Slot) -> i64 {
 
 /// A fresh pending promise over vm.protos.promise_proto, or PROM_BAD once PROM_MAX_PENDING
 /// promises are pending at the same time.
+///
+/// The live count is maintained incrementally (`Vm.pending_promises`): one `+1` here, one `-1` per
+/// settlement, and a recalibration after every collection. The old version walked every object on
+/// each allocation, which made a long promise chain quadratic.
 fn prom_new(mut vm: Vm) -> u32 {
-    let arena: u64 = vm.heap.promises.len()
-    if arena >= PROM_MAX_PENDING && (arena & 63u64) == 0u64 {
-        if prom_pending_count(vm) >= PROM_MAX_PENDING {
-            vm_throw_range(mut vm, "Too many pending promises (limit 10000); await promises before creating more.")
-            return PROM_BAD
-        }
+    if vm.pending_promises >= PROM_MAX_PENDING {
+        vm_throw_range(mut vm, "Too many pending promises (limit 10000); await promises before creating more.")
+        return PROM_BAD
     }
     let proto: i32 = vm.protos.promise_proto.to_i32()
-    heap_alloc_promise(mut vm.heap, proto)
+    let id: u32 = heap_alloc_promise(mut vm.heap, proto)
+    vm.pending_promises += 1u64
+    id
 }
 
-/// How many live promises are still pending. A freed promise leaves a stale arena entry, so the
-/// count walks the objects rather than the arena.
-fn prom_pending_count(vm: Vm) -> u64 {
+/// Counts the promises still pending by walking the object table. Only a collection calls this, to
+/// keep `Vm.pending_promises` exact after unreachable pending promises were freed; it never caps
+/// early, so the recount is the true number.
+fn prom_pending_recount(vm: Vm) -> u64 {
     let total: u64 = vm.heap.objs.len()
     let count: u64 = 0u64
     let i: u64 = 0u64
@@ -590,7 +625,6 @@ fn prom_pending_count(vm: Vm) -> u64 {
             if payload < vm.heap.promises.len() {
                 if vm.heap.promises[payload].state == PROM_PENDING {
                     count += 1u64
-                    if count >= PROM_MAX_PENDING { return count }
                 }
             }
         }
@@ -660,6 +694,7 @@ fn prom_fulfill(mut vm: Vm, pid: u32, val: Slot) {
     if vm.heap.promises[payload].state != PROM_PENDING { return }
     vm.heap.promises[payload].state = PROM_FULFILLED
     vm.heap.promises[payload].result = val
+    if vm.pending_promises > 0u64 { vm.pending_promises -= 1u64 }
     prom_queue_reactions(mut vm, pid)
 }
 
@@ -670,6 +705,7 @@ fn prom_reject(mut vm: Vm, pid: u32, reason: Slot) {
     if vm.heap.promises[payload].state != PROM_PENDING { return }
     vm.heap.promises[payload].state = PROM_REJECTED
     vm.heap.promises[payload].result = reason
+    if vm.pending_promises > 0u64 { vm.pending_promises -= 1u64 }
     prom_queue_reactions(mut vm, pid)
 }
 
@@ -724,9 +760,11 @@ fn prom_attach_reaction(mut vm: Vm, pid: u32, move reaction: Reaction) {
     prom_enqueue_job(mut vm, job)
 }
 
-/// Appends a job to the microtask queue.
+/// Appends a job to the microtask queue, charging its fixed size to the heap meter so a queue that
+/// never drains is visible to `max_heap_bytes` (see `vm_job_queue_bytes`).
 fn prom_enqueue_job(mut vm: Vm, move job: Job) {
     vm.jobs.push(job)
+    let _ = gc_meter_charge(mut vm.meter, VM_JOB_SIZE)
 }
 
 /// A blank reaction (no handlers, no derived promise).
@@ -825,7 +863,12 @@ fn prom_drain_jobs(mut vm: Vm) needs { PsHostAbi, std.sys.Clock, std.sys.Time } 
             vm.jobs.clear()
             vm.jobs_head = 0u64
         }
+        // Publish the job the VM is about to run, so a collector inside the reaction callback keeps
+        // the derived promise, the handlers, the settled value and any thenable reachable.
+        vm.running_job = job.clone()
+        vm.has_running_job = true
         prom_run_job(mut vm, job)
+        vm.has_running_job = false
     }
     prom_compact_jobs(mut vm)
 }
@@ -980,6 +1023,15 @@ fn prom_run_finally(mut vm: Vm, child: i32, on_f: Slot, on_r: Slot, phase: u32, 
     })
 }
 
+/// Stores one combinator element's result. A stale or crafted `aux`/`index` pair is dropped
+/// instead of indexing the arena out of bounds: a corrupted reaction must never trap the VM.
+fn prom_comb_store(mut vm: Vm, at: u64, index: u32, value: Slot) {
+    if at >= vm.heap.combinators.len() { return }
+    let i: u64 = index.to_u64()
+    if i >= vm.heap.combinators[at].results.len() { return }
+    vm.heap.combinators[at].results[i] = value
+}
+
 /// REACT_COMB_*: records one element's settlement and settles the result promise when the
 /// combinator is decided.
 fn prom_run_comb(mut vm: Vm, kind: u8, aux: u32, index: u32, is_reject: bool, value: Slot) needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
@@ -1002,16 +1054,13 @@ fn prom_run_comb(mut vm: Vm, kind: u8, aux: u32, index: u32, is_reject: bool, va
             prom_reject(mut vm, out, value)
             return
         }
-        vm.heap.combinators[at].results[index.to_u64()] = value
+        prom_comb_store(mut vm, at, index, value)
         prom_comb_done_one(mut vm, aux, out)
         return
     }
     if kind == REACT_COMB_SETTLED {
         let record: Slot = prom_settled_record(mut vm, is_reject, value)
-        let now: u64 = aux.to_u64()
-        if now < vm.heap.combinators.len() {
-            vm.heap.combinators[now].results[index.to_u64()] = record
-        }
+        prom_comb_store(mut vm, aux.to_u64(), index, record)
         prom_comb_done_one(mut vm, aux, out)
         return
     }
@@ -1022,9 +1071,7 @@ fn prom_run_comb(mut vm: Vm, kind: u8, aux: u32, index: u32, is_reject: bool, va
             return
         }
         let now: u64 = aux.to_u64()
-        if now < vm.heap.combinators.len() {
-            vm.heap.combinators[now].results[index.to_u64()] = value
-        }
+        prom_comb_store(mut vm, now, index, value)
         let left: u32 = vm.heap.combinators[now].remaining
         if left > 0u32 { vm.heap.combinators[now].remaining = left - 1u32 }
         if vm.heap.combinators[now].remaining == 0u32 {
@@ -1083,6 +1130,18 @@ fn prom_type_error(mut vm: Vm, message: str) -> Slot {
     let name_id: u32 = str_intern(mut vm.strs, "TypeError")
     let msg: u32 = str_intern(mut vm.strs, message)
     let proto: i32 = vm.protos.type_error_proto.to_i32()
+    let oid: u32 = heap_alloc_error(mut vm.heap, proto, name_id, msg)
+    obj_define_prop(mut vm.heap, oid, ATOM_MESSAGE, false, val_str(msg), PROP_WRIT)
+    vm_capture_stack(mut vm, oid)
+    val_obj(oid)
+}
+
+/// A RangeError value (built, never thrown) with the given message: what a combinator rejects with
+/// once its input outgrows `PROM_MAX_PENDING`.
+fn prom_range_error(mut vm: Vm, message: str) -> Slot {
+    let name_id: u32 = str_intern(mut vm.strs, "RangeError")
+    let msg: u32 = str_intern(mut vm.strs, message)
+    let proto: i32 = vm.protos.range_error_proto.to_i32()
     let oid: u32 = heap_alloc_error(mut vm.heap, proto, name_id, msg)
     obj_define_prop(mut vm.heap, oid, ATOM_MESSAGE, false, val_str(msg), PROP_WRIT)
     vm_capture_stack(mut vm, oid)

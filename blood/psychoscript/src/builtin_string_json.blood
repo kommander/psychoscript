@@ -76,6 +76,27 @@ priv fn bi_str_from_units(mut vm: Vm, move units: Vec<u16>) -> u32 {
     str_alloc_utf16(mut vm.strs, units)
 }
 
+/// Charges `bytes` of newly built string text to the heap meter; `.false` once the budget is spent.
+///
+/// A single allocation larger than `maxHeapBytes` is refused before the Vec grows, so a huge
+/// `repeat`/`pad`/`raw` request fails with `MemoryLimitExceeded` instead of finding the limit
+/// only after the memory is already committed.
+priv fn bi_str_charge(mut vm: Vm, bytes: u64) -> bool {
+    if vm.limits.has_max_heap_bytes && bytes > vm.limits.max_heap_bytes {
+        vm_set_heap_fatal(mut vm)
+        return false
+    }
+    if !gc_meter_charge(mut vm.meter, bytes) { return true }
+    vm_check_heap_limit(mut vm)
+}
+
+/// Whether the accumulator `units` already passed `MAX_STRING_LEN`; `.true` with a RangeError.
+priv fn bi_str_too_long(mut vm: Vm, units: Vec<u16>) -> bool {
+    if units.len() <= MAX_STRING_LEN { return false }
+    vm_throw_range(mut vm, "Invalid string length")
+    true
+}
+
 /// Appends every code unit of `id` to `out`.
 priv fn bi_str_units_append(tbl: StrTable, id: u32, mut out: Vec<u16>) {
     let n: u64 = str_len_utf16(tbl, id);
@@ -397,8 +418,10 @@ priv fn bi_str_m_raw(mut vm: Vm, args: Vec<Slot>) -> Slot needs { PsHostAbi, std
                 let sid: u32 = match sub { .Some(v) => v, .None => return SLOT_UNDEF };
                 bi_str_units_append(vm.strs, sid, mut out);
             };
+            if bi_str_too_long(mut vm, out) { return SLOT_UNDEF };
             i = i + 1u64;
         };
+        if !bi_str_charge(mut vm, out.len() * 2u64) { return SLOT_UNDEF };
         return val_str(bi_str_from_units(mut vm, out));
     };
     if !val_is_obj(raw) {
@@ -428,8 +451,10 @@ priv fn bi_str_m_raw(mut vm: Vm, args: Vec<Slot>) -> Slot needs { PsHostAbi, std
             let sid: u32 = match sub { .Some(v) => v, .None => return SLOT_UNDEF };
             bi_str_units_append(vm.strs, sid, mut out);
         };
+        if bi_str_too_long(mut vm, out) { return SLOT_UNDEF };
         i = i + 1u64;
     };
+    if !bi_str_charge(mut vm, out.len() * 2u64) { return SLOT_UNDEF };
     val_str(bi_str_from_units(mut vm, out))
 }
 
@@ -490,11 +515,14 @@ priv fn bi_str_m_concat(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot nee
     let this_id: u32 = match bi_str_this_id(mut vm, this_val, "concat") { .Some(v) => v, .None => return SLOT_UNDEF };
     let out: Vec<u16> = std.Vec.new<u16>();
     bi_str_units_append(vm.strs, this_id, mut out);
+    if bi_str_too_long(mut vm, out) { return SLOT_UNDEF };
     for i: u64 in 0..args.len() {
         let s: Option<u32> = ops_to_string(mut vm, args[i]);
         let sid: u32 = match s { .Some(v) => v, .None => return SLOT_UNDEF };
         bi_str_units_append(vm.strs, sid, mut out);
+        if bi_str_too_long(mut vm, out) { return SLOT_UNDEF };
     };
+    if !bi_str_charge(mut vm, out.len() * 2u64) { return SLOT_UNDEF };
     val_str(bi_str_from_units(mut vm, out))
 }
 
@@ -719,9 +747,12 @@ priv fn bi_str_is_normal_form(mut vm: Vm, id: u32) -> bool {
     str_eq(vm.strs, id, nfkd)
 }
 
-/// A string of count copies of units, built by doubling.
-priv fn bi_str_repeat_units(units: Vec<u16>, count: u64) -> Vec<u16> {
+/// A string of count copies of units, built by doubling; `.None` past `MAX_STRING_LEN`.
+priv fn bi_str_repeat_units(units: Vec<u16>, count: u64) -> Option<Vec<u16>> {
     let n: u64 = units.len();
+    if n == 0u64 || count == 0u64 { return .Some(std.Vec.new<u16>()) };
+    // Refuse before the multiplication or the reserve can pass the cap.
+    if count > MAX_STRING_LEN / n { return .None };
     let total: u64 = n * count;
     let out: Vec<u16> = std.Vec.with_capacity<u16>(total);
     bi_str_append_units(units, mut out);
@@ -729,6 +760,7 @@ priv fn bi_str_repeat_units(units: Vec<u16>, count: u64) -> Vec<u16> {
     while going {
         let cur: u64 = out.len();
         if cur >= total { break };
+        if out.len() > MAX_STRING_LEN { return .None };
         let take: u64 = if cur * 2u64 > total { total - cur } else { cur };
         let j: u64 = 0;
         while j < take {
@@ -738,7 +770,7 @@ priv fn bi_str_repeat_units(units: Vec<u16>, count: u64) -> Vec<u16> {
         };
         if out.len() >= total { going = false };
     };
-    out
+    .Some(out)
 }
 
 /// Appends every unit of units to out.
@@ -958,7 +990,7 @@ priv fn bi_str_split_string(mut vm: Vm, hay: u32, sep: u32, limit: u32, arr: u32
 }
 
 /// Splits this string on RegExp matches, including capturing groups, up to limit pieces.
-priv fn bi_str_split_regex(mut vm: Vm, hay: u32, re_id: u32, limit: u32, arr: u32) -> bool {
+priv fn bi_str_split_regex(mut vm: Vm, hay: u32, re_id: u32, limit: u32, arr: u32) -> bool needs { std.sys.Clock } {
     let n: u64 = str_len_utf16(vm.strs, hay);
     let lim: u64 = limit.to_u64();
     if n == 0u64 {
@@ -971,6 +1003,7 @@ priv fn bi_str_split_regex(mut vm: Vm, hay: u32, re_id: u32, limit: u32, arr: u3
     let q: u64 = 0u64;
     let count: u64 = 0u64;
     while q < n {
+        if !vm_check_limits(mut vm, 1u64) { return false };
         let m_opt: Option<Slot> = bi_re_exec_at(mut vm, re_id, hay, q);
         let m: Slot = match m_opt { .Some(v) => v, .None => return false };
         if val_is_null(m) { break };
@@ -1015,12 +1048,14 @@ priv fn bi_str_m_split(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
         return val_obj(arr);
     };
     if bi_str_is_regexp(vm, sep) {
+        if !bi_str_charge(mut vm, str_len_utf16(vm.strs, this_id) * 2u64) { return SLOT_UNDEF };
         let ok: bool = bi_str_split_regex(mut vm, this_id, val_as_id(sep), limit, arr);
         if !ok { return SLOT_UNDEF };
         return val_obj(arr);
     };
     let sep_opt: Option<u32> = ops_to_string(mut vm, sep);
     let sid: u32 = match sep_opt { .Some(v) => v, .None => return SLOT_UNDEF };
+    if !bi_str_charge(mut vm, str_len_utf16(vm.strs, this_id) * 2u64) { return SLOT_UNDEF };
     bi_str_split_string(mut vm, this_id, sid, limit, arr);
     val_obj(arr)
 }
@@ -1044,23 +1079,28 @@ priv fn bi_str_replace_string(mut vm: Vm, hay: u32, search: u32, repl: Slot, is_
             let caps: Vec<Slot> = std.Vec.new<Slot>();
             let ok: Option<bool> = bi_str_append_replacement(mut vm, mut out, repl, is_fn, repl_id, search, hay, i + 1u64, caps, SLOT_UNDEF);
             if ok is .None { return .None };
+            if bi_str_too_long(mut vm, out) { return .None };
             i = i + 1u64;
         };
+        if !bi_str_charge(mut vm, out.len() * 2u64) { return .None };
         return .Some(bi_str_from_units(mut vm, out));
     };
     let p: u64 = 0u64;
     let going: bool = true;
     while going {
+        if !vm_check_limits(mut vm, 1u64) { return .None };
         let at: i64 = str_index_of(vm.strs, hay, search, p);
         if at < 0i64 { break };
         bi_str_units_append_range(vm.strs, hay, p, at.to_u64(), mut out);
         let caps: Vec<Slot> = std.Vec.new<Slot>();
         let ok: Option<bool> = bi_str_append_replacement(mut vm, mut out, repl, is_fn, repl_id, search, hay, at.to_u64(), caps, SLOT_UNDEF);
         if ok is .None { return .None };
+        if bi_str_too_long(mut vm, out) { return .None };
         p = at.to_u64() + sep_len;
         if !all { break };
     };
     bi_str_units_append_range(vm.strs, hay, p, n, mut out);
+    if !bi_str_charge(mut vm, out.len() * 2u64) { return .None };
     .Some(bi_str_from_units(mut vm, out))
 }
 
@@ -1086,12 +1126,15 @@ priv fn bi_str_replace_regex(mut vm: Vm, hay: u32, re_id: u32, repl: Slot, is_fn
         let ok: Option<bool> = bi_str_append_replacement(mut vm, mut out, repl, is_fn, repl_id, matched, hay, mstart, caps, groups);
         if ok is .None { return .None };
         bi_str_units_append_range(vm.strs, hay, mstart + mlen, n, mut out);
+        if bi_str_too_long(mut vm, out) { return .None };
+        if !bi_str_charge(mut vm, out.len() * 2u64) { return .None };
         return .Some(bi_str_from_units(mut vm, out));
     };
     let last: u64 = 0u64;
     let scan: u64 = 0u64;
     let going: bool = true;
     while going {
+        if !vm_check_limits(mut vm, 1u64) { return .None };
         let m_opt: Option<Slot> = bi_re_exec_at(mut vm, re_id, hay, scan);
         let m: Slot = match m_opt { .Some(v) => v, .None => return .None };
         if val_is_null(m) { break };
@@ -1106,11 +1149,13 @@ priv fn bi_str_replace_regex(mut vm: Vm, hay: u32, re_id: u32, repl: Slot, is_fn
         let matched: u32 = match mid { .Some(v) => v, .None => return .None };
         let ok: Option<bool> = bi_str_append_replacement(mut vm, mut out, repl, is_fn, repl_id, matched, hay, mstart, caps, groups);
         if ok is .None { return .None };
+        if bi_str_too_long(mut vm, out) { return .None };
         last = mstart + mlen;
         let next_s: u64 = if mlen == 0u64 { mstart + 1u64 } else { last }; scan = if next_s <= scan { scan + 1u64 } else { next_s };
         if scan > n { going = false };
     };
     bi_str_units_append_range(vm.strs, hay, last, n, mut out);
+    if !bi_str_charge(mut vm, out.len() * 2u64) { return .None };
     .Some(bi_str_from_units(mut vm, out))
 }
 
@@ -1171,6 +1216,7 @@ priv fn bi_str_m_match(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot need
     let scan: u64 = 0u64;
     let going: bool = true;
     while going {
+        if !vm_check_limits(mut vm, 1u64) { return SLOT_UNDEF };
         let m_opt: Option<Slot> = bi_re_exec_at(mut vm, re_id, this_id, scan);
         let m: Slot = match m_opt { .Some(v) => v, .None => return SLOT_UNDEF };
         if val_is_null(m) { break };
@@ -1201,6 +1247,7 @@ priv fn bi_str_m_match_all(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot 
     let scan: u64 = 0u64;
     let going: bool = true;
     while going {
+        if !vm_check_limits(mut vm, 1u64) { return SLOT_UNDEF };
         let m_opt: Option<Slot> = bi_re_exec_at(mut vm, re_id, this_id, scan);
         let m: Slot = match m_opt { .Some(v) => v, .None => return SLOT_UNDEF };
         if val_is_null(m) { break };
@@ -1281,21 +1328,30 @@ priv fn bi_str_m_repeat(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot nee
         return SLOT_UNDEF;
     };
     let units: Vec<u16> = str_to_utf16(vm.strs, this_id);
-    let out: Vec<u16> = bi_str_repeat_units(units, count.to_u64());
+    let made: Option<Vec<u16>> = bi_str_repeat_units(units, count.to_u64());
+    if made is .None {
+        vm_throw_range(mut vm, "Invalid string length");
+        return SLOT_UNDEF;
+    };
+    let out: Vec<u16> = match made { .Some(v) => v, .None => return SLOT_UNDEF };
+    if !bi_str_charge(mut vm, out.len() * 2u64) { return SLOT_UNDEF };
     val_str(bi_str_from_units(mut vm, out))
 }
 
-/// The text of id padded to target code units with fill, at the start or the end.
-priv fn bi_str_pad_id(mut vm: Vm, id: u32, target: u64, fill: u32, at_start: bool) -> u32 {
+/// The text of id padded to target code units with fill, at the start or the end; `.None` past
+/// `MAX_STRING_LEN`.
+priv fn bi_str_pad_id(mut vm: Vm, id: u32, target: u64, fill: u32, at_start: bool) -> Option<u32> {
     let n: u64 = str_len_utf16(vm.strs, id);
-    if target <= n { return id };
+    if target <= n { return .Some(id) };
     let fill_len: u64 = str_len_utf16(vm.strs, fill);
-    if fill_len == 0u64 { return id };
+    if fill_len == 0u64 { return .Some(id) };
+    if target > MAX_STRING_LEN { return .None };
     let total: u64 = target - n;
     let out: Vec<u16> = std.Vec.with_capacity<u16>(target);
     if at_start {
         let k: u64 = 0u64;
         while k < total {
+            if out.len() > MAX_STRING_LEN { return .None };
             out.push(bi_str_unit_at(vm.strs, fill, k % fill_len));
             k = k + 1u64;
         };
@@ -1304,11 +1360,12 @@ priv fn bi_str_pad_id(mut vm: Vm, id: u32, target: u64, fill: u32, at_start: boo
         bi_str_units_append(vm.strs, id, mut out);
         let k: u64 = 0u64;
         while k < total {
+            if out.len() > MAX_STRING_LEN { return .None };
             out.push(bi_str_unit_at(vm.strs, fill, k % fill_len));
             k = k + 1u64;
         };
     };
-    bi_str_from_units(mut vm, out)
+    .Some(bi_str_from_units(mut vm, out))
 }
 
 /// String.prototype.padStart / padEnd.
@@ -1327,7 +1384,13 @@ priv fn bi_str_m_pad(mut vm: Vm, this_val: Slot, args: Vec<Slot>, at_start: bool
     } else {
         str_intern(mut vm.strs, " ")
     };
-    val_str(bi_str_pad_id(mut vm, this_id, target, fill, at_start))
+    if !bi_str_charge(mut vm, target * 2u64) { return SLOT_UNDEF };
+    let padded: Option<u32> = bi_str_pad_id(mut vm, this_id, target, fill, at_start);
+    if padded is .None {
+        vm_throw_range(mut vm, "Invalid string length");
+        return SLOT_UNDEF;
+    };
+    val_str(match padded { .Some(v) => v, .None => ATOM_EMPTY })
 }
 
 /// String.prototype.isWellFormed.
@@ -2142,7 +2205,13 @@ priv fn bi_json_stringify_value(mut vm: Vm, val: Slot, replacer: Slot, has_repla
     let wrote: Option<bool> = bi_json_emit(mut vm, mut st, val_obj(holder), ATOM_EMPTY, 0u32);
     let flag: bool = match wrote { .Some(v) => v, .None => return .None };
     if !flag { return .None };
-    .Some(std.text.from_utf8_lossy(st.out))
+    let text: str = std.text.from_utf8_lossy(st.out);
+    if text.len > MAX_STRING_LEN {
+        vm_throw_range(mut vm, "Invalid string length");
+        return .None;
+    };
+    if !bi_str_charge(mut vm, text.len) { return .None };
+    .Some(text)
 }
 
 /// JSON.stringify(value, replacer, space): the public serializer with the default policy.
