@@ -1614,6 +1614,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "psychoscript-blood"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "psychoscript-gpu"
 version = "0.1.2"
 dependencies = [

@@ -1,0 +1,446 @@
+/// Tests for Unicode 16.0.0 script and binary property tables in `pkg/regex/ucd_scripts.blood`.
+/// Lives in `namespace regex` (not `regex.ucd`) to exercise the public API from the parser's
+/// namespace boundary.
+namespace regex;
+
+priv struct ScriptCountOracle { name: str, ranges: u64, scalars: u64 }
+
+priv const SCRIPT_ORACLES: [ScriptCountOracle; 32] = [
+    ScriptCountOracle { name: "Latin", ranges: 39, scalars: 1487 },
+    ScriptCountOracle { name: "Greek", ranges: 36, scalars: 518 },
+    ScriptCountOracle { name: "Cyrillic", ranges: 10, scalars: 508 },
+    ScriptCountOracle { name: "Han", ranges: 22, scalars: 99030 },
+    ScriptCountOracle { name: "Hiragana", ranges: 6, scalars: 381 },
+    ScriptCountOracle { name: "Katakana", ranges: 14, scalars: 321 },
+    ScriptCountOracle { name: "Hangul", ranges: 14, scalars: 11739 },
+    ScriptCountOracle { name: "Arabic", ranges: 59, scalars: 1373 },
+    ScriptCountOracle { name: "Hebrew", ranges: 9, scalars: 134 },
+    ScriptCountOracle { name: "Devanagari", ranges: 5, scalars: 164 },
+    ScriptCountOracle { name: "Thai", ranges: 2, scalars: 86 },
+    ScriptCountOracle { name: "Armenian", ranges: 4, scalars: 96 },
+    ScriptCountOracle { name: "Georgian", ranges: 10, scalars: 173 },
+    ScriptCountOracle { name: "Bengali", ranges: 14, scalars: 96 },
+    ScriptCountOracle { name: "Tamil", ranges: 18, scalars: 123 },
+    ScriptCountOracle { name: "Common", ranges: 174, scalars: 9053 },
+    ScriptCountOracle { name: "Inherited", ranges: 29, scalars: 657 },
+    ScriptCountOracle { name: "ASCII", ranges: 1, scalars: 128 },
+    ScriptCountOracle { name: "ASCII_Hex_Digit", ranges: 3, scalars: 22 },
+    ScriptCountOracle { name: "Hex_Digit", ranges: 6, scalars: 44 },
+    ScriptCountOracle { name: "White_Space", ranges: 10, scalars: 25 },
+    ScriptCountOracle { name: "Alphabetic", ranges: 757, scalars: 142759 },
+    ScriptCountOracle { name: "Lowercase", ranges: 675, scalars: 2569 },
+    ScriptCountOracle { name: "Uppercase", ranges: 656, scalars: 1978 },
+    ScriptCountOracle { name: "Any", ranges: 2, scalars: 1112064 },
+    ScriptCountOracle { name: "Assigned", ranges: 731, scalars: 292531 },
+    ScriptCountOracle { name: "Emoji", ranges: 151, scalars: 1438 },
+    ScriptCountOracle { name: "Emoji_Presentation", ranges: 81, scalars: 1219 },
+    ScriptCountOracle { name: "Emoji_Modifier", ranges: 1, scalars: 5 },
+    ScriptCountOracle { name: "Emoji_Modifier_Base", ranges: 40, scalars: 134 },
+    ScriptCountOracle { name: "Emoji_Component", ranges: 10, scalars: 146 },
+    ScriptCountOracle { name: "Extended_Pictographic", ranges: 78, scalars: 3537 },
+];
+
+/// Binary search membership in flat inclusive `[lo0, hi0, lo1, hi1, ...]` `buf<u32>`.
+priv fn ranges_contain(rs: buf<u32>, c: u32) -> bool {
+    let n: u64 = rs.len() / 2;
+    let lo: u64 = 0;
+    let hi: u64 = n;
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2;
+        let a: u32 = rs.get(mid * 2);
+        let b: u32 = rs.get(mid * 2 + 1);
+        if c < a {
+            hi = mid;
+        } else if c > b {
+            lo = mid + 1;
+        } else {
+            return true;
+        };
+    };
+    false
+}
+
+/// Whether sorted half-open `sub` is a subset of sorted half-open `sup`.
+priv fn chars_is_subset(sub: buf<Chars>, sup: buf<Chars>) -> bool {
+    let j: u64 = 0;
+    for i: u64 in 0..sub.len() {
+        let a: Chars = sub.get(i);
+        while j < sup.len() && sup.get(j).hi <= a.lo { j = j + 1 };
+        if j >= sup.len() { return false };
+        let b: Chars = sup.get(j);
+        if a.lo < b.lo || a.hi > b.hi { return false };
+    };
+    true
+}
+
+/// Whether two sorted half-open range lists share zero code points.
+priv fn chars_disjoint(a: buf<Chars>, b: buf<Chars>) -> bool {
+    let i: u64 = 0;
+    let j: u64 = 0;
+    while i < a.len() && j < b.len() {
+        let x: Chars = a.get(i);
+        let y: Chars = b.get(j);
+        if x.hi <= y.lo {
+            i = i + 1;
+        } else if y.hi <= x.lo {
+            j = j + 1;
+        } else {
+            return false;
+        };
+    };
+    true
+}
+
+/// Compile-time BIR-VM verification of lookup, normalization, membership, and decoding.
+priv fn ucd_sc_const_smoke() -> bool {
+    let norm_ok: bool = regex.ucd.normalize_prop_name("ASCII_Hex-Digit ") == "asciihexdigit";
+    let has_ok: bool = regex.ucd.has_script("Script=Greek")
+        && regex.ucd.has_script("sc=Grek")
+        && !regex.ucd.has_script("sc=ASCII")
+        && !regex.ucd.has_script("NoSuchScript");
+    let mem_ok: bool = regex.ucd.in_script("Latin", 0x212Au32)
+        && regex.ucd.in_script("Greek", 0x03B1u32)
+        && !regex.ucd.in_script("Greek", 0x0041u32);
+    let len_ok: bool = match regex.ucd.script_ranges("thai") {
+        Option.Some { value: rs } => rs.len() == 4 && rs.get(0) == 0x0E01u32,
+        Option.None {} => false,
+    };
+    norm_ok && has_ok && mem_ok && len_ok
+}
+
+priv const UCD_SC_CONST_OK: bool = ucd_sc_const_smoke();
+
+test "every registered UCD 16.0.0 table is sorted, maximally merged, surrogate-free, and matches exact counts" {
+    assert regex.ucd.SCRIPT_NAMES.len == SCRIPT_ORACLES.len;
+    for k: u64 in 0..SCRIPT_ORACLES.len {
+        let oracle: ScriptCountOracle = SCRIPT_ORACLES[k];
+        assert regex.ucd.SCRIPT_NAMES[k] == oracle.name;
+        assert regex.ucd.has_script(oracle.name);
+        let norm: str = regex.ucd.normalize_prop_name(oracle.name);
+        assert regex.ucd.script_table(norm) is Option.Some { .. };
+        let Option.Some { value: rs } = regex.ucd.script_ranges(norm) else {
+            assert false;
+            return;
+        };
+        let Option.Some { value: cs } = regex.ucd.script_chars(norm) else {
+            assert false;
+            return;
+        };
+        assert rs.len() >= 2 && (rs.len() % 2) == 0;
+        let pair_count: u64 = rs.len() / 2;
+        assert pair_count == oracle.ranges;
+        assert cs.len() == pair_count;
+        let scalar_total: u64 = 0;
+        let prev_hi: u32 = 0u32;
+        for i: u64 in 0..pair_count {
+            let lo: u32 = rs.get(i * 2);
+            let hi: u32 = rs.get(i * 2 + 1);
+            assert lo <= hi;
+            assert hi <= 0x10FFFFu32;
+            // No UTF-16 surrogates (0xD800..=0xDFFF).
+            assert hi < 0xD800u32 || lo > 0xDFFFu32;
+            // Strictly sorted AND maximally merged (no touching or overlapping ranges).
+            if i > 0 { assert prev_hi.to_u64() + 1 < lo.to_u64() };
+            let ch: Chars = cs.get(i);
+            assert ch.lo == lo.to_u64() && ch.hi == hi.to_u64() + 1;
+            scalar_total = scalar_total + (hi.to_u64() - lo.to_u64() + 1);
+            prev_hi = hi;
+        };
+        assert scalar_total == oracle.scalars;
+        // Boundary checks via zero-alloc `in_script` on every range of compact tables.
+        if pair_count <= 200 {
+            for i: u64 in 0..pair_count {
+                let lo: u32 = rs.get(i * 2);
+                let hi: u32 = rs.get(i * 2 + 1);
+                assert regex.ucd.in_script(oracle.name, lo);
+                assert regex.ucd.in_script(oracle.name, hi);
+                if lo > 0u32 { assert !regex.ucd.in_script(oracle.name, lo - 1u32) };
+                if hi < 0x10FFFFu32 { assert !regex.ucd.in_script(oracle.name, hi + 1u32) };
+            };
+        } else {
+            let first_lo: u32 = rs.get(0);
+            let first_hi: u32 = rs.get(1);
+            let last_lo: u32 = rs.get((pair_count - 1) * 2);
+            let last_hi: u32 = rs.get((pair_count - 1) * 2 + 1);
+            assert regex.ucd.in_script(oracle.name, first_lo);
+            assert regex.ucd.in_script(oracle.name, first_hi);
+            assert regex.ucd.in_script(oracle.name, last_lo);
+            assert regex.ucd.in_script(oracle.name, last_hi);
+            if last_hi < 0x10FFFFu32 { assert !regex.ucd.in_script(oracle.name, last_hi + 1u32) };
+        };
+    };
+}
+
+test "all 17 scripts are pairwise disjoint and surrogates/out-of-range scalars never match" {
+    for i: u64 in 0..17 {
+        let a_name: str = regex.ucd.SCRIPT_NAMES[i];
+        let Option.Some { value: a } = regex.ucd.lookup_script_chars(a_name) else {
+            assert false;
+            return;
+        };
+        assert !regex.ucd.in_script(a_name, 0xD800u32);
+        assert !regex.ucd.in_script(a_name, 0xDFFFu32);
+        assert !regex.ucd.in_script(a_name, 0x110000u32);
+        for j: u64 in (i + 1)..17 {
+            let b_name: str = regex.ucd.SCRIPT_NAMES[j];
+            let Option.Some { value: b } = regex.ucd.lookup_script_chars(b_name) else {
+                assert false;
+                return;
+            };
+            assert chars_disjoint(a, b);
+        };
+    };
+}
+
+test "scripts and binary properties spot checks match Unicode 16.0.0" {
+    // Greek: α, Ω, ς, ΐ, ancient acrophonic; not 'A', Я, unassigned U+0378, or U+00B5 micro sign.
+    assert regex.ucd.in_script("Greek", 0x03B1u32);
+    assert regex.ucd.in_script("Greek", 0x03A9u32);
+    assert regex.ucd.in_script("Greek", 0x03C2u32);
+    assert regex.ucd.in_script("Greek", 0x0390u32);
+    assert regex.ucd.in_script("Grek", 0x10144u32);
+    assert !regex.ucd.in_script("Greek", 0x0041u32);
+    assert !regex.ucd.in_script("Greek", 0x042Fu32);
+    assert !regex.ucd.in_script("Greek", 0x0378u32);
+    assert !regex.ucd.in_script("Greek", 0x00B5u32);
+
+    // Cyrillic: Я, ё, Ѐ, Ꙁ, Ext-D U+1E030, and U+1C89 (added in Unicode 16.0.0).
+    assert regex.ucd.in_script("Cyrillic", 0x042Fu32);
+    assert regex.ucd.in_script("Cyrillic", 0x0451u32);
+    assert regex.ucd.in_script("Cyrl", 0x0400u32);
+    assert regex.ucd.in_script("Cyrl", 0xA640u32);
+    assert regex.ucd.in_script("Cyrl", 0x1E030u32);
+    assert regex.ucd.in_script("Cyrl", 0x1C89u32);
+    assert !regex.ucd.in_script("Cyrillic", 0x0041u32);
+    assert !regex.ucd.in_script("Cyrillic", 0x03B1u32);
+
+    // Han: 中, 漢, 𠀀 (Ext B), 𱍐 (Ext H); not kana/hangul.
+    assert regex.ucd.in_script("Han", 0x4E2Du32);
+    assert regex.ucd.in_script("Han", 0x6F22u32);
+    assert regex.ucd.in_script("Hani", 0x20000u32);
+    assert regex.ucd.in_script("Hani", 0x31350u32);
+    assert !regex.ucd.in_script("Han", 0x3042u32);
+    assert !regex.ucd.in_script("Han", 0x30A2u32);
+    assert !regex.ucd.in_script("Han", 0xD55Cu32);
+
+    // Hiragana, Katakana, Hangul.
+    assert regex.ucd.in_script("Hiragana", 0x3042u32); // あ
+    assert regex.ucd.in_script("Hira", 0x3093u32);     // ん
+    assert !regex.ucd.in_script("Hiragana", 0x30A2u32);
+    assert regex.ucd.in_script("Katakana", 0x30A2u32); // ア
+    assert regex.ucd.in_script("Kana", 0x30F3u32);     // ン
+    assert regex.ucd.in_script("Kana", 0xFF71u32);     // ｱ
+    assert !regex.ucd.in_script("Katakana", 0x3042u32);
+    assert regex.ucd.in_script("Hangul", 0xD55Cu32);   // 한
+    assert regex.ucd.in_script("Hang", 0xAC00u32);     // 가
+    assert regex.ucd.in_script("Hang", 0xD7A3u32);     // 힣
+    assert regex.ucd.in_script("Hang", 0x3131u32);     // ㄱ
+    assert !regex.ucd.in_script("Hangul", 0x4E2Du32);
+
+    // Arabic (incl. Unicode 16.0.0 U+0897 & U+10EC2), Hebrew, Devanagari, Thai.
+    assert regex.ucd.in_script("Arabic", 0x0639u32);   // ع
+    assert regex.ucd.in_script("Arab", 0x0897u32);     // Arabic Pepet (UCD 16.0)
+    assert regex.ucd.in_script("Arab", 0x10EC2u32);    // Arabic Dal two dots below (UCD 16.0)
+    assert !regex.ucd.in_script("Arabic", 0x05D0u32);
+    assert regex.ucd.in_script("Hebrew", 0x05D0u32);   // א
+    assert regex.ucd.in_script("Hebr", 0x05EAu32);     // ת
+    assert !regex.ucd.in_script("Hebrew", 0x0639u32);
+    assert regex.ucd.in_script("Devanagari", 0x0915u32); // क
+    assert regex.ucd.in_script("Deva", 0x0905u32);       // अ
+    assert !regex.ucd.in_script("Devanagari", 0x0E01u32);
+    assert regex.ucd.in_script("Thai", 0x0E01u32);     // ก
+    assert regex.ucd.in_script("Thai", 0x0E2Eu32);     // ฮ
+    assert !regex.ucd.in_script("Thai", 0x0E3Fu32);    // ฿ is Common, not Thai!
+
+    // Armenian, Georgian, Bengali, Tamil.
+    assert regex.ucd.in_script("Armenian", 0x0531u32) && regex.ucd.in_script("Armn", 0x0586u32);
+    assert regex.ucd.in_script("Georgian", 0x10D0u32) && regex.ucd.in_script("Geor", 0x1C90u32);
+    assert regex.ucd.in_script("Bengali", 0x0985u32) && regex.ucd.in_script("Beng", 0x0995u32);
+    assert regex.ucd.in_script("Tamil", 0x0B85u32) && regex.ucd.in_script("Taml", 0x0B95u32);
+
+    // Latin: A, é, ſ (long s), K (Kelvin sign U+212A), Å (Angstrom U+212B).
+    assert regex.ucd.in_script("Latin", 0x0041u32);
+    assert regex.ucd.in_script("Latin", 0x00E9u32);
+    assert regex.ucd.in_script("Latin", 0x017Fu32);
+    assert regex.ucd.in_script("Latn", 0x212Au32);
+    assert regex.ucd.in_script("Latn", 0x212Bu32);
+    assert !regex.ucd.in_script("Latin", 0x03B1u32);
+    assert !regex.ucd.in_script("Latin", 0x0030u32);
+    assert !regex.ucd.in_script("Latin", 0x005Fu32);
+
+    // Common & Inherited (incl. legacy Qaai alias).
+    assert regex.ucd.in_script("Zyyy", 0x0030u32) && regex.ucd.in_script("Common", 0x00B5u32);
+    assert regex.ucd.in_script("Common", 0x0E3Fu32) && regex.ucd.in_script("Common", 0x1F600u32);
+    assert regex.ucd.in_script("Inherited", 0x0300u32) && regex.ucd.in_script("Zinh", 0x200Du32);
+    assert regex.ucd.in_script("Qaai", 0xFE0Fu32);
+
+    // Binary properties: ASCII, ASCII_Hex_Digit, Hex_Digit, White_Space, Any, Assigned.
+    assert regex.ucd.in_script("ASCII", 0x0000u32) && regex.ucd.in_script("ASCII", 0x007Fu32);
+    assert !regex.ucd.in_script("ASCII", 0x0080u32);
+    assert regex.ucd.in_script("AHex", 0x0039u32) && regex.ucd.in_script("ASCII_Hex_Digit", 0x0066u32);
+    assert !regex.ucd.in_script("AHex", 0xFF10u32);
+    assert regex.ucd.in_script("Hex_Digit", 0x0046u32) && regex.ucd.in_script("Hex", 0xFF10u32);
+    assert regex.ucd.in_script("Hex", 0xFF21u32) && regex.ucd.in_script("Hex", 0xFF46u32);
+    assert !regex.ucd.in_script("Hex", 0x0047u32);
+    assert regex.ucd.in_script("White_Space", 0x0009u32) && regex.ucd.in_script("WSpace", 0x0020u32);
+    assert regex.ucd.in_script("space", 0x00A0u32) && regex.ucd.in_script("White_Space", 0x3000u32);
+    assert !regex.ucd.in_script("White_Space", 0x200Bu32); // ZWSP is Cf, not White_Space
+    assert regex.ucd.in_script("Any", 0x0000u32) && regex.ucd.in_script("Any", 0xD7FFu32);
+    assert !regex.ucd.in_script("Any", 0xD800u32) && !regex.ucd.in_script("Any", 0xDFFFu32);
+    assert regex.ucd.in_script("Any", 0xE000u32) && regex.ucd.in_script("Any", 0x10FFFFu32);
+    assert !regex.ucd.in_script("Any", 0x110000u32);
+    assert regex.ucd.in_script("Assigned", 0x0897u32) && regex.ucd.in_script("Assigned", 0x10EC2u32);
+    assert !regex.ucd.in_script("Assigned", 0x0378u32) && !regex.ucd.in_script("Assigned", 0xD800u32);
+    assert !regex.ucd.in_script("Assigned", 0x10FFFFu32); // noncharacter (Cn)
+
+    // Verify binary-search over decoded `lookup_script` agrees on Latin and Greek.
+    let Option.Some { value: greek_rs } = regex.ucd.lookup_script("Script=Greek") else {
+        assert false;
+        return;
+    };
+    assert ranges_contain(greek_rs, 0x03B1u32) && ranges_contain(greek_rs, 0x0390u32);
+    assert !ranges_contain(greek_rs, 0x0041u32);
+}
+
+test "normalization, sc=/Script= prefixes, aliases, unknown rejection, and BIR-VM const eval" {
+    assert UCD_SC_CONST_OK;
+    assert regex.ucd.normalize_prop_name("ASCII_Hex-Digit ") == "asciihexdigit";
+    assert regex.ucd.normalize_prop_name("  __White--Space__ ") == "whitespace";
+    assert regex.ucd.normalize_prop_name("") == "";
+    assert regex.ucd.normalize_prop_name("Greeκ") == "greeκ";
+
+    // Prefixed script lookups match bare lookups identically.
+    let Option.Some { value: g1 } = regex.ucd.lookup_script("Greek") else { assert false; return; };
+    let Option.Some { value: g2 } = regex.ucd.lookup_script("Script=Greek") else { assert false; return; };
+    let Option.Some { value: g3 } = regex.ucd.lookup_script("sc=Grek") else { assert false; return; };
+    let Option.Some { value: g4 } = regex.ucd.lookup_script("  SCRIPT = _g-r_e_e_k ") else { assert false; return; };
+    let Option.Some { value: g5 } = regex.ucd.lookup_script("sc:grek") else { assert false; return; };
+    assert g1.len() == g2.len() && g2.len() == g3.len() && g3.len() == g4.len() && g4.len() == g5.len();
+    for i: u64 in 0..g1.len() {
+        assert g1.get(i) == g2.get(i) && g2.get(i) == g3.get(i);
+        assert g3.get(i) == g4.get(i) && g4.get(i) == g5.get(i);
+    };
+
+    // Binary aliases resolve to identical encoded tables.
+    assert regex.ucd.script_table("alphabetic") == regex.ucd.script_table("alpha");
+    assert regex.ucd.script_table("lowercase") == regex.ucd.script_table("lower");
+    assert regex.ucd.script_table("uppercase") == regex.ucd.script_table("upper");
+    assert regex.ucd.script_table("whitespace") == regex.ucd.script_table("wspace");
+    assert regex.ucd.script_table("whitespace") == regex.ucd.script_table("space");
+    assert regex.ucd.script_table("asciihexdigit") == regex.ucd.script_table("ahex");
+    assert regex.ucd.script_table("hexdigit") == regex.ucd.script_table("hex");
+    assert regex.ucd.script_table("inherited") == regex.ucd.script_table("zinh");
+    assert regex.ucd.script_table("inherited") == regex.ucd.script_table("qaai");
+
+    // Unknown names, general categories, bad prefixes, and binary properties under `sc=` return None.
+    let bad: [str; 13] = [
+        "NoSuchScript",
+        "",
+        "   ",
+        "___",
+        "Lu",
+        "sc=ASCII",
+        "Script=Hex_Digit",
+        "Script=White_Space",
+        "gc=Greek",
+        "foo=Greek",
+        "sc=",
+        "=Greek",
+        "sc=Grek=extra",
+    ];
+    for i: u64 in 0..bad.len {
+        assert !regex.ucd.has_script(bad[i]);
+        assert regex.ucd.lookup_script(bad[i]) is Option.None;
+        assert regex.ucd.lookup_script_chars(bad[i]) is Option.None;
+        assert !regex.ucd.in_script(bad[i], 0x0041u32);
+    };
+    assert regex.ucd.script_ranges("NoSuchScript") is Option.None;
+    assert regex.ucd.script_ranges("Greek") is Option.None; // script_ranges expects already-normalized input
+    assert regex.ucd.lookup_script("Greeκ") is Option.None;
+}
+
+test "White_Space, Assigned, Alphabetic, Lowercase, and Uppercase agree with ucd.blood 16.0.0 tables" {
+    // White_Space matches ucd.space_ranges() identically (shared UCD_SPACE).
+    let want_ws: buf<Chars> = regex.ucd.space_ranges();
+    let Option.Some { value: got_ws } = regex.ucd.lookup_script_chars("White_Space") else {
+        assert false;
+        return;
+    };
+    assert got_ws.len() == want_ws.len();
+    for i: u64 in 0..want_ws.len() {
+        assert got_ws.get(i).lo == want_ws.get(i).lo && got_ws.get(i).hi == want_ws.get(i).hi;
+    };
+
+    // Assigned is the exact complement of (Cn U Cs) over [0, 0x110000).
+    let Option.Some { value: assigned } = regex.ucd.lookup_script_chars("Assigned") else {
+        assert false;
+        return;
+    };
+    let cn: buf<Chars> = regex.ucd.general_ranges("Cn");
+    let cs: buf<Chars> = regex.ucd.general_ranges("Cs");
+    assert chars_disjoint(assigned, cn);
+    assert chars_disjoint(assigned, cs);
+    let sum: u64 = 0;
+    for i: u64 in 0..assigned.len() { sum = sum + (assigned.get(i).hi - assigned.get(i).lo) };
+    for i: u64 in 0..cn.len() { sum = sum + (cn.get(i).hi - cn.get(i).lo) };
+    for i: u64 in 0..cs.len() { sum = sum + (cs.get(i).hi - cs.get(i).lo) };
+    assert sum == 0x110000;
+
+    // Lowercase >= Ll (+ Other_Lowercase ⅰ U+2170), Uppercase >= Lu (+ Other_Uppercase Ⅰ U+2160, Ⓐ U+24B6),
+    // Alphabetic >= L and Nl (+ Other_Alphabetic ͅ U+0345).
+    let Option.Some { value: lower } = regex.ucd.lookup_script_chars("Lowercase") else { assert false; return; };
+    let Option.Some { value: upper } = regex.ucd.lookup_script_chars("Uppercase") else { assert false; return; };
+    let Option.Some { value: alpha } = regex.ucd.lookup_script_chars("Alphabetic") else { assert false; return; };
+    assert chars_is_subset(regex.ucd.general_ranges("Ll"), lower);
+    assert chars_is_subset(regex.ucd.general_ranges("Lu"), upper);
+    assert chars_is_subset(regex.ucd.general_ranges("L"), alpha);
+    assert chars_is_subset(regex.ucd.general_ranges("Nl"), alpha);
+    assert regex.ucd.in_script("Lowercase", 0x2170u32);
+    assert regex.ucd.in_script("Uppercase", 0x2160u32) && regex.ucd.in_script("Uppercase", 0x24B6u32);
+    assert regex.ucd.in_script("Alphabetic", 0x0345u32);
+}
+
+/// Whether sorted half-open `cs` contains scalar `c`.
+priv fn chars_contain(cs: buf<Chars>, c: u32) -> bool {
+    for i: u64 in 0..cs.len() {
+        let r = cs.get(i);
+        if c < r.lo { return false };
+        if c < r.hi { return true };
+    };
+    false
+}
+
+test "Script_Extensions tables: bare PCRE2 scripts extend Script, explicit Script stays exact" {
+    // Explicit `Script=` keeps the plain Scripts.txt set; bare or `scx=` selects extensions.
+    assert regex.ucd.has_script_ext("Greek");
+    assert regex.ucd.has_script_ext("scx=Grek");
+    assert regex.ucd.has_script_ext("Script_Extensions=Greek");
+    assert !regex.ucd.has_script_ext("Script=Greek");
+    assert !regex.ucd.has_script_ext("sc=Greek");
+    assert !regex.ucd.has_script_ext("ASCII");
+
+    let Option.Some { value: greek_sc } = regex.ucd.lookup_script_chars("Greek") else { assert false; return; };
+    let Option.Some { value: greek_scx } = regex.ucd.lookup_script_ext_chars("Greek") else { assert false; return; };
+    assert chars_is_subset(greek_sc, greek_scx);
+    assert greek_scx.len() == 44;
+    // U+0342 COMBINING GREEK PERISPOMENI is Inherited by Script, Greek only by Script_Extensions.
+    assert chars_contain(greek_scx, 0x0342u32);
+    assert !chars_contain(greek_sc, 0x0342u32);
+    assert chars_contain(greek_scx, 0x03B1u32) && chars_contain(greek_sc, 0x03B1u32);
+
+    // U+3001 IDEOGRAPHIC COMMA is Common by Script, Han by Script_Extensions.
+    let Option.Some { value: han_sc } = regex.ucd.lookup_script_chars("Han") else { assert false; return; };
+    let Option.Some { value: han_scx } = regex.ucd.lookup_script_ext_chars("Han") else { assert false; return; };
+    assert chars_is_subset(han_sc, han_scx);
+    assert chars_contain(han_scx, 0x3001u32) && !chars_contain(han_sc, 0x3001u32);
+
+    // Common and Inherited carry no listed extensions, so their extended set equals Script.
+    let Option.Some { value: common_ext } = regex.ucd.lookup_script_ext_chars("Common") else { assert false; return; };
+    let Option.Some { value: common_sc } = regex.ucd.lookup_script_chars("Common") else { assert false; return; };
+    assert common_ext.len() == common_sc.len() && common_ext.len() == 174;
+    let Option.Some { value: inherited_ext } = regex.ucd.lookup_script_ext_chars("zinh") else { assert false; return; };
+    assert inherited_ext.len() == 29;
+
+    let Option.Some { value: latin_scx } = regex.ucd.lookup_script_ext_chars("latn") else { assert false; return; };
+    assert latin_scx.len() == 65;
+}

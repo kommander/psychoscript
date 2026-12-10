@@ -1,0 +1,1141 @@
+/// host: the bridge between the VM and a C/Rust host (or the pure-Blood bench tools).
+///
+/// Every host function reaches the VM through [[host_invoke_fn]]: the arguments cross as one JSON
+/// array, a typed array's raw bytes may be lent in place instead of copied, and the callback
+/// answers with a JSON value - or a negative code naming the failure - written into a buffer the
+/// VM owns. A host namespace (`tools`, `tools.git`) resolves each member through [[host_ns_get]]
+/// and lists it through [[host_ns_keys]], so a namespace never exposes a `then` and stays a plain
+/// object to `await`.
+namespace ps;
+
+// -- callback return codes ----------------------------------------------------------------
+//
+// A non-negative code is a count of JSON bytes written into out_buf; the negative codes name a
+// failure, whose UTF-8 message (a custom failure's `Kind\nMessage`) sits NUL-terminated at byte 0.
+
+const PS_CB_ERR_TYPE: i64      = -1i64
+const PS_CB_ERR_HOST: i64      = -2i64
+const PS_CB_ERR_NOT_FOUND: i64 = -3i64
+const PS_CB_ERR_RANGE: i64     = -4i64
+const PS_CB_ERR_GENERIC: i64   = -5i64
+const PS_CB_ERR_CUSTOM: i64    = -10i64
+const PS_CB_SUSPEND: i64       = -100i64
+
+/// The C/Rust side of a host call: one indirect entry point for a function, one for a namespace's
+/// keys. `path` is the dotted path (`tools.git.status`) and `lent_bytes` a non-owned view of a
+/// typed array's storage that the host may read in place for the duration of the call.
+extern service PsHostAbi {
+    fn invoke(
+        fp: u64,
+        user_data: u64,
+        call_id: u64,
+        path: [u8],
+        args_json: [u8],
+        lent_bytes: [u8],
+        lent_elem_kind: u32,
+        mut out_buf: [u8],
+    ) -> i64 = "ps_c_invoke_host";
+    fn ns_keys(
+        fp: u64,
+        user_data: u64,
+        path: [u8],
+        mut out_buf: [u8],
+    ) -> i64 = "ps_c_invoke_ns_keys";
+}
+
+// -- native bench tools -------------------------------------------------------------------
+//
+// The `tools` namespace main.blood installs for benchmarks is pure Blood: its functions carry
+// `cb_fn == 0` and a tool id in `user_data`, so a bench run makes no indirect call at all. A real
+// pointer always lives far above HOST_MIN_INDIRECT_FP, so a low `cb_fn` is never called.
+
+const HOST_NATIVE_ECHO: u64       = 1u64
+const HOST_NATIVE_FAIL: u64       = 2u64
+const HOST_NATIVE_GIT_STATUS: u64 = 3u64
+const HOST_NATIVE_UPLOAD: u64     = 4u64
+const HOST_NATIVE_MISSING: u64    = 5u64
+
+/// The marker `HostNsEntry.user_data` carries for the pure-Blood `tools` namespace, so a real
+/// host namespace of the same name is never mistaken for it.
+const HOST_NATIVE_NS_TAG: u64 = 0x5053_4e41_5449_5645u64
+
+/// The lowest `cb_fn` that may be a pointer. Anything below is a native tool id, never a call.
+const HOST_MIN_INDIRECT_FP: u64 = 4096u64
+
+/// The first answer buffer. A host that needs more reports the total needed, and the call is
+/// repeated once with exactly that much room.
+const HOST_OUT_BUF_BYTES: u64 = 65536u64
+
+/// The `lent_elem_kind` that means "no bytes were lent".
+const HOST_NO_LEND_KIND: u32 = 255u32
+
+/// The modulus the bench upload tool sums bytes under, as conformance/reference.rs does.
+const HOST_UPLOAD_MOD: u64 = 1000003u64
+
+// =========================================================================================
+// Public API
+// =========================================================================================
+
+/// Calls host function `host_fn_idx` with `args` and returns what it produced.
+///
+/// A native bench tool is answered in Blood; every other function crosses [[PsHostAbi.invoke]]
+/// with its path, a JSON argument array and, for a synchronous call, a lent typed-array view. A
+/// successful answer becomes a value (or a resolved Promise for an async function); a rejection
+/// becomes a thrown error (or a rejected Promise); `PS_CB_SUSPEND` becomes a pending Promise and a
+/// [[PendingHostCall]] the runtime can resume.
+fn host_invoke_fn(mut vm: Vm, host_fn_idx: u32, args: Vec<Slot>) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if vm.has_fatal { return SLOT_UNDEF }
+    if host_fn_idx.to_u64() >= vm.host_fns.len() {
+        vm_throw_type(mut vm, "Host function is not registered.")
+        return SLOT_UNDEF
+    }
+    let at: u64 = host_fn_idx.to_u64()
+    let name: str = vm.host_fns[at].name.clone()
+    let flags: u32 = vm.host_fns[at].flags
+    let cb_fn: u64 = vm.host_fns[at].cb_fn
+    let user_data: u64 = vm.host_fns[at].user_data
+    let is_async: bool = (flags & HOST_FLAG_ASYNC) != 0u32
+    let ready_opt: Option<Vec<Slot>> = host_prepare_args(mut vm, name.clone(), args)
+    if ready_opt is .None {
+        return host_arg_failed(mut vm, is_async)
+    }
+    let ready: Vec<Slot> = if ready_opt is .Some(v) { v } else { args }
+    if cb_fn < HOST_MIN_INDIRECT_FP {
+        return host_finish_native(mut vm, user_data, name, flags, ready)
+    }
+    let lend_store: i64 = -1i64
+    let lend_from: u64 = 0u64
+    let lend_to: u64 = 0u64
+    let lend_kind: u32 = HOST_NO_LEND_KIND
+    if !is_async && ready.len() >= 1u64 && val_is_obj(ready[0]) {
+        let first: u32 = val_as_id(ready[0])
+        if ops_obj_live(vm, first) {
+            let kind: u8 = ops_obj_kind(vm, first)
+            let payload: u64 = vm.heap.objs[first.to_u64()].payload.to_u64()
+            if kind == KIND_TYPED_VIEW && payload < vm.heap.typed_views.len() {
+                let view: TypedViewObj = vm.heap.typed_views[payload]
+                let sid: u64 = view.store_id.to_u64()
+                if view.elem_kind != ELEM_DATA_VIEW && sid < vm.heap.storages.len() {
+                    if !vm.heap.storages[sid].detached {
+                        let size: u64 = vm.heap.storages[sid].data.len()
+                        if view.byte_offset <= size && view.byte_len <= size - view.byte_offset {
+                            lend_store = view.store_id.to_i64()
+                            lend_from = view.byte_offset
+                            lend_to = view.byte_offset + view.byte_len
+                            lend_kind = view.elem_kind.to_u32()
+                        }
+                    }
+                }
+            } else if kind == KIND_STORAGE && payload < vm.heap.storages.len() {
+                if !vm.heap.storages[payload].detached {
+                    lend_store = payload.to_i64()
+                    lend_from = 0u64
+                    lend_to = vm.heap.storages[payload].data.len()
+                    lend_kind = ELEM_ARRAY_BUFFER.to_u32()
+                }
+            }
+        }
+    }
+    let args_opt: Option<str> = if lend_store >= 0i64 {
+        if ready.len() <= 1u64 {
+            .Some("[null]")
+        } else {
+            let rest: Vec<Slot> = []
+            rest.push(SLOT_NULL)
+            let ri: u64 = 1u64
+            while ri < ready.len() {
+                rest.push(ready[ri])
+                ri += 1u64
+            }
+            host_args_json(mut vm, rest)
+        }
+    } else {
+        host_args_json(mut vm, ready)
+    }
+    if args_opt is .None {
+        return host_arg_failed(mut vm, is_async)
+    }
+    let args_text: str = match args_opt { .Some(x) => x, .None => return SLOT_UNDEF }
+    let path_b: [u8] = name
+    let args_b: [u8] = args_text
+    let call_id: u64 = host_next_call_id(mut vm)
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(HOST_OUT_BUF_BYTES)
+    let out_b: [u8] = out.slice_mut(0u64, HOST_OUT_BUF_BYTES)
+    let rc: i64 = host_invoke_raw(vm, cb_fn, user_data, call_id, path_b, args_b, lend_store, lend_from, lend_to, lend_kind, mut out_b)
+    let code: i64 = rc
+    let text: str = ""
+    if rc > 65536i64 {
+        let total: u64 = rc.to_u64()
+        let big: std.bytes.Bytes = std.bytes.Bytes.zeroed(total)
+        let big_b: [u8] = big.slice_mut(0u64, total)
+        code = host_invoke_raw(vm, cb_fn, user_data, call_id, path_b, args_b, lend_store, lend_from, lend_to, lend_kind, mut big_b)
+        if code >= 0i64 {
+            let wrote: u64 = code.to_u64()
+            let cap: u64 = if wrote > total { total } else { wrote }
+            text = std.text.from_utf8_lossy(big.view_of()[0u64..cap])
+        } else {
+            text = host_out_message(big.view_of())
+        }
+    } else if rc >= 0i64 {
+        text = std.text.from_utf8_lossy(out.view_of()[0u64..rc.to_u64()])
+    } else {
+        text = host_out_message(out.view_of())
+    }
+    if code == PS_CB_SUSPEND {
+        return host_suspend(mut vm, call_id, name, args_text, flags)
+    }
+    if code >= 0i64 {
+        return host_finish_value(mut vm, text, code, is_async)
+    }
+    let err: Slot = host_error_from_code(mut vm, code, text)
+    host_finish_error(mut vm, err, is_async)
+}
+
+/// Resolves `name` on host namespace `ns_obj_id`. A namespace never answers `then`, so awaiting
+/// one keeps it a plain object; any other name is a registered function or a nested namespace.
+priv fn host_ns_probe_has_keys(keys_cb: u64, user_data: u64, rel: str) -> bool needs { PsHostAbi } {
+    if keys_cb < HOST_MIN_INDIRECT_FP { return false }
+    let path_b: [u8] = rel
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(4096u64)
+    let out_b: [u8] = out.slice_mut(0u64, 4096u64)
+    let rc: i64 = PsHostAbi.ns_keys(keys_cb, user_data, path_b, mut out_b)
+    if rc <= 2i64 { return false }
+    let want: u64 = rc.to_u64()
+    let text: str = if want <= 4096u64 {
+        std.text.from_utf8_lossy(out.view_of()[0u64..want]).trim()
+    } else {
+        let big: std.bytes.Bytes = std.bytes.Bytes.zeroed(want)
+        let big_b: [u8] = big.slice_mut(0u64, want)
+        let again: i64 = PsHostAbi.ns_keys(keys_cb, user_data, path_b, mut big_b)
+        if again <= 2i64 { return false }
+        let got: u64 = if again.to_u64() > want { want } else { again.to_u64() }
+        std.text.from_utf8_lossy(big.view_of()[0u64..got]).trim()
+    }
+    text.len > 2u64 && text.starts_with("[")
+}
+
+fn host_ns_get(mut vm: Vm, ns_obj_id: u32, name: str) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if name == "then" { return .Some(SLOT_UNDEF) }
+    let payload_opt: Option<u64> = host_ns_payload(vm, ns_obj_id)
+    if payload_opt is .None { return .None }
+    let payload: u64 = if payload_opt is .Some(x) { x } else { return .None }
+    let ns_idx: u32 = vm.heap.namespaces[payload].ns_idx
+    if ns_idx.to_u64() >= vm.host_nss.len() { return .None }
+    let full: str = host_ns_join(vm, payload, name)
+    if host_ns_is_native(vm, ns_idx) {
+        if full == "tools.echo" || full == "tools.fail" || full == "tools.upload" || full == "tools.git.status" {
+            let found: Option<u32> = host_find_fn(vm, full)
+            if found is .Some(idx) { return .Some(host_make_fn_slot(mut vm, idx)) }
+            return .Some(host_make_missing_tool(mut vm, full))
+        }
+        if full == "tools.git" {
+            return .Some(host_make_ns(mut vm, ns_idx, payload.to_i64(), name))
+        }
+        return .Some(host_make_missing_tool(mut vm, full))
+    }
+    let found: Option<u32> = host_find_fn(vm, full)
+    if found is .Some(idx) { return .Some(host_make_fn_slot(mut vm, idx)) }
+    let keys_cb: u64 = vm.host_nss[ns_idx.to_u64()].keys_cb
+    let call_cb: u64 = vm.host_nss[ns_idx.to_u64()].call_cb
+    let user_data: u64 = vm.host_nss[ns_idx.to_u64()].user_data
+    let below: str = host_ns_rel_path(vm, payload)
+    let rel: str = if below.len == 0u64 { name.clone() } else { "${below}.${name}" }
+    if call_cb >= HOST_MIN_INDIRECT_FP {
+        if host_ns_probe_has_keys(keys_cb, user_data, rel) {
+            return .Some(host_make_ns(mut vm, ns_idx, payload.to_i64(), name))
+        }
+        let fn_flags: u32 = if name == "upload" { HOST_FLAG_SYNC } else { HOST_FLAG_ASYNC }
+        let idx: u32 = vm.host_fns.len().to_u32()
+        vm.host_fns.push(HostFnEntry {
+            name: full.clone(),
+            arity: 1u32,
+            flags: fn_flags,
+            cb_fn: call_cb,
+            user_data: user_data,
+        })
+        return .Some(host_make_fn_slot(mut vm, idx))
+    }
+    .Some(host_make_ns(mut vm, ns_idx, payload.to_i64(), name))
+}
+
+/// The member names of host namespace `ns_obj_id`, asked of the host's `ns_keys` callback (or the
+/// native bench tool tree). `.None` means the object is no host namespace, or the host refused.
+fn host_ns_keys(mut vm: Vm, ns_obj_id: u32) -> Option<Vec<str>> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    let payload_opt: Option<u64> = host_ns_payload(vm, ns_obj_id)
+    if payload_opt is .None { return .None }
+    let payload: u64 = if payload_opt is .Some(x) { x } else { return .None }
+    let ns_idx: u32 = vm.heap.namespaces[payload].ns_idx
+    if ns_idx.to_u64() >= vm.host_nss.len() { return .None }
+    let full: str = host_ns_path_text(vm, payload)
+    if host_ns_is_native(vm, ns_idx) { return host_native_ns_keys(mut vm, full) }
+    let keys_cb: u64 = vm.host_nss[ns_idx.to_u64()].keys_cb
+    let user_data: u64 = vm.host_nss[ns_idx.to_u64()].user_data
+    if keys_cb < HOST_MIN_INDIRECT_FP { return .Some(Vec.new<str>()) }
+    let below: str = host_ns_rel_path(vm, payload)
+    let path_b: [u8] = below
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(HOST_OUT_BUF_BYTES)
+    let out_b: [u8] = out.slice_mut(0u64, HOST_OUT_BUF_BYTES)
+    let rc: i64 = PsHostAbi.ns_keys(keys_cb, user_data, path_b, mut out_b)
+    if rc < 0i64 {
+        let kind: str = if rc == PS_CB_ERR_NOT_FOUND { "NotFound" } else { "HostFailure" }
+        let msg: str = host_out_message(out.view_of())
+        let err: Slot = host_make_failure(mut vm, kind, host_msg_or(msg, "Not found"))
+        vm_throw(mut vm, err)
+        return .None
+    }
+    let wrote: u64 = rc.to_u64()
+    let cap: u64 = if wrote > HOST_OUT_BUF_BYTES { HOST_OUT_BUF_BYTES } else { wrote }
+    let text: str = std.text.from_utf8_lossy(out.view_of()[0u64..cap])
+    host_parse_str_array(mut vm, text)
+}
+
+/// Installs the bindings a runtime was given, then every registered host function and namespace.
+/// Host globals are installed last, so a binding of the same name is shadowed as in the reference.
+fn host_install_all(mut vm: Vm, fns: Vec<HostFnEntry>, nss: Vec<HostNsEntry>, bindings_json: str) -> Option<str> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    let bound: Option<str> = host_install_bindings(mut vm, bindings_json)
+    if bound is .Some(msg) { return .Some(msg) }
+    let n: u64 = fns.len()
+    let i: u64 = 0u64
+    while i < n {
+        host_install_fn_entry(mut vm, fns[i].clone())
+        i += 1u64
+    }
+    let m: u64 = nss.len()
+    let j: u64 = 0u64
+    while j < m {
+        let nse: HostNsEntry = nss[j].clone()
+        if nse.keys_cb == 0u64 && nse.call_cb == 0u64 && nse.user_data == HOST_NATIVE_NS_TAG {
+            host_install_native_bench_tools(mut vm)
+        } else {
+            host_install_ns_entry(mut vm, nse)
+        }
+        j += 1u64
+    }
+    .None
+}
+
+/// Settles the durable call `call_id` with a JSON value (or a host failure named `err_kind`),
+/// clears the VM's suspension and drains the microtask queue the settlement produced.
+fn host_resume_call(mut vm: Vm, call_id: u64, is_err: bool, err_kind: str, val_json: str) -> Option<str> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    let at: i64 = host_find_pending(vm, call_id)
+    if at < 0i64 { return .Some("No pending host call has that id.") }
+    let parsed: Option<Slot> = if is_err || val_json.len == 0u64 { .None } else { bi_json_parse_str(mut vm, val_json) }
+    if !is_err && val_json.len > 0u64 {
+        if parsed is .None { return .Some("The resumed value is not valid JSON.") }
+    }
+    let pos: u64 = at.to_u64()
+    vm.pending_calls[pos].settled = true
+    vm.suspended = false
+    let pid: u32 = vm.pending_calls[pos].promise_id
+    if is_err {
+        let text: str = host_err_message(mut vm, val_json)
+        let msg: str = if text.len == 0u64 { "Host failure" } else { text }
+        let kind: str = if err_kind.len == 0u64 { "HostFailure" } else { err_kind }
+        let err: Slot = host_make_failure(mut vm, kind, msg)
+        prom_reject(mut vm, pid, err)
+    } else {
+        let value: Slot = if parsed is .Some(x) { x } else { SLOT_UNDEF }
+        prom_resolve(mut vm, pid, value)
+    }
+    prom_drain_jobs(mut vm)
+    .None
+}
+
+/// The first unsettled durable call as the C ABI's pending-call envelope, or `""` when there is
+/// none: `{"call_id":N,"path":"tools.echo","args":[...]}`.
+fn host_pending_call_json(vm: Vm) -> str {
+    let i: u64 = 0u64
+    while i < vm.pending_calls.len() {
+        if !vm.pending_calls[i].settled {
+            let id: u64 = vm.pending_calls[i].call_id
+            let head: str = "{\"call_id\":${id},\"path\":"
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+            out.push_str(head)
+            diag_push_json_str(mut out, vm.pending_calls[i].path)
+            out.push_str(",\"args\":")
+            out.push_str(vm.pending_calls[i].args_json)
+            out.push_str("}")
+            return std.text.from_utf8_lossy(out.view_of())
+        }
+        i += 1u64
+    }
+    ""
+}
+
+/// Installs the pure-Blood `tools` namespace: async `echo`, `fail` and `git.status`, and the
+/// synchronous `upload`, matching conformance/reference.rs with no C-ABI crossing at all.
+fn host_install_native_bench_tools(mut vm: Vm) {
+    let known: Option<u32> = host_find_ns(vm, "tools")
+    if known is .Some(idx) {
+        if !host_ns_is_native(vm, idx) { return }
+    } else {
+        let _ = host_register_ns(mut vm, "tools", 0u64, 0u64, 0u64, HOST_NATIVE_NS_TAG)
+    }
+    let _ = host_register_fn(mut vm, "tools.echo", 1u32, HOST_FLAG_ASYNC, 0u64, HOST_NATIVE_ECHO)
+    let _ = host_register_fn(mut vm, "tools.fail", 1u32, HOST_FLAG_ASYNC, 0u64, HOST_NATIVE_FAIL)
+    let _ = host_register_fn(mut vm, "tools.git.status", 1u32, HOST_FLAG_ASYNC, 0u64, HOST_NATIVE_GIT_STATUS)
+    let _ = host_register_fn(mut vm, "tools.upload", 1u32, HOST_FLAG_SYNC, 0u64, HOST_NATIVE_UPLOAD)
+    let idx_opt: Option<u32> = host_find_ns(vm, "tools")
+    if idx_opt is .Some(idx) {
+        let slot: Slot = host_make_ns(mut vm, idx, -1i64, "tools")
+        vm_define_global(mut vm, "tools", slot)
+    }
+}
+
+// =========================================================================================
+// The call itself
+// =========================================================================================
+
+/// One `PsHostAbi.invoke`, lending the typed array's storage when `lend_store` names one. The
+/// storage view borrows the heap only for the duration of the call, so the VM is usable after.
+fn host_invoke_raw(vm: Vm, cb_fn: u64, user_data: u64, call_id: u64, path_b: [u8], args_b: [u8], lend_store: i64, lend_from: u64, lend_to: u64, lend_kind: u32, mut out_b: [u8]) -> i64 needs { PsHostAbi } {
+    if lend_store >= 0i64 {
+        let sid: u64 = lend_store.to_u64()
+        if sid < vm.heap.storages.len() {
+            let data: [u8] = vm.heap.storages[sid].data.view_of()
+            if lend_to <= data.len {
+                let rc: i64 = PsHostAbi.invoke(cb_fn, user_data, call_id, path_b, args_b, data[lend_from..lend_to], lend_kind, mut out_b)
+                return rc
+            }
+        }
+    }
+    let none_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let rc: i64 = PsHostAbi.invoke(cb_fn, user_data, call_id, path_b, args_b, none_buf.view_of(), HOST_NO_LEND_KIND, mut out_b)
+    rc
+}
+
+/// The next durable-call id. Ids are never reused, so a resume cannot settle a later call.
+fn host_next_call_id(mut vm: Vm) -> u64 {
+    let id: u64 = vm.next_call_id
+    vm.next_call_id = id + 1u64
+    id
+}
+
+/// A successful answer: the JSON value, wrapped in a resolved Promise when the function is async.
+fn host_finish_value(mut vm: Vm, text: str, code: i64, is_async: bool) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    let parsed: Option<Slot> = if code == 0i64 { .Some(SLOT_UNDEF) } else { bi_json_parse_str(mut vm, text) }
+    if parsed is .None {
+        let bad: Slot = vm_make_error(mut vm, "TypeError", "Host function returned invalid JSON.")
+        return host_finish_error(mut vm, bad, is_async)
+    }
+    let value: Slot = if parsed is .Some(x) { x } else { SLOT_UNDEF }
+    if !is_async { return value }
+    let pid: u32 = prom_new(mut vm)
+    if pid == PROM_BAD { return SLOT_UNDEF }
+    prom_resolve(mut vm, pid, value)
+    val_obj(pid)
+}
+
+/// A failure: thrown for a synchronous function and rejected for an async one, never the other way
+/// round, so `await tool()` always settles instead of raising at the call site.
+fn host_finish_error(mut vm: Vm, err: Slot, is_async: bool) -> Slot needs { std.sys.Clock, std.sys.Time } {
+    if !is_async {
+        vm_throw(mut vm, err)
+        return SLOT_UNDEF
+    }
+    let pid: u32 = prom_new(mut vm)
+    if pid == PROM_BAD { return SLOT_UNDEF }
+    prom_reject(mut vm, pid, err)
+    val_obj(pid)
+}
+
+/// A pending durable call: the Promise the program awaits, and the record a resume settles.
+fn host_suspend(mut vm: Vm, call_id: u64, path: str, args_json: str, flags: u32) -> Slot needs { std.sys.Clock, std.sys.Time } {
+    let pid: u32 = prom_new(mut vm)
+    if pid == PROM_BAD { return SLOT_UNDEF }
+    vm.pending_calls.push(PendingHostCall {
+        call_id: call_id,
+        path: path.clone(),
+        args_json: args_json.clone(),
+        promise_id: pid,
+        flags: flags,
+        settled: false,
+    })
+    if vm.resumable { vm.suspended = true }
+    val_obj(pid)
+}
+
+/// A native bench tool: answered entirely in Blood, as `(value, failed)`.
+fn host_finish_native(mut vm: Vm, tool: u64, name: str, flags: u32, args: Vec<Slot>) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    let (value, failed): (Slot, bool) = host_native_call(mut vm, tool, name, args)
+    if vm.has_fatal { return SLOT_UNDEF }
+    let is_async: bool = (flags & HOST_FLAG_ASYNC) != 0u32
+    if failed { return host_finish_error(mut vm, value, is_async) }
+    if !is_async { return value }
+    let pid: u32 = prom_new(mut vm)
+    if pid == PROM_BAD { return SLOT_UNDEF }
+    prom_resolve(mut vm, pid, value)
+    val_obj(pid)
+}
+
+// =========================================================================================
+// Arguments and responses
+// =========================================================================================
+
+/// The arguments a host call receives, after the translation of any promise inside them. Under
+/// `promises: await` every promise in an argument is replaced by its settled value, and a
+/// rejection fails the call with its reason; otherwise a promise in an argument is the TypeError
+/// the reference throws.
+priv fn host_prepare_args(mut vm: Vm, name: str, args: Vec<Slot>) -> Option<Vec<Slot>> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    let await_promises: bool = vm.translate.promises_mode == 1u32
+    let n: u64 = args.len()
+    let holds_promise: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let scan: Vec<u32> = Vec.new<u32>()
+        if host_arg_has_promise(vm, args[i], 0u32, mut scan) {
+            if !await_promises {
+                let label: str = "Argument ${i + 1u64} to ${name}"
+                vm_throw_type(mut vm, "${label} contains an un-awaited Promise, which cannot be passed to the host.")
+                return .None
+            }
+            holds_promise = true
+        }
+        i = i + 1u64
+    }
+    let ready: Vec<Slot> = []
+    if !holds_promise {
+        i = 0u64
+        while i < n {
+            ready.push(args[i])
+            i = i + 1u64
+        }
+        return .Some(ready)
+    }
+    prom_drain_jobs(mut vm)
+    if vm.has_fatal { return .None }
+    if vm.has_exception { return .None }
+    i = 0u64
+    while i < n {
+        let seen: Vec<u32> = Vec.new<u32>()
+        let settled: Option<Slot> = host_arg_resolve(mut vm, args[i], 0u32, mut seen)
+        if settled is .None { return .None }
+        if settled is .Some(v) { ready.push(v) }
+        i = i + 1u64
+    }
+    .Some(ready)
+}
+
+/// The failure a host call reports when its arguments could not be translated: a rejected Promise
+/// for an async function, so `await tool()` always settles, and the exception itself for a
+/// synchronous one.
+priv fn host_arg_failed(mut vm: Vm, is_async: bool) -> Slot needs { std.sys.Clock, std.sys.Time } {
+    if is_async && vm.has_exception {
+        let refused: Slot = vm.exception
+        vm.has_exception = false
+        vm.exception = SLOT_UNDEF
+        return host_finish_error(mut vm, refused, true)
+    }
+    SLOT_UNDEF
+}
+
+/// The argument list as a JSON array. A value that cannot cross (a cycle, a BigInt) throws the
+/// same failure its own serializer names, and the call never reaches the host.
+fn host_args_json(mut vm: Vm, args: Vec<Slot>) -> Option<str> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    let depth: u32 = vm.limits.max_value_depth
+    let n: u64 = args.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    out.push_byte(0x5bu8)
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 { out.push_byte(0x2cu8) }
+        let r: Result<str, Diagnostic> = ops_value_to_json(mut vm, args[i], depth)
+        if r is .Err(e) {
+            vm_throw_type(mut vm, e.message.clone())
+            return .None
+        }
+        if r is .Ok(item) { out.push_str(item) }
+        i = i + 1u64
+    }
+    out.push_byte(0x5du8)
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+/// A copy of `s` with every promise replaced by its settled value, for a host call that awaits
+/// its arguments. A rejected promise throws its reason instead, and a promise that is still
+/// pending (a durable host call inside it) is the un-awaited-Promise TypeError, because a call's
+/// arguments cannot suspend it. A cycle keeps the original slot so the serializer reports it.
+priv fn host_arg_resolve(mut vm: Vm, s: Slot, depth: u32, mut seen: Vec<u32>) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if depth > vm.limits.max_value_depth { return .Some(s) }
+    if !val_is_obj(s) { return .Some(s) }
+    let id: u32 = val_as_id(s)
+    if !ops_obj_live(vm, id) { return .Some(s) }
+    let kind: u8 = ops_obj_kind(vm, id)
+    if kind == KIND_PROMISE {
+        return host_arg_settle(mut vm, s, depth, mut seen)
+    }
+    if ops_is_callable_kind(kind) || kind == KIND_NAMESPACE { return .Some(s) }
+    if seen.contains(id) { return .Some(s) }
+    seen.push(id)
+    if kind == KIND_ARRAY {
+        let proto: i32 = vm.heap.objs[id.to_u64()].proto
+        let copy: u32 = heap_alloc_array(mut vm.heap, proto)
+        let n: u64 = ops_arr_len(vm, id)
+        let i: u64 = 0u64
+        while i < n {
+            let item: Slot = host_arg_elem(vm, id, i)
+            let ready: Option<Slot> = host_arg_resolve(mut vm, item, depth + 1u32, mut seen)
+            if ready is .None { return .None }
+            if ready is .Some(v) { let _ = ops_dense_write(mut vm, copy, i, v) }
+            i = i + 1u64
+        }
+        seen.truncate(seen.len() - 1u64)
+        return .Some(val_obj(copy))
+    }
+    if kind == KIND_ORDINARY {
+        let proto: i32 = vm.heap.objs[id.to_u64()].proto
+        let copy: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto, 0u32)
+        let nprops: u64 = vm.heap.objs[id.to_u64()].props.len()
+        let k: u64 = 0u64
+        while k < nprops {
+            let prop: Prop = vm.heap.objs[id.to_u64()].props[k]
+            let read: Option<Slot> = ops_prop_read(mut vm, prop, s)
+            if read is .None { return .None }
+            let raw: Slot = if read is .Some(v) { v } else { SLOT_UNDEF }
+            let ready: Option<Slot> = host_arg_resolve(mut vm, raw, depth + 1u32, mut seen)
+            if ready is .None { return .None }
+            if ready is .Some(v) {
+                let flags: u8 = prop.flags & 0x07u8
+                obj_define_prop(mut vm.heap, copy, prop.key, prop.is_sym, v, flags)
+            }
+            k = k + 1u64
+        }
+        seen.truncate(seen.len() - 1u64)
+        return .Some(val_obj(copy))
+    }
+    seen.truncate(seen.len() - 1u64)
+    .Some(s)
+}
+
+/// Element `idx` of a plain array as a slot, with a hole read as `undefined` so the copy stays dense.
+priv fn host_arg_elem(vm: Vm, id: u32, idx: u64) -> Slot {
+    let got: Option<Slot> = ops_dense_read(vm, id, idx)
+    if got is .Some(v) { return v }
+    SLOT_UNDEF
+}
+
+/// A promise argument's value: its result once fulfilled, or the reason it was rejected with.
+priv fn host_arg_settle(mut vm: Vm, s: Slot, depth: u32, mut seen: Vec<u32>) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    let payload: u64 = prom_payload(vm, val_as_id(s))
+    if payload >= vm.heap.promises.len() { return .Some(s) }
+    if vm.heap.promises[payload].state == PROM_PENDING {
+        prom_drain_jobs(mut vm)
+        if vm.has_fatal { return .None }
+        if vm.has_exception { return .None }
+        let again: u64 = prom_payload(vm, val_as_id(s))
+        if again >= vm.heap.promises.len() { return .Some(s) }
+        if vm.heap.promises[again].state == PROM_PENDING {
+            vm_throw_type(mut vm, "This value is an un-awaited Promise; await it first - e.g. `const result = await load(...)`.")
+            return .None
+        }
+        return host_arg_settle_result(mut vm, again, depth, mut seen)
+    }
+    host_arg_settle_result(mut vm, payload, depth, mut seen)
+}
+
+/// The value of the settled promise at payload `at`, or its rejection reason as a throw.
+priv fn host_arg_settle_result(mut vm: Vm, at: u64, depth: u32, mut seen: Vec<u32>) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    let state: u8 = vm.heap.promises[at].state
+    let result: Slot = vm.heap.promises[at].result
+    if state == PROM_REJECTED {
+        vm_throw(mut vm, result)
+        return .None
+    }
+    host_arg_resolve(mut vm, result, depth + 1u32, mut seen)
+}
+
+/// Whether a promise is anywhere in `s`, which a host call under `promises: error` refuses.
+priv fn host_arg_has_promise(vm: Vm, s: Slot, depth: u32, mut seen: Vec<u32>) -> bool {
+    if depth > vm.limits.max_value_depth { return false }
+    if !val_is_obj(s) { return false }
+    let id: u32 = val_as_id(s)
+    if !ops_obj_live(vm, id) { return false }
+    let kind: u8 = ops_obj_kind(vm, id)
+    if kind == KIND_PROMISE { return true }
+    if seen.contains(id) { return false }
+    seen.push(id)
+    let found: bool = false
+    if kind == KIND_ARRAY {
+        let n: u64 = ops_arr_len(vm, id)
+        let i: u64 = 0u64
+        while i < n && !found {
+            let item: Option<Slot> = ops_dense_read(vm, id, i)
+            if item is .Some(v) {
+                if host_arg_has_promise(vm, v, depth + 1u32, mut seen) { found = true }
+            }
+            i = i + 1u64
+        }
+    } else if kind == KIND_ORDINARY {
+        let nprops: u64 = vm.heap.objs[id.to_u64()].props.len()
+        let k: u64 = 0u64
+        while k < nprops && !found {
+            let prop: Prop = vm.heap.objs[id.to_u64()].props[k]
+            if (prop.flags & PROP_ACCESSOR) == 0u8 {
+                if host_arg_has_promise(vm, prop.val, depth + 1u32, mut seen) { found = true }
+            }
+            k = k + 1u64
+        }
+    }
+    seen.truncate(seen.len() - 1u64)
+    found
+}
+
+/// The UTF-8 message a failed callback wrote: everything before its first NUL byte.
+fn host_out_message(b: [u8]) -> str {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] == 0u8 { break }
+        n = n + 1u64
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(b[0u64..n])
+}
+
+/// The error a negative callback code names.
+fn host_error_from_code(mut vm: Vm, code: i64, msg: str) -> Slot {
+    if code == PS_CB_ERR_TYPE { return vm_make_error(mut vm, "TypeError", host_msg_or(msg, "Host type error.")) }
+    if code == PS_CB_ERR_HOST { return host_make_failure(mut vm, "HostFailure", host_msg_or(msg, "Host failure")) }
+    if code == PS_CB_ERR_NOT_FOUND { return host_make_failure(mut vm, "NotFound", host_msg_or(msg, "Not found")) }
+    if code == PS_CB_ERR_RANGE { return vm_make_error(mut vm, "RangeError", host_msg_or(msg, "Host range error.")) }
+    if code == PS_CB_ERR_GENERIC { return vm_make_error(mut vm, "Error", host_msg_or(msg, "Host error")) }
+    if code <= PS_CB_ERR_CUSTOM {
+        let (kind, text): (str, str) = host_split_custom(msg)
+        return host_make_failure(mut vm, kind, text)
+    }
+    vm_make_error(mut vm, "Error", host_msg_or(msg, "Host failure"))
+}
+
+/// A custom failure's `Kind\nMessage` split at its first newline.
+fn host_split_custom(msg: str) -> (str, str) {
+    let n: u64 = msg.len
+    let at: i64 = -1i64
+    let i: u64 = 0u64
+    while i < n {
+        if msg.byte(i) == 0x0au8 {
+            at = i.to_i64()
+            break
+        }
+        i = i + 1u64
+    }
+    if at < 0i64 { return ("HostFailure", msg.clone()) }
+    let cut: u64 = at.to_u64()
+    let kind: str = msg[0u64..cut].clone()
+    let text: str = msg[cut + 1u64..n].clone()
+    if kind.len == 0u64 { return ("HostFailure", text) }
+    (kind, text)
+}
+
+/// `msg`, or `fallback` when the callback wrote no message.
+fn host_msg_or(msg: str, fallback: str) -> str {
+    if msg.len == 0u64 { return fallback.clone() }
+    msg.clone()
+}
+
+/// An error object that carries a host failure kind (`HostFailure`, `NotFound`, a host's own).
+fn host_make_failure(mut vm: Vm, kind: str, msg: str) -> Slot {
+    let err: Slot = vm_make_error(mut vm, "Error", msg)
+    let id: u32 = val_as_id(err)
+    let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    if payload < vm.heap.errors.len() {
+        vm.heap.errors[payload].host_kind = kind.clone()
+    }
+    err
+}
+
+/// The message a resumed rejection carries: a JSON string's text, else the text as given.
+fn host_err_message(mut vm: Vm, val_json: str) -> str {
+    if val_json.len == 0u64 { return "" }
+    let parsed: Option<Slot> = bi_json_parse_str(mut vm, val_json)
+    if parsed is .Some(v) {
+        if val_is_str(v) { return str_get_utf8(vm.strs, val_as_id(v)) }
+    }
+    val_json.clone()
+}
+
+// =========================================================================================
+// Namespace objects
+// =========================================================================================
+
+/// The `NamespaceObj` payload index behind object `id`, when it is a live namespace.
+fn host_ns_payload(vm: Vm, id: u32) -> Option<u64> {
+    if !ops_obj_live(vm, id) { return .None }
+    if ops_obj_kind(vm, id) != KIND_NAMESPACE { return .None }
+    let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    if payload >= vm.heap.namespaces.len() { return .None }
+    .Some(payload)
+}
+
+/// The dotted path of a namespace object, root name included (`tools.git`).
+fn host_ns_path_text(vm: Vm, payload: u64) -> str {
+    let out: str = ""
+    let n: u64 = vm.heap.namespaces[payload].path.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 { out.push(".") }
+        out.push(vm.heap.namespaces[payload].path[i])
+        i = i + 1u64
+    }
+    out
+}
+
+/// The dotted path below a namespace object's root (`git` for `tools.git`, `` for `tools`),
+/// which is what a host's `ns_keys` callback is asked about.
+fn host_ns_rel_path(vm: Vm, payload: u64) -> str {
+    let out: str = ""
+    let n: u64 = vm.heap.namespaces[payload].path.len()
+    let i: u64 = 1u64
+    while i < n {
+        if out.len > 0u64 { out.push(".") }
+        out.push(vm.heap.namespaces[payload].path[i])
+        i = i + 1u64
+    }
+    out
+}
+
+/// The dotted path of the member `name` of a namespace object.
+fn host_ns_join(vm: Vm, payload: u64, name: str) -> str {
+    let out: str = host_ns_path_text(vm, payload)
+    if out.len > 0u64 { out.push(".") }
+    out.push(name)
+    out
+}
+
+/// Whether namespace entry `ns_idx` is the pure-Blood bench `tools` namespace.
+fn host_ns_is_native(vm: Vm, ns_idx: u32) -> bool {
+    if ns_idx.to_u64() >= vm.host_nss.len() { return false }
+    vm.host_nss[ns_idx.to_u64()].user_data == HOST_NATIVE_NS_TAG
+}
+
+/// A fresh namespace object for entry `ns_idx`, whose path extends `parent` (or starts fresh when
+/// `parent` is negative) with `name`.
+fn host_make_ns(mut vm: Vm, ns_idx: u32, parent: i64, name: str) -> Slot {
+    let path: Vec<str> = Vec.new<str>()
+    if parent >= 0i64 {
+        let payload: u64 = parent.to_u64()
+        if payload < vm.heap.namespaces.len() {
+            let n: u64 = vm.heap.namespaces[payload].path.len()
+            let i: u64 = 0u64
+            while i < n {
+                path.push(vm.heap.namespaces[payload].path[i].clone())
+                i = i + 1u64
+            }
+        }
+    }
+    path.push(name.clone())
+    let proto: i32 = vm.protos.object_proto.to_i32()
+    let id: u32 = heap_alloc_namespace(mut vm.heap, proto, ns_idx)
+    let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    vm.heap.namespaces[payload].path = path
+    val_obj(id)
+}
+
+/// The keys of the native bench `tools` tree, exactly as conformance/reference.rs lists them.
+fn host_native_ns_keys(mut vm: Vm, full: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new<str>()
+    if full == "tools" {
+        out.push("echo")
+        out.push("fail")
+        out.push("git")
+        out.push("upload")
+        return .Some(out)
+    }
+    if full == "tools.git" {
+        out.push("status")
+        return .Some(out)
+    }
+    if full == "tools.echo" || full == "tools.fail" || full == "tools.upload" || full == "tools.git.status" {
+        return .Some(out)
+    }
+    let err: Slot = host_make_failure(mut vm, "NotFound", "No namespace at ${full}.")
+    vm_throw(mut vm, err)
+    .None
+}
+
+/// The JSON array of strings a `ns_keys` callback answers with.
+fn host_parse_str_array(mut vm: Vm, text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new<str>()
+    let parsed: Option<Slot> = bi_json_parse_str(mut vm, text)
+    if parsed is .None { return .Some(out) }
+    let value: Slot = if parsed is .Some(x) { x } else { return .Some(out) }
+    if !val_is_obj(value) { return .Some(out) }
+    let id: u32 = val_as_id(value)
+    if ops_obj_kind(vm, id) != KIND_ARRAY { return .Some(out) }
+    let n: u64 = ops_arr_len(vm, id)
+    let i: u64 = 0u64
+    while i < n {
+        let item: Option<Slot> = ops_dense_read(vm, id, i)
+        if item is .Some(v) {
+            if val_is_str(v) { out.push(str_get_utf8(vm.strs, val_as_id(v))) }
+        }
+        i = i + 1u64
+    }
+    .Some(out)
+}
+
+// =========================================================================================
+// Native bench tools
+// =========================================================================================
+
+/// A native bench tool call, as `(value, failed)`; `failed` means `value` is the error to throw or
+/// reject. An unknown path is the async `NotFound` function the reference namespace resolves.
+fn host_native_call(mut vm: Vm, tool: u64, name: str, args: Vec<Slot>) -> (Slot, bool) {
+    if tool == HOST_NATIVE_ECHO { return (host_native_echo(mut vm, args), false) }
+    if tool == HOST_NATIVE_FAIL { return (host_make_failure(mut vm, "HostFailure", "boom"), true) }
+    if tool == HOST_NATIVE_GIT_STATUS { return (host_native_status(mut vm), false) }
+    if tool == HOST_NATIVE_UPLOAD { return (host_native_upload(mut vm, args), false) }
+    (host_make_failure(mut vm, "NotFound", "No function at ${name}."), true)
+}
+
+/// `tools.echo(x)`: `x.id` when `x` is a data object with one, else `null`.
+fn host_native_echo(mut vm: Vm, args: Vec<Slot>) -> Slot {
+    if args.len() < 1u64 { return SLOT_NULL }
+    let first: Slot = args[0]
+    if !val_is_obj(first) { return SLOT_NULL }
+    let id: u32 = val_as_id(first)
+    if !ops_obj_live(vm, id) { return SLOT_NULL }
+    if ops_obj_kind(vm, id) != KIND_ORDINARY { return SLOT_NULL }
+    let key: u32 = str_intern(mut vm.strs, "id")
+    let found: Option<Prop> = obj_get_own(vm.heap, id, key, false)
+    if found is .Some(prop) { return prop.val }
+    SLOT_NULL
+}
+
+/// `tools.git.status()`: a fresh `{ branch: "main", dirty: true }`.
+fn host_native_status(mut vm: Vm) -> Slot {
+    let proto: i32 = vm.protos.object_proto.to_i32()
+    let id: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto, 0u32)
+    let branch_key: u32 = str_intern(mut vm.strs, "branch")
+    let main_id: u32 = str_intern(mut vm.strs, "main")
+    obj_define_prop(mut vm.heap, id, branch_key, false, val_str(main_id), PROP_DEFAULT)
+    let dirty_key: u32 = str_intern(mut vm.strs, "dirty")
+    obj_define_prop(mut vm.heap, id, dirty_key, false, val_bool(true), PROP_DEFAULT)
+    val_obj(id)
+}
+
+/// `tools.upload(x)`: the bytes of a typed array or ArrayBuffer read in place, or of a plain
+/// array's numbers as float32, summed modulo 1000003.
+fn host_native_upload(mut vm: Vm, args: Vec<Slot>) -> Slot {
+    let sum: u64 = 0u64
+    if args.len() >= 1u64 && val_is_obj(args[0]) {
+        let id: u32 = val_as_id(args[0])
+        if ops_obj_live(vm, id) {
+            let kind: u8 = ops_obj_kind(vm, id)
+            let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+            if kind == KIND_TYPED_VIEW && payload < vm.heap.typed_views.len() {
+                let view: TypedViewObj = vm.heap.typed_views[payload]
+                let sid: u64 = view.store_id.to_u64()
+                if view.elem_kind != ELEM_DATA_VIEW && sid < vm.heap.storages.len() {
+                    let data: [u8] = vm.heap.storages[sid].data.view_of()
+                    if view.byte_offset <= data.len && view.byte_len <= data.len - view.byte_offset {
+                        sum = host_sum_bytes(data[view.byte_offset..view.byte_offset + view.byte_len])
+                    }
+                }
+            } else if kind == KIND_STORAGE && payload < vm.heap.storages.len() {
+                let data: [u8] = vm.heap.storages[payload].data.view_of()
+                sum = host_sum_bytes(data)
+            } else if kind == KIND_ARRAY {
+                sum = host_sum_f32_array(vm, id)
+            }
+        }
+    }
+    val_num(sum.to_f64())
+}
+
+/// The sum of `b`'s bytes modulo 1000003.
+fn host_sum_bytes(b: [u8]) -> u64 {
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len {
+        sum = (sum + b[i].to_u64()) % HOST_UPLOAD_MOD
+        i = i + 1u64
+    }
+    sum
+}
+
+/// The sum of a plain array's numbers as little-endian float32 bytes modulo 1000003; a hole or a
+/// non-number contributes the bytes of NaN, as the reference's `as f64` fallback does.
+fn host_sum_f32_array(vm: Vm, id: u32) -> u64 {
+    let sum: u64 = 0u64
+    let n: u64 = ops_arr_len(vm, id)
+    let i: u64 = 0u64
+    while i < n {
+        let x: f64 = std.f64.NAN
+        let item: Option<Slot> = ops_dense_read(vm, id, i)
+        if item is .Some(v) {
+            if val_is_num(v) { x = val_as_num(v) }
+        }
+        let bits: u32 = x.to_f32().to_bits()
+        sum = (sum + (bits & 0xffu32).to_u64()) % HOST_UPLOAD_MOD
+        sum = (sum + ((bits >> 8u32) & 0xffu32).to_u64()) % HOST_UPLOAD_MOD
+        sum = (sum + ((bits >> 16u32) & 0xffu32).to_u64()) % HOST_UPLOAD_MOD
+        sum = (sum + ((bits >> 24u32) & 0xffu32).to_u64()) % HOST_UPLOAD_MOD
+        i = i + 1u64
+    }
+    sum
+}
+
+/// A native `NotFound` function for a path the bench tree does not define, cached by path so a
+/// repeated read reuses one entry.
+fn host_make_missing_tool(mut vm: Vm, full: str) -> Slot {
+    let found: Option<u32> = host_find_fn(vm, full)
+    if found is .Some(idx) { return host_make_fn_slot(mut vm, idx) }
+    let idx: u32 = host_register_fn(mut vm, full, 1u32, HOST_FLAG_ASYNC, 0u64, HOST_NATIVE_MISSING)
+    host_make_fn_slot(mut vm, idx)
+}
+
+// =========================================================================================
+// Registration and installation
+// =========================================================================================
+
+/// The index of the registered function named `name`, if any.
+fn host_find_fn(vm: Vm, name: str) -> Option<u32> {
+    let i: u64 = 0u64
+    while i < vm.host_fns.len() {
+        if vm.host_fns[i].name == name { return .Some(i.to_u32()) }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// The index of the registered namespace named `name`, if any.
+fn host_find_ns(vm: Vm, name: str) -> Option<u32> {
+    let i: u64 = 0u64
+    while i < vm.host_nss.len() {
+        if vm.host_nss[i].name == name { return .Some(i.to_u32()) }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Registers (or updates) host function `name` and returns its index.
+fn host_register_fn(mut vm: Vm, name: str, arity: u32, flags: u32, cb_fn: u64, user_data: u64) -> u32 {
+    let i: u64 = 0u64
+    while i < vm.host_fns.len() {
+        if vm.host_fns[i].name == name {
+            vm.host_fns[i].arity = arity
+            vm.host_fns[i].flags = flags
+            vm.host_fns[i].cb_fn = cb_fn
+            vm.host_fns[i].user_data = user_data
+            return i.to_u32()
+        }
+        i = i + 1u64
+    }
+    vm.host_fns.push(HostFnEntry {
+        name: name.clone(),
+        arity: arity,
+        flags: flags,
+        cb_fn: cb_fn,
+        user_data: user_data,
+    })
+    (vm.host_fns.len() - 1u64).to_u32()
+}
+
+/// Registers (or updates) host namespace `name` and returns its index.
+fn host_register_ns(mut vm: Vm, name: str, keys_cb: u64, resolve_cb: u64, call_cb: u64, user_data: u64) -> u32 {
+    let i: u64 = 0u64
+    while i < vm.host_nss.len() {
+        if vm.host_nss[i].name == name {
+            vm.host_nss[i].keys_cb = keys_cb
+            vm.host_nss[i].resolve_cb = resolve_cb
+            vm.host_nss[i].call_cb = call_cb
+            vm.host_nss[i].user_data = user_data
+            return i.to_u32()
+        }
+        i = i + 1u64
+    }
+    vm.host_nss.push(HostNsEntry {
+        name: name.clone(),
+        keys_cb: keys_cb,
+        resolve_cb: resolve_cb,
+        call_cb: call_cb,
+        user_data: user_data,
+    })
+    (vm.host_nss.len() - 1u64).to_u32()
+}
+
+/// A function object for registered host function `idx`.
+fn host_make_fn_slot(mut vm: Vm, idx: u32) -> Slot {
+    let at: u64 = idx.to_u64()
+    if at >= vm.host_fns.len() { return SLOT_UNDEF }
+    let full: str = vm.host_fns[at].name.clone()
+    let arity: u32 = vm.host_fns[at].arity
+    let leaf: str = host_leaf_name(full)
+    let name_id: u32 = str_intern(mut vm.strs, leaf)
+    let len: u8 = if arity > 255u32 { 255u8 } else { arity.to_u8() }
+    let proto: i32 = vm.protos.function_proto.to_i32()
+    let fn_id: u32 = heap_alloc_native(mut vm.heap, proto, 0u32, name_id, len, false, true, idx)
+    vm_native_props(mut vm, fn_id, name_id, len)
+    val_obj(fn_id)
+}
+
+/// The last dotted segment of `full` (`status` for `tools.git.status`).
+fn host_leaf_name(full: str) -> str {
+    let n: u64 = full.len
+    let at: i64 = -1i64
+    let i: u64 = 0u64
+    while i < n {
+        if full.byte(i) == 0x2eu8 { at = i.to_i64() }
+        i = i + 1u64
+    }
+    if at < 0i64 { return full.clone() }
+    full[at.to_u64() + 1u64..n].clone()
+}
+
+/// Installs one registered host function as a global.
+fn host_install_fn_entry(mut vm: Vm, entry: HostFnEntry) {
+    let idx: u32 = host_register_fn(mut vm, entry.name.clone(), entry.arity, entry.flags, entry.cb_fn, entry.user_data)
+    let slot: Slot = host_make_fn_slot(mut vm, idx)
+    vm_define_global(mut vm, entry.name.clone(), slot)
+}
+
+/// Installs one registered host namespace as a global.
+fn host_install_ns_entry(mut vm: Vm, entry: HostNsEntry) {
+    let idx: u32 = host_register_ns(mut vm, entry.name.clone(), entry.keys_cb, entry.resolve_cb, entry.call_cb, entry.user_data)
+    let slot: Slot = host_make_ns(mut vm, idx, -1i64, entry.name.clone())
+    vm_define_global(mut vm, entry.name.clone(), slot)
+}
+
+/// Installs a `{...}` bindings object's members as globals, before any host global can shadow one.
+fn host_install_bindings(mut vm: Vm, json: str) -> Option<str> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if json.len == 0u64 { return .None }
+    let text: str = std.text.trim(json)
+    if text.len == 0u64 { return .None }
+    if text == "null" { return .None }
+    if text.byte(0u64) != 0x7bu8 { return .Some("Bindings must be a JSON object.") }
+    let parsed: Option<Slot> = bi_json_parse_str(mut vm, text)
+    if parsed is .None { return .Some("Bindings are not valid JSON.") }
+    let obj: Slot = if parsed is .Some(x) { x } else { return .Some("Bindings are not valid JSON.") }
+    if !val_is_obj(obj) { return .Some("Bindings must be a JSON object.") }
+    let id: u32 = val_as_id(obj)
+    if ops_obj_kind(vm, id) != KIND_ORDINARY { return .Some("Bindings must be a JSON object.") }
+    let keys: Vec<PropKey> = ops_own_keys_canonical(vm, id, false, false)
+    let n: u64 = keys.len()
+    let i: u64 = 0u64
+    while i < n {
+        let key: PropKey = keys[i]
+        let got: Option<Slot> = ops_get_prop(mut vm, obj, key.key, false)
+        if got is .None { return .Some("A binding could not be read.") }
+        let value: Slot = if got is .Some(x) { x } else { SLOT_UNDEF }
+        let name: str = str_get_utf8(vm.strs, key.key)
+        vm_define_global(mut vm, name, value)
+        i = i + 1u64
+    }
+    .None
+}
+
+// =========================================================================================
+// Helpers
+// =========================================================================================
+
+/// The index of the unsettled pending call with `call_id`, or `-1`.
+fn host_find_pending(vm: Vm, call_id: u64) -> i64 {
+    let i: u64 = 0u64
+    while i < vm.pending_calls.len() {
+        if vm.pending_calls[i].call_id == call_id && !vm.pending_calls[i].settled {
+            return i.to_i64()
+        }
+        i = i + 1u64
+    }
+    -1i64
+}

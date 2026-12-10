@@ -1,0 +1,6 @@
+.blood/
+bin/
+*.dylib
+*.so
+*.a
+*.o

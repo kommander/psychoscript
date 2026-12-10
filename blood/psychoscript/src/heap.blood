@@ -1,0 +1,1187 @@
+/// `ps.heap`: the object arena, its property tables and the insertion-ordered map/set.
+///
+/// An object is named by an index into `heap.objs` (`val_obj(id)`); its `payload` indexes the
+/// kind-specific arena that holds what is not common to every object. Three allocators return an
+/// arena index instead of an object id, because the value encoding or a field names that arena
+/// directly: `heap_alloc_accessor` (a `Prop.val` payload while `PROP_ACCESSOR` is set),
+/// `heap_alloc_bigint` (`TAG_BIG` plus the index into `heap.bigints`), and
+/// `heap_alloc_combinator` (a `Reaction.aux_id`).
+namespace ps;
+
+// -- object kinds -------------------------------------------------------------------------
+
+const KIND_ORDINARY: u8 = 0u8
+const KIND_ARRAY: u8 = 1u8
+const KIND_ARGUMENTS: u8 = 2u8
+const KIND_CLOSURE: u8 = 3u8
+const KIND_NATIVE: u8 = 4u8
+const KIND_BOUND: u8 = 5u8
+const KIND_MAP: u8 = 6u8
+const KIND_SET: u8 = 7u8
+const KIND_WEAKMAP: u8 = 8u8
+const KIND_WEAKSET: u8 = 9u8
+const KIND_PROMISE: u8 = 10u8
+const KIND_GENERATOR: u8 = 11u8
+const KIND_ASYNC_GENERATOR: u8 = 12u8
+const KIND_STORAGE: u8 = 13u8
+const KIND_TYPED_VIEW: u8 = 14u8
+const KIND_REGEXP: u8 = 15u8
+const KIND_DATE: u8 = 16u8
+const KIND_ERROR: u8 = 17u8
+const KIND_ITER: u8 = 18u8
+const KIND_URL: u8 = 19u8
+const KIND_SEARCH_PARAMS: u8 = 20u8
+const KIND_HEADERS: u8 = 21u8
+const KIND_NAMESPACE: u8 = 22u8
+const KIND_TEXT_DECODER: u8 = 23u8
+const KIND_BOXED_PRIM: u8 = 24u8
+const KIND_COMBINATOR: u8 = 25u8
+
+// -- TypedArray / Buffer / DataView element kinds -----------------------------------------
+
+const ELEM_U8: u8 = 0u8
+const ELEM_U16: u8 = 1u8
+const ELEM_U32: u8 = 2u8
+const ELEM_I32: u8 = 3u8
+const ELEM_F32: u8 = 4u8
+const ELEM_F64: u8 = 5u8
+const ELEM_ARRAY_BUFFER: u8 = 6u8
+const ELEM_DATA_VIEW: u8 = 7u8
+const ELEM_I8: u8 = 8u8
+const ELEM_U8C: u8 = 9u8
+const ELEM_I16: u8 = 10u8
+const ELEM_F16: u8 = 11u8
+const ELEM_BIG_I64: u8 = 12u8
+const ELEM_BIG_U64: u8 = 13u8
+
+// -- object flags -------------------------------------------------------------------------
+
+const OBJ_NON_EXTENSIBLE: u8 = 1u8
+const OBJ_FROZEN: u8 = 2u8
+const OBJ_SEALED: u8 = 4u8
+const OBJ_SPARSE: u8 = 8u8
+const OBJ_NOT_CALLBACK: u8 = 16u8
+const OBJ_IS_BUFFER: u8 = 32u8
+const OBJ_CONTAINED: u8 = 64u8
+const OBJ_BUILTIN: u8 = 128u8
+
+// -- property flags -----------------------------------------------------------------------
+
+const PROP_ENUM: u8 = 1u8
+const PROP_WRIT: u8 = 2u8
+const PROP_FIXED: u8 = 4u8
+const PROP_ACCESSOR: u8 = 8u8
+const PROP_PENDING_STACK: u8 = 16u8
+const PROP_DEFAULT: u8 = 3u8
+const PROP_HIDDEN: u8 = 2u8
+
+/// How many own properties an object may hold before `Obj.prop_idx` is built. At or below it a
+/// linear scan is cheaper than hashing.
+const OBJ_PROP_LINEAR_MAX: u64 = 12u64
+
+// -- promises, reactions, generators, iterators -------------------------------------------
+
+const PROM_PENDING: u8 = 0u8
+const PROM_FULFILLED: u8 = 1u8
+const PROM_REJECTED: u8 = 2u8
+
+const REACT_THEN: u8 = 0u8
+const REACT_AWAIT: u8 = 1u8
+const REACT_COMB_ALL: u8 = 2u8
+const REACT_COMB_RACE: u8 = 3u8
+const REACT_COMB_SETTLED: u8 = 4u8
+const REACT_COMB_ANY: u8 = 5u8
+const REACT_FINALLY: u8 = 6u8
+const REACT_RESOLVE: u8 = 7u8
+
+const GEN_SUSPENDED_START: u8 = 0u8
+const GEN_SUSPENDED_YIELD: u8 = 1u8
+const GEN_EXECUTING: u8 = 2u8
+const GEN_COMPLETED: u8 = 3u8
+
+const ITER_ARRAY: u8 = 0u8
+const ITER_STRING: u8 = 1u8
+const ITER_MAP: u8 = 2u8
+const ITER_SET: u8 = 3u8
+const ITER_TYPED: u8 = 4u8
+const ITER_HELPER: u8 = 5u8
+const ITER_ASYNC_FROM_SYNC: u8 = 6u8
+const ITER_KEYS: u8 = 7u8
+
+// -- structs ------------------------------------------------------------------------------
+
+/// One own property. `val` holds either the value or, with `PROP_ACCESSOR`, `Slot { raw: accessor_id.to_u64() }`.
+copy struct Prop {
+    key: u32,
+    is_sym: bool,
+    flags: u8,
+    val: Slot,
+}
+
+/// A key as `Object.keys` reports it: a string id or a symbol id.
+copy struct PropKey {
+    key: u32,
+    is_sym: bool,
+}
+
+/// A heap object: what every value of `TAG_OBJ` shares. `proto` is `-1` for a null prototype.
+struct Obj {
+    proto: i32,
+    flags: u8,
+    kind: u8,
+    payload: u32,
+    alive: bool,
+    visit: u32,
+    props: Vec<Prop>,
+    prop_idx: Map<u64, u32>,
+}
+
+/// What a function object holds. `bound_this` is `SLOT_UNINIT` unless the function is an arrow,
+/// in which case it is the lexical `this` captured at closure creation.
+struct ClosureObj {
+    proto_id: u32,
+    upvals: Vec<u32>,
+    bound_this: Slot,
+    home_obj: i32,
+    fields_proto: i32,
+    class_parent: i32,
+}
+
+/// What a builtin or host function object holds; `native_id` selects the implementation.
+struct NativeObj {
+    native_id: u32,
+    data: i64,
+    name: u32,
+    length: u8,
+    is_ctor: bool,
+    is_host: bool,
+    host_fn_idx: u32,
+}
+
+/// `Function.prototype.bind`'s result: the callable target, the bound `this` and leading args.
+struct BoundObj {
+    target: Slot,
+    this_arg: Slot,
+    args: Vec<Slot>,
+}
+
+/// A getter/setter pair, named by `Slot { raw: accessor_id.to_u64() }` in a `PROP_ACCESSOR` property.
+copy struct AccessorObj {
+    get: Slot,
+    set: Slot,
+}
+
+/// One entry of an `OrderedMapObj`. A deleted entry stays in `entries` (a tombstone) with
+/// `alive: false` until `omap_compact` rewrites the list, so insertion order never changes.
+copy struct MapEntry {
+    key: Slot,
+    val: Slot,
+    key_hash: u64,
+    alive: bool,
+}
+
+/// An insertion-ordered Map or Set (weak variants share it).
+///
+/// `buckets` is an open-addressed table of entry indices (power-of-two length, `-1` empty) and
+/// `next_link[i]` is the next entry index in entry `i`'s bucket (`-1` ends the chain). Both are
+/// kept the same length as `entries` (`buckets` is sized by load, `next_link` by entries).
+struct OrderedMapObj {
+    entries: Vec<MapEntry>,
+    live_count: u64,
+    buckets: Vec<i32>,
+    next_link: Vec<i32>,
+}
+
+/// One job attached to a settled (or settling) promise.
+struct Reaction {
+    kind: u8,
+    on_fulfill: Slot,
+    on_reject: Slot,
+    child_promise: i32,
+    aux_id: u32,
+    aux_idx: u32,
+}
+
+struct PromiseObj {
+    state: u8,
+    result: Slot,
+    reactions: Vec<Reaction>,
+    handled: bool,
+    throw_offset: u32,
+}
+
+/// The state of `Promise.all` / `allSettled` / `any`; `kind` is `0=all, 1=allSettled, 2=any`.
+struct CombinatorObj {
+    kind: u8,
+    promise_id: u32,
+    results: Vec<Slot>,
+    remaining: u32,
+    done: bool,
+}
+
+/// A suspended generator/async-generator frame: everything `vm_run` needs to resume it.
+struct SavedFrame {
+    proto_id: u32,
+    pc: u32,
+    locals: Vec<Slot>,
+    upvals: Vec<u32>,
+    stack: Vec<Slot>,
+    handlers: Vec<Handler>,
+    this_val: Slot,
+    callee_val: Slot,
+    args_obj: i32,
+    yield_pc: u32,
+    is_ctor: bool,
+    ctor_obj: Slot,
+}
+
+/// One queued `next` / `return` / `throw` on an async generator.
+struct AsyncGenReq {
+    req_kind: u8,
+    arg: Slot,
+    promise_id: u32,
+}
+
+struct GenObj {
+    state: u8,
+    is_async: bool,
+    saved: SavedFrame,
+    queue: Vec<AsyncGenReq>,
+    delegate_iter: Slot,
+}
+
+/// The bytes behind an ArrayBuffer (or a Buffer's own storage).
+struct BytesStorage {
+    data: Vec<u8>,
+    detached: bool,
+    buffer_obj: i32,
+}
+
+/// A TypedArray / DataView view over `BytesStorage` `store_id`.
+copy struct TypedViewObj {
+    store_id: u32,
+    byte_offset: u64,
+    byte_len: u64,
+    elem_len: u64,
+    elem_kind: u8,
+    buffer_obj: i32,
+}
+
+struct RegExpObj {
+    pattern: u32,
+    flags: u8,
+    last_index: Slot,
+}
+
+struct ErrorObj {
+    kind_name: u32,
+    message: u32,
+    stack_str: u32,
+    host_kind: str,
+    offset: u32,
+    has_offset: bool,
+}
+
+/// The cursor state of array/string/map/set/typed-array iteration and of the iterator helpers.
+struct IterObj {
+    kind: u8,
+    target: Slot,
+    index: u64,
+    sub_kind: u8,
+    done: bool,
+    callback: Slot,
+    limit: u64,
+    extra_keys: Vec<u32>,
+    inner_iter: Slot,
+}
+
+/// A `URLSearchParams` / `Headers` row. Both sides are owned text, not StrIds, so a row is
+/// affine (moved or cloned, never bit-copied).
+struct KeyValPair {
+    key: str,
+    val: str,
+}
+
+struct UrlObj {
+    href: str,
+    protocol: str,
+    username: str,
+    password: str,
+    hostname: str,
+    port: str,
+    pathname: str,
+    search: str,
+    hash: str,
+    params_obj: i32,
+}
+
+struct SearchParamsObj {
+    entries: Vec<KeyValPair>,
+    url_obj: i32,
+}
+
+struct HeadersObj {
+    entries: Vec<KeyValPair>,
+}
+
+struct NamespaceObj {
+    ns_idx: u32,
+    path: Vec<str>,
+}
+
+struct TextDecoderObj {
+    encoding: str,
+    fatal: bool,
+    ignore_bom: bool,
+    bom_seen: bool,
+    pending: Vec<u8>,
+}
+
+/// The runtime's whole object graph. Only `Portable` owners live here, so a heap snapshot is
+/// just this value serialized.
+struct Heap {
+    objs: Vec<Obj>,
+    free_objs: Vec<u32>,
+    arrays: Vec<Vec<Slot>>,
+    closures: Vec<ClosureObj>,
+    natives: Vec<NativeObj>,
+    bounds: Vec<BoundObj>,
+    accessors: Vec<AccessorObj>,
+    maps: Vec<OrderedMapObj>,
+    promises: Vec<PromiseObj>,
+    combinators: Vec<CombinatorObj>,
+    generators: Vec<GenObj>,
+    storages: Vec<BytesStorage>,
+    typed_views: Vec<TypedViewObj>,
+    bigints: Vec<BigIntVal>,
+    regexps: Vec<RegExpObj>,
+    dates: Vec<f64>,
+    errors: Vec<ErrorObj>,
+    iters: Vec<IterObj>,
+    urls: Vec<UrlObj>,
+    search_params: Vec<SearchParamsObj>,
+    headers: Vec<HeadersObj>,
+    namespaces: Vec<NamespaceObj>,
+    text_decoders: Vec<TextDecoderObj>,
+    boxed_prims: Vec<Slot>,
+    visit_stamp: u32,
+    builtin_watermark: u32,
+}
+
+// -- construction -------------------------------------------------------------------------
+
+fn heap_new() -> Heap {
+    Heap {
+        objs: [],
+        free_objs: [],
+        arrays: [],
+        closures: [],
+        natives: [],
+        bounds: [],
+        accessors: [],
+        maps: [],
+        promises: [],
+        combinators: [],
+        generators: [],
+        storages: [],
+        typed_views: [],
+        bigints: [],
+        regexps: [],
+        dates: [],
+        errors: [],
+        iters: [],
+        urls: [],
+        search_params: [],
+        headers: [],
+        namespaces: [],
+        text_decoders: [],
+        boxed_prims: [],
+        visit_stamp: 0u32,
+        builtin_watermark: 0u32,
+    }
+}
+
+/// A blank object slot: alive, not visited, extensible, no own properties and no index.
+fn heap_obj_new(kind: u8, proto: i32, payload: u32) -> Obj {
+    Obj {
+        proto: proto,
+        flags: 0u8,
+        kind: kind,
+        payload: payload,
+        alive: true,
+        visit: 0u32,
+        props: [],
+        prop_idx: Map.new<u64, u32>(),
+    }
+}
+
+/// A blank saved frame; `vm_run` fills it when it suspends a generator.
+fn heap_saved_frame_blank() -> SavedFrame {
+    SavedFrame {
+        proto_id: 0u32,
+        pc: 0u32,
+        locals: [],
+        upvals: [],
+        stack: [],
+        handlers: [],
+        this_val: SLOT_UNDEF,
+        callee_val: SLOT_UNDEF,
+        args_obj: -1i32,
+        yield_pc: 0u32,
+        is_ctor: false,
+        ctor_obj: SLOT_UNDEF,
+    }
+}
+
+// -- allocators ---------------------------------------------------------------------------
+
+/// Places a fresh object of `kind` in the arena, reusing a freed slot when one is available and
+/// otherwise appending. `payload` is the index into the kind's arena (0 when it has none).
+fn heap_alloc_obj(mut heap: Heap, kind: u8, proto: i32, payload: u32) -> u32 {
+    let free_n: u64 = heap.free_objs.len()
+    if free_n > 0u64 {
+        let id: u32 = heap.free_objs[free_n - 1u64]
+        heap.free_objs.truncate(free_n - 1u64)
+        heap.objs[id.to_u64()] = heap_obj_new(kind, proto, payload)
+        return id
+    }
+    let id: u32 = heap.objs.len().to_u32()
+    heap.objs.push(heap_obj_new(kind, proto, payload))
+    id
+}
+
+/// Marks object `id` dead and returns its slot to `free_objs` for the next allocator to reuse.
+/// The kind's arena payload is left in place: ids stay stable, and reusing the slot overwrites it.
+/// Properties are dropped here because a freed object must never be read again.
+fn heap_free_obj(mut heap: Heap, id: u32) {
+    let at: u64 = id.to_u64()
+    if at >= heap.objs.len() {
+        return
+    }
+    if !heap.objs[at].alive {
+        return
+    }
+    heap.objs[at].alive = false
+    heap.objs[at].props.clear()
+    heap.objs[at].prop_idx.clear()
+    heap.free_objs.push(id)
+}
+
+/// An array whose element list (in `heap.arrays`) is empty.
+fn heap_alloc_array(mut heap: Heap, proto: i32) -> u32 {
+    let idx: u32 = heap.arrays.len().to_u32()
+    heap.arrays.push(Vec.new<Slot>())
+    heap_alloc_obj(mut heap, KIND_ARRAY, proto, idx)
+}
+
+/// An `arguments` object; it keeps its indexed elements in `heap.arrays`, like an array.
+fn heap_alloc_arguments(mut heap: Heap, proto: i32) -> u32 {
+    let idx: u32 = heap.arrays.len().to_u32()
+    heap.arrays.push(Vec.new<Slot>())
+    heap_alloc_obj(mut heap, KIND_ARGUMENTS, proto, idx)
+}
+
+/// A function object for `FuncProto` `proto_id`; the caller sets `upvals` / `bound_this` after.
+fn heap_alloc_closure(mut heap: Heap, proto: i32, proto_id: u32) -> u32 {
+    let idx: u32 = heap.closures.len().to_u32()
+    heap.closures.push(ClosureObj {
+        proto_id: proto_id,
+        upvals: [],
+        bound_this: SLOT_UNINIT,
+        home_obj: -1i32,
+        fields_proto: -1i32,
+        class_parent: -1i32,
+    })
+    heap_alloc_obj(mut heap, KIND_CLOSURE, proto, idx)
+}
+
+/// A builtin (`native_id` selects it) or host (`is_host`, `host_fn_idx`) function object.
+fn heap_alloc_native(mut heap: Heap, proto: i32, native_id: u32, name: u32, length: u8, is_ctor: bool, is_host: bool, host_fn_idx: u32) -> u32 {
+    let idx: u32 = heap.natives.len().to_u32()
+    heap.natives.push(NativeObj {
+        native_id: native_id,
+        data: 0i64,
+        name: name,
+        length: length,
+        is_ctor: is_ctor,
+        is_host: is_host,
+        host_fn_idx: host_fn_idx,
+    })
+    heap_alloc_obj(mut heap, KIND_NATIVE, proto, idx)
+}
+
+/// A bound function: `target.bind(this_arg, ...args)`, owning its leading argument list.
+fn heap_alloc_bound(mut heap: Heap, proto: i32, target: Slot, this_arg: Slot, move args: Vec<Slot>) -> u32 {
+    let idx: u32 = heap.bounds.len().to_u32()
+    heap.bounds.push(BoundObj {
+        target: target,
+        this_arg: this_arg,
+        args: args,
+    })
+    heap_alloc_obj(mut heap, KIND_BOUND, proto, idx)
+}
+
+/// A getter/setter pair. Returns the *accessor arena index* (a `Prop.val` payload), not an
+/// object id: an accessor is not an object.
+fn heap_alloc_accessor(mut heap: Heap, get: Slot, set: Slot) -> u32 {
+    let idx: u32 = heap.accessors.len().to_u32()
+    heap.accessors.push(AccessorObj {
+        get: get,
+        set: set,
+    })
+    idx
+}
+
+/// A Map, Set, WeakMap or WeakSet object over a fresh `OrderedMapObj`.
+fn heap_alloc_omap(mut heap: Heap, kind: u8, proto: i32) -> u32 {
+    let idx: u32 = heap.maps.len().to_u32()
+    heap.maps.push(omap_new())
+    heap_alloc_obj(mut heap, kind, proto, idx)
+}
+
+fn heap_alloc_map(mut heap: Heap, proto: i32) -> u32 {
+    heap_alloc_omap(mut heap, KIND_MAP, proto)
+}
+
+fn heap_alloc_set(mut heap: Heap, proto: i32) -> u32 {
+    heap_alloc_omap(mut heap, KIND_SET, proto)
+}
+
+fn heap_alloc_weakmap(mut heap: Heap, proto: i32) -> u32 {
+    heap_alloc_omap(mut heap, KIND_WEAKMAP, proto)
+}
+
+fn heap_alloc_weakset(mut heap: Heap, proto: i32) -> u32 {
+    heap_alloc_omap(mut heap, KIND_WEAKSET, proto)
+}
+
+fn heap_alloc_promise(mut heap: Heap, proto: i32) -> u32 {
+    let idx: u32 = heap.promises.len().to_u32()
+    heap.promises.push(PromiseObj {
+        state: PROM_PENDING,
+        result: SLOT_UNDEF,
+        reactions: [],
+        handled: false,
+        throw_offset: 0u32,
+    })
+    heap_alloc_obj(mut heap, KIND_PROMISE, proto, idx)
+}
+
+/// The accumulator of `Promise.all`/`allSettled`/`any`. Returns the *combinator arena index*
+/// (a `Reaction.aux_id`), not an object id: the visible object is `promise_id`.
+fn heap_alloc_combinator(mut heap: Heap, kind: u8, promise_id: u32) -> u32 {
+    let idx: u32 = heap.combinators.len().to_u32()
+    heap.combinators.push(CombinatorObj {
+        kind: kind,
+        promise_id: promise_id,
+        results: [],
+        remaining: 0u32,
+        done: false,
+    })
+    idx
+}
+
+/// A generator whose frame is still at `GEN_SUSPENDED_START`; `is_async` picks the object kind.
+fn heap_alloc_generator(mut heap: Heap, proto: i32, is_async: bool) -> u32 {
+    let idx: u32 = heap.generators.len().to_u32()
+    heap.generators.push(GenObj {
+        state: GEN_SUSPENDED_START,
+        is_async: is_async,
+        saved: heap_saved_frame_blank(),
+        queue: [],
+        delegate_iter: SLOT_UNDEF,
+    })
+    let kind: u8 = if is_async { KIND_ASYNC_GENERATOR } else { KIND_GENERATOR }
+    heap_alloc_obj(mut heap, kind, proto, idx)
+}
+
+/// Storage for the bytes an ArrayBuffer (or a Buffer) owns.
+fn heap_alloc_storage(mut heap: Heap, proto: i32, move data: Vec<u8>) -> u32 {
+    let idx: u32 = heap.storages.len().to_u32()
+    heap.storages.push(BytesStorage {
+        data: data,
+        detached: false,
+        buffer_obj: -1i32,
+    })
+    heap_alloc_obj(mut heap, KIND_STORAGE, proto, idx)
+}
+
+/// A TypedArray/Buffer/DataView object viewing
+/// `store_id[byte_offset .. byte_offset + byte_len]` as `elem_len` elements of `elem_kind`.
+fn heap_alloc_typed(mut heap: Heap, proto: i32, store_id: u32, elem_kind: u8, elem_len: u64, byte_offset: u64, byte_len: u64, buffer_obj: i32) -> u32 {
+    let idx: u32 = heap.typed_views.len().to_u32()
+    heap.typed_views.push(TypedViewObj {
+        store_id: store_id,
+        byte_offset: byte_offset,
+        byte_len: byte_len,
+        elem_len: elem_len,
+        elem_kind: elem_kind,
+        buffer_obj: buffer_obj,
+    })
+    heap_alloc_obj(mut heap, KIND_TYPED_VIEW, proto, idx)
+}
+
+/// A BigInt value. Returns the *bigint arena index* (a `TAG_BIG` payload), not an object id.
+fn heap_alloc_bigint(mut heap: Heap, move b: BigIntVal) -> u32 {
+    let idx: u32 = heap.bigints.len().to_u32()
+    heap.bigints.push(b)
+    idx
+}
+
+fn heap_alloc_regexp(mut heap: Heap, proto: i32, pattern: u32, flags: u8) -> u32 {
+    let idx: u32 = heap.regexps.len().to_u32()
+    heap.regexps.push(RegExpObj {
+        pattern: pattern,
+        flags: flags,
+        last_index: SLOT_ZERO,
+    })
+    heap_alloc_obj(mut heap, KIND_REGEXP, proto, idx)
+}
+
+/// A Date whose time value (ms since the epoch, `NaN` when invalid) is `time`.
+fn heap_alloc_date(mut heap: Heap, proto: i32, time: f64) -> u32 {
+    let idx: u32 = heap.dates.len().to_u32()
+    heap.dates.push(time)
+    heap_alloc_obj(mut heap, KIND_DATE, proto, idx)
+}
+
+/// An Error with no stack yet and no host failure kind.
+fn heap_alloc_error(mut heap: Heap, proto: i32, kind_name: u32, message: u32) -> u32 {
+    let idx: u32 = heap.errors.len().to_u32()
+    heap.errors.push(ErrorObj {
+        kind_name: kind_name,
+        message: message,
+        stack_str: ATOM_EMPTY,
+        host_kind: "",
+        offset: 0u32,
+        has_offset: false,
+    })
+    heap_alloc_obj(mut heap, KIND_ERROR, proto, idx)
+}
+
+/// An iterator cursor at index 0 over `target`, not yet done.
+fn heap_alloc_iter(mut heap: Heap, proto: i32, kind: u8, target: Slot) -> u32 {
+    let idx: u32 = heap.iters.len().to_u32()
+    heap.iters.push(IterObj {
+        kind: kind,
+        target: target,
+        index: 0u64,
+        sub_kind: 0u8,
+        done: false,
+        callback: SLOT_UNDEF,
+        limit: 0u64,
+        extra_keys: [],
+        inner_iter: SLOT_UNDEF,
+    })
+    heap_alloc_obj(mut heap, KIND_ITER, proto, idx)
+}
+
+/// A URL with every component empty and no coupled `URLSearchParams` object.
+fn heap_alloc_url(mut heap: Heap, proto: i32) -> u32 {
+    let idx: u32 = heap.urls.len().to_u32()
+    heap.urls.push(UrlObj {
+        href: "",
+        protocol: "",
+        username: "",
+        password: "",
+        hostname: "",
+        port: "",
+        pathname: "",
+        search: "",
+        hash: "",
+        params_obj: -1i32,
+    })
+    heap_alloc_obj(mut heap, KIND_URL, proto, idx)
+}
+
+/// `URLSearchParams`; `url_obj` is the URL it stays in sync with, or `-1`.
+fn heap_alloc_search_params(mut heap: Heap, proto: i32, url_obj: i32) -> u32 {
+    let idx: u32 = heap.search_params.len().to_u32()
+    heap.search_params.push(SearchParamsObj {
+        entries: [],
+        url_obj: url_obj,
+    })
+    heap_alloc_obj(mut heap, KIND_SEARCH_PARAMS, proto, idx)
+}
+
+fn heap_alloc_headers(mut heap: Heap, proto: i32) -> u32 {
+    let idx: u32 = heap.headers.len().to_u32()
+    heap.headers.push(HeadersObj {
+        entries: [],
+    })
+    heap_alloc_obj(mut heap, KIND_HEADERS, proto, idx)
+}
+
+/// An `import` namespace object for namespace index `ns_idx` with an empty resolution path.
+fn heap_alloc_namespace(mut heap: Heap, proto: i32, ns_idx: u32) -> u32 {
+    let idx: u32 = heap.namespaces.len().to_u32()
+    heap.namespaces.push(NamespaceObj {
+        ns_idx: ns_idx,
+        path: [],
+    })
+    heap_alloc_obj(mut heap, KIND_NAMESPACE, proto, idx)
+}
+
+fn heap_alloc_text_decoder(mut heap: Heap, proto: i32, move encoding: str, fatal: bool, ignore_bom: bool) -> u32 {
+    let idx: u32 = heap.text_decoders.len().to_u32()
+    heap.text_decoders.push(TextDecoderObj {
+        encoding: encoding,
+        fatal: fatal,
+        ignore_bom: ignore_bom,
+        bom_seen: false,
+        pending: [],
+    })
+    heap_alloc_obj(mut heap, KIND_TEXT_DECODER, proto, idx)
+}
+
+/// A `new Number(...)`-style wrapper: `val` is the primitive it boxes.
+fn heap_alloc_boxed_prim(mut heap: Heap, proto: i32, val: Slot) -> u32 {
+    let idx: u32 = heap.boxed_prims.len().to_u32()
+    heap.boxed_prims.push(val)
+    heap_alloc_obj(mut heap, KIND_BOXED_PRIM, proto, idx)
+}
+
+// -- property tables ----------------------------------------------------------------------
+
+/// The `Obj.prop_idx` key of a property: the symbol bit above the 32-bit id.
+fn obj_prop_key_u64(key: u32, is_sym: bool) -> u64 {
+    let hi: u64 = if is_sym { 1u64 } else { 0u64 }
+    (hi << 32u64) | key.to_u64()
+}
+
+/// The index of the own property `key`/`is_sym` in `obj.props`, or `-1`. Linear for a small
+/// object, through `prop_idx` once the object holds more than `OBJ_PROP_LINEAR_MAX` properties.
+fn obj_find_prop(obj: Obj, key: u32, is_sym: bool) -> i64 {
+    let n: u64 = obj.props.len()
+    if n > OBJ_PROP_LINEAR_MAX {
+        match obj.prop_idx.lookup(obj_prop_key_u64(key, is_sym)) {
+            .Some(i) => return i.to_i64(),
+            .None => return -1i64,
+        }
+    }
+    let i: u64 = 0
+    while i < n {
+        let p: Prop = obj.props[i]
+        if p.key == key && p.is_sym == is_sym {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+/// Rebuilds `obj.prop_idx` from the object's current property list, or clears it when the object
+/// is small enough to scan linearly. Called when the list crosses the linear limit and after a
+/// delete shifts every later index.
+fn heap_rebuild_prop_idx(mut heap: Heap, id: u32) {
+    let n: u64 = heap.objs[id.to_u64()].props.len()
+    heap.objs[id.to_u64()].prop_idx = Map.new<u64, u32>()
+    if n <= OBJ_PROP_LINEAR_MAX {
+        return
+    }
+    let i: u64 = 0
+    while i < n {
+        let p: Prop = heap.objs[id.to_u64()].props[i]
+        heap.objs[id.to_u64()].prop_idx.insert(obj_prop_key_u64(p.key, p.is_sym), i.to_u32())
+        i += 1u64
+    }
+}
+
+/// The own property `key` of object `id`, if it has one (inherited ones are not considered).
+fn obj_get_own(heap: Heap, id: u32, key: u32, is_sym: bool) -> Option<Prop> {
+    let idx: i64 = obj_find_prop(heap.objs[id.to_u64()], key, is_sym)
+    if idx >= 0i64 {
+        return .Some(heap.objs[id.to_u64()].props[idx.to_u64()])
+    }
+    .None
+}
+
+/// Defines (or redefines) the own property `key` of object `id` with value `val` and `flags`,
+/// keeping insertion order and building `prop_idx` when the object crosses the linear limit.
+fn obj_define_prop(mut heap: Heap, id: u32, key: u32, is_sym: bool, val: Slot, flags: u8) {
+    let idx: i64 = obj_find_prop(heap.objs[id.to_u64()], key, is_sym)
+    if idx >= 0i64 {
+        heap.objs[id.to_u64()].props[idx.to_u64()] = Prop {
+            key: key,
+            is_sym: is_sym,
+            flags: flags,
+            val: val,
+        }
+        return
+    }
+    heap.objs[id.to_u64()].props.push(Prop {
+        key: key,
+        is_sym: is_sym,
+        flags: flags,
+        val: val,
+    })
+    let n: u64 = heap.objs[id.to_u64()].props.len()
+    if n > OBJ_PROP_LINEAR_MAX {
+        if heap.objs[id.to_u64()].prop_idx.len() + 1u64 == n {
+            heap.objs[id.to_u64()].prop_idx.insert(obj_prop_key_u64(key, is_sym), (n - 1u64).to_u32())
+        } else {
+            heap_rebuild_prop_idx(mut heap, id)
+        }
+    }
+}
+
+/// Writes `val` to an existing own property. `1` written, `0` no such property, `-1` read-only
+/// (`PROP_WRIT` clear), `-2` accessor (the caller must run its setter).
+fn obj_set_prop_val(mut heap: Heap, id: u32, key: u32, is_sym: bool, val: Slot) -> i32 {
+    let idx: i64 = obj_find_prop(heap.objs[id.to_u64()], key, is_sym)
+    if idx < 0i64 {
+        return 0i32
+    }
+    let at: u64 = idx.to_u64()
+    let p: Prop = heap.objs[id.to_u64()].props[at]
+    if (p.flags & PROP_ACCESSOR) != 0u8 {
+        return -2i32
+    }
+    if (p.flags & PROP_WRIT) == 0u8 {
+        return -1i32
+    }
+    heap.objs[id.to_u64()].props[at].val = val
+    1i32
+}
+
+/// Removes an own property. `1` deleted, `0` no such property, `-1` non-configurable
+/// (`PROP_FIXED` set).
+fn obj_delete_prop(mut heap: Heap, id: u32, key: u32, is_sym: bool) -> i32 {
+    let idx: i64 = obj_find_prop(heap.objs[id.to_u64()], key, is_sym)
+    if idx < 0i64 {
+        return 0i32
+    }
+    let at: u64 = idx.to_u64()
+    let p: Prop = heap.objs[id.to_u64()].props[at]
+    if (p.flags & PROP_FIXED) != 0u8 {
+        return -1i32
+    }
+    let n: u64 = heap.objs[id.to_u64()].props.len()
+    let j: u64 = at
+    while j + 1u64 < n {
+        let moved: Prop = heap.objs[id.to_u64()].props[j + 1u64]
+        heap.objs[id.to_u64()].props[j] = moved
+        j += 1u64
+    }
+    heap.objs[id.to_u64()].props.truncate(n - 1u64)
+    if heap.objs[id.to_u64()].prop_idx.len() > 0u64 {
+        heap_rebuild_prop_idx(mut heap, id)
+    }
+    1i32
+}
+
+/// Every own key of object `id`, in definition order. `include_non_enum` keeps properties whose
+/// `PROP_ENUM` is clear; `include_syms` keeps symbol keys.
+fn obj_own_keys(heap: Heap, id: u32, include_non_enum: bool, include_syms: bool) -> Vec<PropKey> {
+    let out: Vec<PropKey> = []
+    let i: u64 = 0
+    let n: u64 = heap.objs[id.to_u64()].props.len()
+    while i < n {
+        let p: Prop = heap.objs[id.to_u64()].props[i]
+        let enumerable: bool = (p.flags & PROP_ENUM) != 0u8
+        if (include_non_enum || enumerable) && (include_syms || !p.is_sym) {
+            out.push(PropKey {
+                key: p.key,
+                is_sym: p.is_sym,
+            })
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// How many bytes one element of a typed array (`elem_kind`) occupies in its storage.
+fn obj_elem_size(elem_kind: u8) -> u64 {
+    if elem_kind == ELEM_U8 || elem_kind == ELEM_I8 || elem_kind == ELEM_U8C {
+        return 1u64
+    }
+    if elem_kind == ELEM_ARRAY_BUFFER || elem_kind == ELEM_DATA_VIEW {
+        return 1u64
+    }
+    if elem_kind == ELEM_U16 || elem_kind == ELEM_I16 || elem_kind == ELEM_F16 {
+        return 2u64
+    }
+    if elem_kind == ELEM_U32 || elem_kind == ELEM_I32 || elem_kind == ELEM_F32 {
+        return 4u64
+    }
+    8u64
+}
+
+// -- insertion-ordered map/set ------------------------------------------------------------
+
+/// The initial bucket count of an `OrderedMapObj`; always a power of two, doubled on growth.
+const OMAP_INITIAL_BUCKETS: u64 = 8u64
+
+/// How many tombstones an `OrderedMapObj` tolerates beyond its live entries before compaction.
+const OMAP_DEAD_SLACK: u64 = 32u64
+
+/// A splitmix64 finalizer: cheap, avalanche, and stable across runs.
+@overflow(wrap)
+fn omap_mix(h: u64) -> u64 {
+    let z: u64 = h + 0x9e37_79b9_7f4a_7c15u64
+    let z1: u64 = (z ^ (z >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    let z2: u64 = (z1 ^ (z1 >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    z2 ^ (z2 >> 31u64)
+}
+
+fn omap_new() -> OrderedMapObj {
+    OrderedMapObj {
+        entries: [],
+        live_count: 0u64,
+        buckets: Vec.filled(OMAP_INITIAL_BUCKETS, -1i32),
+        next_link: [],
+    }
+}
+
+/// The hash of a Map key under SameValueZero: numbers by canonicalized bits (`-0` is `+0`, every
+/// `NaN` is one), strings by content, BigInts by value, symbols and objects by identity.
+fn omap_key_hash(strs: StrTable, heap: Heap, key: Slot) -> u64 {
+    omap_key_hash_bigints(strs, heap.bigints, key)
+}
+
+/// [`omap_key_hash`] against a bare bigint arena, so a heap borrower can hash a key without
+/// holding the whole `Heap` beside `heap.maps[i]`.
+fn omap_key_hash_bigints(strs: StrTable, bigints: Vec<BigIntVal>, key: Slot) -> u64 {
+    if val_is_num(key) {
+        let x: f64 = val_as_num(key)
+        let bits: u64 = if x != x {
+            0x7ff8_0000_0000_0000u64
+        } else if x == 0.0f64 {
+            0u64
+        } else {
+            x.to_bits()
+        }
+        return omap_mix(bits ^ 0x2545_f491_4f6c_dd1du64)
+    }
+    if val_is_str(key) {
+        return omap_mix(str_hash(strs, val_as_id(key)) ^ 0x9e37_79b9_7f4a_7c15u64)
+    }
+    if val_is_big(key) {
+        return omap_mix(big_hash(bigints[val_as_id(key).to_u64()]) ^ 0xc2b2_ae3d_27d4_eb4fu64)
+    }
+    if val_is_sym(key) {
+        return omap_mix(val_as_id(key).to_u64() ^ 0x1656_67b1_9e44_570du64)
+    }
+    if val_is_obj(key) {
+        return omap_mix(val_as_id(key).to_u64() ^ 0xd6e8_b824_3c4b_f5a2u64)
+    }
+    omap_mix(key.raw ^ 0xa076_5b6d_4e1a_3d18u64)
+}
+
+/// SameValueZero key equality: `-0` equals `+0`, `NaN` equals `NaN`, strings compare by content,
+/// BigInts by value, and objects/symbols by identity.
+fn omap_key_eq(strs: StrTable, heap: Heap, a: Slot, b: Slot) -> bool {
+    omap_key_eq_bigints(strs, heap.bigints, a, b)
+}
+
+/// [`omap_key_eq`] against a bare bigint arena.
+fn omap_key_eq_bigints(strs: StrTable, bigints: Vec<BigIntVal>, a: Slot, b: Slot) -> bool {
+    if a.raw == b.raw {
+        return true
+    }
+    if val_is_num(a) && val_is_num(b) {
+        return val_same_value_zero_num(val_as_num(a), val_as_num(b))
+    }
+    if val_is_str(a) && val_is_str(b) {
+        return str_eq(strs, val_as_id(a), val_as_id(b))
+    }
+    if val_is_big(a) && val_is_big(b) {
+        return big_eq(bigints[val_as_id(a).to_u64()], bigints[val_as_id(b).to_u64()])
+    }
+    false
+}
+
+/// Pushes `idx` onto the chain of `h`'s bucket. `next_link` must already have a slot for `idx`.
+fn omap_link(mut m: OrderedMapObj, idx: u64, h: u64) {
+    let n: u64 = m.buckets.len()
+    if n == 0u64 {
+        return
+    }
+    let b: u64 = h & (n - 1u64)
+    let head: i32 = m.buckets[b]
+    m.next_link[idx] = head
+    m.buckets[b] = idx.to_i32()
+}
+
+/// Rebuilds the bucket table at `size` (a power of two) and relinks every live entry.
+fn omap_rehash(mut m: OrderedMapObj, size: u64) {
+    let n: u64 = m.entries.len()
+    m.buckets = Vec.filled(size, -1i32)
+    m.next_link = Vec.filled(n, -1i32)
+    let i: u64 = 0
+    while i < n {
+        let e: MapEntry = m.entries[i]
+        if e.alive {
+            omap_link(mut m, i, e.key_hash)
+        }
+        i += 1u64
+    }
+}
+
+/// Doubles the bucket table once the entries would pass three quarters of it.
+fn omap_grow_if_needed(mut m: OrderedMapObj) {
+    let cap: u64 = m.buckets.len()
+    if cap == 0u64 {
+        omap_rehash(mut m, OMAP_INITIAL_BUCKETS)
+        return
+    }
+    if m.entries.len() + 1u64 > (cap * 3u64) / 4u64 {
+        omap_rehash(mut m, cap * 2u64)
+    }
+}
+
+/// The entry index of `key` (whose hash is `h`), or `-1`. Tombstones are stepped over.
+fn omap_find_slot(m: OrderedMapObj, strs: StrTable, bigints: Vec<BigIntVal>, h: u64, key: Slot) -> i64 {
+    let n: u64 = m.buckets.len()
+    if n == 0u64 {
+        return -1i64
+    }
+    let mask: u64 = n - 1u64
+    let b: u64 = h & mask
+    let at: i32 = m.buckets[b]
+    while at >= 0i32 {
+        let idx: u64 = at.to_u64()
+        let e: MapEntry = m.entries[idx]
+        if e.alive && e.key_hash == h {
+            if omap_key_eq_bigints(strs, bigints, e.key, key) {
+                return at.to_i64()
+            }
+        }
+        at = m.next_link[idx]
+    }
+    -1i64
+}
+
+/// Inserts `key` or overwrites its value, hashing and comparing through `bigints`
+/// (`omap_key_hash` and `omap_key_eq` are the `Heap`-taking spellings).
+fn omap_set_bigints(mut m: OrderedMapObj, strs: StrTable, bigints: Vec<BigIntVal>, key: Slot, val: Slot) {
+    let h: u64 = omap_key_hash_bigints(strs, bigints, key)
+    let found: i64 = omap_find_slot(m, strs, bigints, h, key)
+    if found >= 0i64 {
+        m.entries[found.to_u64()].val = val
+        return
+    }
+    omap_grow_if_needed(mut m)
+    let idx: u64 = m.entries.len()
+    m.entries.push(MapEntry {
+        key: key,
+        val: val,
+        key_hash: h,
+        alive: true,
+    })
+    m.next_link.push(-1i32)
+    omap_link(mut m, idx, h)
+    m.live_count += 1u64
+}
+
+fn omap_set(mut m: OrderedMapObj, strs: StrTable, heap: Heap, key: Slot, val: Slot) {
+    omap_set_bigints(mut m, strs, heap.bigints, key, val)
+}
+
+fn omap_get_bigints(m: OrderedMapObj, strs: StrTable, bigints: Vec<BigIntVal>, key: Slot) -> Option<Slot> {
+    let h: u64 = omap_key_hash_bigints(strs, bigints, key)
+    let found: i64 = omap_find_slot(m, strs, bigints, h, key)
+    if found >= 0i64 {
+        return .Some(m.entries[found.to_u64()].val)
+    }
+    .None
+}
+
+fn omap_get(m: OrderedMapObj, strs: StrTable, heap: Heap, key: Slot) -> Option<Slot> {
+    omap_get_bigints(m, strs, heap.bigints, key)
+}
+
+fn omap_has_bigints(m: OrderedMapObj, strs: StrTable, bigints: Vec<BigIntVal>, key: Slot) -> bool {
+    let h: u64 = omap_key_hash_bigints(strs, bigints, key)
+    omap_find_slot(m, strs, bigints, h, key) >= 0i64
+}
+
+fn omap_has(m: OrderedMapObj, strs: StrTable, heap: Heap, key: Slot) -> bool {
+    omap_has_bigints(m, strs, heap.bigints, key)
+}
+
+fn omap_delete_bigints(mut m: OrderedMapObj, strs: StrTable, bigints: Vec<BigIntVal>, key: Slot) -> bool {
+    let h: u64 = omap_key_hash_bigints(strs, bigints, key)
+    let found: i64 = omap_find_slot(m, strs, bigints, h, key)
+    if found < 0i64 {
+        return false
+    }
+    m.entries[found.to_u64()].alive = false
+    m.live_count -= 1u64
+    omap_maybe_compact(mut m)
+    true
+}
+
+fn omap_delete(mut m: OrderedMapObj, strs: StrTable, heap: Heap, key: Slot) -> bool {
+    omap_delete_bigints(mut m, strs, heap.bigints, key)
+}
+
+/// Compacts once the tombstones outnumber the live entries by more than `OMAP_DEAD_SLACK`, so a
+/// churning map cannot grow without bound.
+fn omap_maybe_compact(mut m: OrderedMapObj) {
+    let dead: u64 = m.entries.len() - m.live_count
+    if dead > m.live_count + OMAP_DEAD_SLACK {
+        omap_compact(mut m)
+    }
+}
+
+/// Rewrites `entries` without tombstones, preserving the order of the survivors, and rebuilds
+/// the bucket table at the same size.
+fn omap_compact(mut m: OrderedMapObj) {
+    let kept: Vec<MapEntry> = []
+    let i: u64 = 0
+    let n: u64 = m.entries.len()
+    while i < n {
+        let e: MapEntry = m.entries[i]
+        if e.alive {
+            kept.push(e)
+        }
+        i += 1u64
+    }
+    let cap: u64 = m.buckets.len()
+    m.entries = kept
+    omap_rehash(mut m, cap)
+}
+
+fn omap_clear(mut m: OrderedMapObj) {
+    m.entries.clear()
+    m.live_count = 0u64
+    m.buckets = Vec.filled(OMAP_INITIAL_BUCKETS, -1i32)
+    m.next_link.clear()
+}
+
+/// The number of live entries (a tombstone is not an entry).
+fn omap_size(m: OrderedMapObj) -> u64 {
+    m.live_count
+}
+
+// -- map/set operations on an object in the heap ------------------------------------------
+//
+// These take `mut heap` plus the object id, never `heap.maps[i]` beside `heap`: passing both the
+// map and the heap it lives in to one call would alias the mutable map argument with the heap
+// root. `heap.bigints` is a sibling field of `heap.maps`, so it can be lent beside that map for
+// BigInt key hashing and equality.
+
+fn omap_heap_set(mut heap: Heap, map_idx: u32, strs: StrTable, key: Slot, val: Slot) {
+    omap_set_bigints(mut heap.maps[map_idx.to_u64()], strs, heap.bigints, key, val)
+}
+
+fn omap_heap_get(heap: Heap, map_idx: u32, strs: StrTable, key: Slot) -> Option<Slot> {
+    omap_get_bigints(heap.maps[map_idx.to_u64()], strs, heap.bigints, key)
+}
+
+fn omap_heap_has(heap: Heap, map_idx: u32, strs: StrTable, key: Slot) -> bool {
+    omap_has_bigints(heap.maps[map_idx.to_u64()], strs, heap.bigints, key)
+}
+
+fn omap_heap_delete(mut heap: Heap, map_idx: u32, strs: StrTable, key: Slot) -> bool {
+    omap_delete_bigints(mut heap.maps[map_idx.to_u64()], strs, heap.bigints, key)
+}
+
+fn omap_heap_clear(mut heap: Heap, map_idx: u32) {
+    omap_clear(mut heap.maps[map_idx.to_u64()])
+}
+
+fn omap_heap_size(heap: Heap, map_idx: u32) -> u64 {
+    heap.maps[map_idx.to_u64()].live_count
+}

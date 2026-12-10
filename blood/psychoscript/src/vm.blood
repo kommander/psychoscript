@@ -1,0 +1,3916 @@
+namespace ps;
+
+// vm.blood: the PsychoScript virtual machine.
+//
+// The VM owns every piece of run state in one `Portable` value: the heap, the string table, the
+// collector and its meter, the limits and translation budgets, the built-in prototypes, the
+// program image, the value stack, the call frames, try regions, the cell arena, globals, the
+// microtask queue, coroutines (an async function or the program body suspended at an `await`),
+// console logs, host registrations and the pending-call list.
+//
+// Execution is one dispatch loop, `vm_exec_loop`, which reads `Inst { op, a, b }` from the running
+// prototype and agrees exactly with the operand and stack contract documented at the top of
+// `compiler.blood`. Hot numeric and local operations have inline fast paths; everything else is
+// one call into `vm_ops` (which owns ECMAScript coercion and property access), `promise.blood`,
+// `vm_iter.blood` or one of the six built-in modules, selected by native-id range.
+//
+// Exceptions are recorded (`has_exception` + `exception`) and unwound at one place, `vm_unwind`:
+// it cuts the value stack to the innermost handler's `sp`, pushes the thrown value and jumps to
+// the handler's `pc`, or pops the frame and keeps unwinding. An async frame boundary stops the
+// unwind and becomes a rejected promise (a resumed one is turned into a rejection by
+// `promise.blood`'s `prom_after_resume`).
+//
+// A suspended frame stores its handlers with `sp` relative to the frame base, because a saved
+// frame has no base until it is restored; `promise.blood` re-adds the base it lands at.
+//
+// Limits are charged on every back-edge, call and `FUEL_CHECK_INTERVAL` instructions: steps,
+// wall clock, slice clock, call depth and heap bytes. Exceeding one sets `has_fatal` with a
+// `Diagnostic`, which stops the loop with no catchable exception.
+
+// ---------------------------------------------------------------------------
+// Built-in prototypes: one object per `X.prototype`, owned by this VM
+// ---------------------------------------------------------------------------
+
+struct BuiltinProtos {
+    object_proto: u32
+    function_proto: u32
+    array_proto: u32
+    string_proto: u32
+    number_proto: u32
+    boolean_proto: u32
+    symbol_proto: u32
+    bigint_proto: u32
+    error_proto: u32
+    type_error_proto: u32
+    range_error_proto: u32
+    syntax_error_proto: u32
+    ref_error_proto: u32
+    eval_error_proto: u32
+    uri_error_proto: u32
+    agg_error_proto: u32
+    promise_proto: u32
+    map_proto: u32
+    set_proto: u32
+    weakmap_proto: u32
+    weakset_proto: u32
+    date_proto: u32
+    regexp_proto: u32
+    iter_proto: u32
+    iter_helper_proto: u32
+    gen_proto: u32
+    async_gen_proto: u32
+    array_buffer_proto: u32
+    data_view_proto: u32
+    typed_array_proto: u32
+    uint8_proto: u32
+    int8_proto: u32
+    uint8c_proto: u32
+    int16_proto: u32
+    uint16_proto: u32
+    int32_proto: u32
+    uint32_proto: u32
+    float16_proto: u32
+    float32_proto: u32
+    float64_proto: u32
+    bigint64_proto: u32
+    biguint64_proto: u32
+    buffer_proto: u32
+    text_encoder_proto: u32
+    text_decoder_proto: u32
+    url_proto: u32
+    search_params_proto: u32
+    headers_proto: u32
+}
+
+// ---------------------------------------------------------------------------
+// Frames, jobs, coroutines and host registrations
+// ---------------------------------------------------------------------------
+
+const FRAME_NORMAL: u8 = 0u8
+const FRAME_ASYNC: u8 = 1u8
+const FRAME_GENERATOR: u8 = 2u8
+
+struct Frame {
+    proto_id: u32
+    pc: u32
+    base: u32
+    upvals: Vec<u32>
+    hbase: u32
+    this_val: Slot
+    callee_val: Slot
+    argc: u32
+    args_obj: i32
+    kind: u8
+    aux_id: u32
+    is_ctor: bool
+    ctor_obj: Slot
+    is_base: bool
+}
+
+const JOB_REACTION: u8 = 0u8
+const JOB_THENABLE: u8 = 1u8
+
+struct Job {
+    kind: u8
+    reaction: Reaction
+    is_reject: bool
+    value: Slot
+    promise_id: u32
+    thenable: Slot
+    then_fn: Slot
+}
+
+struct Coroutine {
+    saved: SavedFrame
+    promise_id: i32
+    done: bool
+    is_program: bool
+}
+
+const HOST_FLAG_SYNC: u32 = 0u32
+const HOST_FLAG_ASYNC: u32 = 1u32
+const HOST_FLAG_DURABLE: u32 = 2u32
+const HOST_FLAG_IDEMPOTENT: u32 = 4u32
+const HOST_FLAG_CONSTRUCTIBLE: u32 = 8u32
+
+struct HostFnEntry {
+    name: str
+    arity: u32
+    flags: u32
+    cb_fn: u64
+    user_data: u64
+}
+
+struct HostNsEntry {
+    name: str
+    keys_cb: u64
+    resolve_cb: u64
+    call_cb: u64
+    user_data: u64
+}
+
+struct PendingHostCall {
+    call_id: u64
+    path: str
+    args_json: str
+    promise_id: u32
+    flags: u32
+    settled: bool
+}
+
+// ---------------------------------------------------------------------------
+// The VM
+// ---------------------------------------------------------------------------
+
+struct Vm {
+    heap: Heap
+    strs: StrTable
+    gc: GcState
+    meter: HeapMeter
+    limits: Limits
+    translate: TranslateCfg
+    console: ConsoleState
+    protos: BuiltinProtos
+    program: ProgramData
+    stack: Vec<Slot>
+    frames: Vec<Frame>
+    handlers: Vec<Handler>
+    cells: Vec<Slot>
+    globals: Map<u32, Slot>
+    templates_cache: Vec<Slot>
+    jobs: Vec<Job>
+    jobs_head: u64
+    coroutines: Vec<Coroutine>
+    logs: Vec<str>
+    log_bytes: u64
+    dropped_logs: u64
+    warnings: Vec<Diagnostic>
+    host_fns: Vec<HostFnEntry>
+    host_nss: Vec<HostNsEntry>
+    pending_calls: Vec<PendingHostCall>
+    next_call_id: u64
+    has_exception: bool
+    exception: Slot
+    exception_offset: u32
+    has_fatal: bool
+    fatal: Diagnostic
+    suspended: bool
+    resumable: bool
+    steps: u64
+    start_ns: u64
+    slice_start_ns: u64
+    rng_state: u64
+    program_done: bool
+    program_result: Slot
+    program_rejected: bool
+    metadata_json: str
+    native_depth: u32
+    session_exports: Slot
+}
+
+// ---------------------------------------------------------------------------
+// VM constants
+// ---------------------------------------------------------------------------
+
+/// Deepest JavaScript call stack the VM allows before a catchable `RangeError`.
+const VM_MAX_CALL_DEPTH: u64 = 10_000u64
+
+/// Deepest built-in re-entry (a native calling program code that calls a native again). A native
+/// callback costs real host stack frames, so this stays far below the host's own budget: the
+/// RangeError arrives while there is still room to unwind.
+const VM_MAX_NATIVE_DEPTH: u32 = 120u32
+
+/// Instructions between limit and collector checks.
+const FUEL_CHECK_INTERVAL: u64 = 4096u64
+
+/// Guard against a microtask queue that keeps replenishing itself forever.
+const VM_MAX_DRAIN_ROUNDS: u64 = 1_000_000u64
+
+/// "No promise" (an allocation that failed, or a coroutine without one).
+const VM_NO_PROMISE: u32 = 0xffff_ffffu32
+
+/// Own property holding a class's static field-initializer closure.
+const VM_STATIC_FIELDS_NAME: str = "!static_fields"
+
+/// Maximum frames a captured stack trace records.
+const VM_MAX_STACK_FRAMES: u64 = 32u64
+
+/// `SavedFrame.yield_pc` while a generator is suspended at a yield, so re-entering the yield
+/// instruction reads the `(value, kind)` request the resumer left on its operand stack.
+const VM_YIELD_MARK: u32 = 0x5949_454cu32
+
+/// Blank built-in prototype table, filled by `vm_init_builtins`.
+fn vm_builtin_protos_blank() -> BuiltinProtos {
+    BuiltinProtos {
+        object_proto: 0u32
+        function_proto: 0u32
+        array_proto: 0u32
+        string_proto: 0u32
+        number_proto: 0u32
+        boolean_proto: 0u32
+        symbol_proto: 0u32
+        bigint_proto: 0u32
+        error_proto: 0u32
+        type_error_proto: 0u32
+        range_error_proto: 0u32
+        syntax_error_proto: 0u32
+        ref_error_proto: 0u32
+        eval_error_proto: 0u32
+        uri_error_proto: 0u32
+        agg_error_proto: 0u32
+        promise_proto: 0u32
+        map_proto: 0u32
+        set_proto: 0u32
+        weakmap_proto: 0u32
+        weakset_proto: 0u32
+        date_proto: 0u32
+        regexp_proto: 0u32
+        iter_proto: 0u32
+        iter_helper_proto: 0u32
+        gen_proto: 0u32
+        async_gen_proto: 0u32
+        array_buffer_proto: 0u32
+        data_view_proto: 0u32
+        typed_array_proto: 0u32
+        uint8_proto: 0u32
+        int8_proto: 0u32
+        uint8c_proto: 0u32
+        int16_proto: 0u32
+        uint16_proto: 0u32
+        int32_proto: 0u32
+        uint32_proto: 0u32
+        float16_proto: 0u32
+        float32_proto: 0u32
+        float64_proto: 0u32
+        bigint64_proto: 0u32
+        biguint64_proto: 0u32
+        buffer_proto: 0u32
+        text_encoder_proto: 0u32
+        text_decoder_proto: 0u32
+        url_proto: 0u32
+        search_params_proto: 0u32
+        headers_proto: 0u32
+    }
+}
+
+/// A struct copy of a `Limits` budget (the type is affine, the fields are scalars).
+fn vm_limits_copy(lim: Limits) -> Limits {
+    Limits {
+        has_timeout_ms: lim.has_timeout_ms
+        timeout_ms: lim.timeout_ms
+        has_max_output_bytes: lim.has_max_output_bytes
+        max_output_bytes: lim.max_output_bytes
+        has_max_heap_bytes: lim.has_max_heap_bytes
+        max_heap_bytes: lim.max_heap_bytes
+        max_value_depth: lim.max_value_depth
+        max_source_bytes: lim.max_source_bytes
+        has_slice_ms: lim.has_slice_ms
+        slice_ms: lim.slice_ms
+        has_max_steps: lim.has_max_steps
+        max_steps: lim.max_steps
+    }
+}
+
+/// A fresh VM with no program loaded and no built-ins yet: `vm_init_builtins` fills the prototypes.
+fn vm_new(limits: Limits, translate: TranslateCfg) -> Vm needs { std.sys.Clock } {
+    let seed: u64 = vm_mono_ns()
+    let budget: Limits = vm_limits_copy(limits)
+    Vm {
+        heap: heap_new()
+        strs: str_table_new()
+        gc: gc_new()
+        meter: gc_meter_new(limits)
+        limits: budget
+        translate: translate
+        console: diag_console_new()
+        protos: vm_builtin_protos_blank()
+        program: bc_program_new("", "")
+        stack: []
+        frames: []
+        handlers: []
+        cells: []
+        globals: Map.new()
+        templates_cache: []
+        jobs: []
+        jobs_head: 0u64
+        coroutines: []
+        logs: []
+        log_bytes: 0u64
+        dropped_logs: 0u64
+        warnings: []
+        host_fns: []
+        host_nss: []
+        pending_calls: []
+        next_call_id: 1u64
+        has_exception: false
+        exception: SLOT_UNDEF
+        exception_offset: 0u32
+        has_fatal: false
+        fatal: diag_new(DIAG_EXECUTION_FAILURE, "")
+        suspended: false
+        resumable: false
+        steps: 0u64
+        start_ns: 0u64
+        slice_start_ns: 0u64
+        rng_state: seed
+        program_done: false
+        program_result: SLOT_UNDEF
+        program_rejected: false
+        metadata_json: ""
+        native_depth: 0u32
+        session_exports: SLOT_UNDEF
+    }
+}
+
+/// A blank ordinary object over `proto` (`-1` is a null prototype), marked as a built-in.
+fn vm_new_proto(mut vm: Vm, proto: i32) -> u32 {
+    let id: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto, 0u32)
+    vm.heap.objs[id.to_u64()].flags = vm.heap.objs[id.to_u64()].flags | OBJ_BUILTIN
+    id
+}
+
+/// Marks every live object allocated so far as a permanent built-in root.
+fn vm_seal_builtins(mut vm: Vm) {
+    let n: u64 = vm.heap.objs.len()
+    let i: u64 = 0u64
+    while i < n {
+        if vm.heap.objs[i].alive {
+            vm.heap.objs[i].flags = vm.heap.objs[i].flags | OBJ_BUILTIN
+        }
+        i += 1u64
+    }
+    vm.heap.builtin_watermark = n.to_u32()
+}
+
+/// Builds every base prototype, then lets the built-in modules attach methods and constructors:
+/// `Object.prototype` has a null prototype; `Function.prototype` and every other prototype hang off
+/// it. Error prototypes chain through `Error.prototype`, typed-array prototypes through
+/// `TypedArray.prototype`, and `Buffer.prototype` through `Uint8Array.prototype`.
+fn vm_init_builtins(mut vm: Vm) {
+    let null_proto: i32 = -1i32
+    let object_proto: u32 = vm_new_proto(mut vm, null_proto)
+    let obj_i: i32 = object_proto.to_i32()
+    let function_proto: u32 = vm_new_proto(mut vm, obj_i)
+    let array_proto: u32 = vm_new_proto(mut vm, obj_i)
+    let string_proto: u32 = vm_new_proto(mut vm, obj_i)
+    let number_proto: u32 = vm_new_proto(mut vm, obj_i)
+    let boolean_proto: u32 = vm_new_proto(mut vm, obj_i)
+    let symbol_proto: u32 = vm_new_proto(mut vm, obj_i)
+    let bigint_proto: u32 = vm_new_proto(mut vm, obj_i)
+    let error_proto: u32 = vm_new_proto(mut vm, obj_i)
+    let err_i: i32 = error_proto.to_i32()
+    let type_error_proto: u32 = vm_new_proto(mut vm, err_i)
+    let range_error_proto: u32 = vm_new_proto(mut vm, err_i)
+    let syntax_error_proto: u32 = vm_new_proto(mut vm, err_i)
+    let ref_error_proto: u32 = vm_new_proto(mut vm, err_i)
+    let eval_error_proto: u32 = vm_new_proto(mut vm, err_i)
+    let uri_error_proto: u32 = vm_new_proto(mut vm, err_i)
+    let agg_error_proto: u32 = vm_new_proto(mut vm, err_i)
+    let promise_proto: u32 = vm_new_proto(mut vm, obj_i)
+    let map_proto: u32 = vm_new_proto(mut vm, obj_i)
+    let set_proto: u32 = vm_new_proto(mut vm, obj_i)
+    let weakmap_proto: u32 = vm_new_proto(mut vm, obj_i)
+    let weakset_proto: u32 = vm_new_proto(mut vm, obj_i)
+    let date_proto: u32 = vm_new_proto(mut vm, obj_i)
+    let regexp_proto: u32 = vm_new_proto(mut vm, obj_i)
+    let iter_proto: u32 = vm_new_proto(mut vm, obj_i)
+    let iter_i: i32 = iter_proto.to_i32()
+    let iter_helper_proto: u32 = vm_new_proto(mut vm, iter_i)
+    let gen_proto: u32 = vm_new_proto(mut vm, iter_i)
+    let async_gen_proto: u32 = vm_new_proto(mut vm, obj_i)
+    let array_buffer_proto: u32 = vm_new_proto(mut vm, obj_i)
+    let data_view_proto: u32 = vm_new_proto(mut vm, obj_i)
+    let typed_array_proto: u32 = vm_new_proto(mut vm, obj_i)
+    let ta_i: i32 = typed_array_proto.to_i32()
+    let uint8_proto: u32 = vm_new_proto(mut vm, ta_i)
+    let int8_proto: u32 = vm_new_proto(mut vm, ta_i)
+    let uint8c_proto: u32 = vm_new_proto(mut vm, ta_i)
+    let int16_proto: u32 = vm_new_proto(mut vm, ta_i)
+    let uint16_proto: u32 = vm_new_proto(mut vm, ta_i)
+    let int32_proto: u32 = vm_new_proto(mut vm, ta_i)
+    let uint32_proto: u32 = vm_new_proto(mut vm, ta_i)
+    let float16_proto: u32 = vm_new_proto(mut vm, ta_i)
+    let float32_proto: u32 = vm_new_proto(mut vm, ta_i)
+    let float64_proto: u32 = vm_new_proto(mut vm, ta_i)
+    let bigint64_proto: u32 = vm_new_proto(mut vm, ta_i)
+    let biguint64_proto: u32 = vm_new_proto(mut vm, ta_i)
+    let u8_i: i32 = uint8_proto.to_i32()
+    let buffer_proto: u32 = vm_new_proto(mut vm, u8_i)
+    let text_encoder_proto: u32 = vm_new_proto(mut vm, obj_i)
+    let text_decoder_proto: u32 = vm_new_proto(mut vm, obj_i)
+    let url_proto: u32 = vm_new_proto(mut vm, obj_i)
+    let search_params_proto: u32 = vm_new_proto(mut vm, obj_i)
+    let headers_proto: u32 = vm_new_proto(mut vm, obj_i)
+    vm.protos = BuiltinProtos {
+        object_proto: object_proto
+        function_proto: function_proto
+        array_proto: array_proto
+        string_proto: string_proto
+        number_proto: number_proto
+        boolean_proto: boolean_proto
+        symbol_proto: symbol_proto
+        bigint_proto: bigint_proto
+        error_proto: error_proto
+        type_error_proto: type_error_proto
+        range_error_proto: range_error_proto
+        syntax_error_proto: syntax_error_proto
+        ref_error_proto: ref_error_proto
+        eval_error_proto: eval_error_proto
+        uri_error_proto: uri_error_proto
+        agg_error_proto: agg_error_proto
+        promise_proto: promise_proto
+        map_proto: map_proto
+        set_proto: set_proto
+        weakmap_proto: weakmap_proto
+        weakset_proto: weakset_proto
+        date_proto: date_proto
+        regexp_proto: regexp_proto
+        iter_proto: iter_proto
+        iter_helper_proto: iter_helper_proto
+        gen_proto: gen_proto
+        async_gen_proto: async_gen_proto
+        array_buffer_proto: array_buffer_proto
+        data_view_proto: data_view_proto
+        typed_array_proto: typed_array_proto
+        uint8_proto: uint8_proto
+        int8_proto: int8_proto
+        uint8c_proto: uint8c_proto
+        int16_proto: int16_proto
+        uint16_proto: uint16_proto
+        int32_proto: int32_proto
+        uint32_proto: uint32_proto
+        float16_proto: float16_proto
+        float32_proto: float32_proto
+        float64_proto: float64_proto
+        bigint64_proto: bigint64_proto
+        biguint64_proto: biguint64_proto
+        buffer_proto: buffer_proto
+        text_encoder_proto: text_encoder_proto
+        text_decoder_proto: text_decoder_proto
+        url_proto: url_proto
+        search_params_proto: search_params_proto
+        headers_proto: headers_proto
+    }
+    bi_core_setup(mut vm)
+    bi_arr_setup(mut vm)
+    bi_str_setup(mut vm)
+    bi_col_setup(mut vm)
+    bi_typed_setup(mut vm)
+    bi_re_web_setup(mut vm)
+    iter_setup(mut vm)
+    prom_setup(mut vm)
+    vm_seal_builtins(mut vm)
+}
+
+/// Installs a program image and resets all run state (globals survive: hosts register them once).
+fn vm_load_program(mut vm: Vm, move prog: ProgramData) {
+    vm.program = prog
+    vm.stack.clear()
+    vm.frames.clear()
+    vm.handlers.clear()
+    vm.cells.clear()
+    vm.jobs.clear()
+    vm.jobs_head = 0u64
+    vm.coroutines.clear()
+    vm.templates_cache.clear()
+    let n: u64 = vm.program.templates.len()
+    let i: u64 = 0u64
+    while i < n {
+        vm.templates_cache.push(SLOT_UNINIT)
+        i += 1u64
+    }
+    vm.has_exception = false
+    vm.exception = SLOT_UNDEF
+    vm.exception_offset = 0u32
+    vm.has_fatal = false
+    vm.fatal = diag_new(DIAG_EXECUTION_FAILURE, "")
+    vm.suspended = false
+    vm.steps = 0u64
+    vm.program_done = false
+    vm.program_result = SLOT_UNDEF
+    vm.program_rejected = false
+    vm.start_ns = 0u64
+    vm.slice_start_ns = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Small stack and frame helpers
+// ---------------------------------------------------------------------------
+
+fn vm_push(mut vm: Vm, s: Slot) {
+    vm.stack.push(s)
+}
+
+fn vm_pop(mut vm: Vm) -> Slot {
+    let n: u64 = vm.stack.len()
+    if n == 0u64 {
+        return SLOT_UNDEF
+    }
+    let v: Slot = vm.stack[n - 1u64]
+    vm.stack.truncate(n - 1u64)
+    v
+}
+
+fn vm_peek(vm: Vm) -> Slot {
+    let n: u64 = vm.stack.len()
+    if n == 0u64 {
+        return SLOT_UNDEF
+    }
+    vm.stack[n - 1u64]
+}
+
+/// Pops `argc` argument slots in source order.
+fn vm_take_args(mut vm: Vm, argc: u64) -> Vec<Slot> {
+    let out: Vec<Slot> = []
+    let n: u64 = vm.stack.len()
+    if argc > n {
+        return out
+    }
+    let start: u64 = n - argc
+    let i: u64 = start
+    while i < n {
+        out.push(vm.stack[i])
+        i += 1u64
+    }
+    vm.stack.truncate(start)
+    out
+}
+
+/// Pops one array-or-arguments slot and copies its elements out as call arguments.
+fn vm_take_args_array(mut vm: Vm) -> Vec<Slot> {
+    let out: Vec<Slot> = []
+    let arr: Slot = vm_pop(mut vm)
+    if !val_is_obj(arr) {
+        return out
+    }
+    let id: u32 = val_as_id(arr)
+    if !vm_obj_alive(vm, id) {
+        return out
+    }
+    let kind: u8 = vm.heap.objs[id.to_u64()].kind
+    if kind != KIND_ARRAY && kind != KIND_ARGUMENTS {
+        return out
+    }
+    let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    let n: u64 = vm.heap.arrays[payload].len()
+    let i: u64 = 0u64
+    while i < n {
+        out.push(vm.heap.arrays[payload][i])
+        i += 1u64
+    }
+    out
+}
+
+fn vm_local(vm: Vm, a: u32) -> Slot {
+    if vm.frames.len() == 0u64 {
+        return SLOT_UNDEF
+    }
+    let fi: u64 = vm.frames.len() - 1u64
+    let base: u64 = vm.frames[fi].base.to_u64()
+    let at: u64 = base + a.to_u64()
+    if at >= vm.stack.len() {
+        return SLOT_UNDEF
+    }
+    vm.stack[at]
+}
+
+fn vm_set_local(mut vm: Vm, a: u32, v: Slot) {
+    if vm.frames.len() == 0u64 {
+        return
+    }
+    let fi: u64 = vm.frames.len() - 1u64
+    let base: u64 = vm.frames[fi].base.to_u64()
+    let at: u64 = base + a.to_u64()
+    if at < vm.stack.len() {
+        vm.stack[at] = v
+    }
+}
+
+/// Whether `id` names a live heap object.
+fn vm_obj_alive(vm: Vm, id: u32) -> bool {
+    let at: u64 = id.to_u64()
+    if at >= vm.heap.objs.len() {
+        return false
+    }
+    vm.heap.objs[at].alive
+}
+
+fn vm_obj_kind(vm: Vm, id: u32) -> u8 {
+    let at: u64 = id.to_u64()
+    if at >= vm.heap.objs.len() {
+        return 255u8
+    }
+    if !vm.heap.objs[at].alive {
+        return 255u8
+    }
+    vm.heap.objs[at].kind
+}
+
+/// A non-negative integral index for a property key, or `.None` for anything ECMAScript would not
+/// treat as an array index.
+/// The cell id a local slot holds. `OP_NEW_CELL` stores it with `val_u32`, a small number, so
+/// every reader decodes it as one (a NaN-boxed tag would not round-trip through a snapshot).
+fn vm_cell_id(s: Slot) -> u32 {
+    if !val_is_num(s) {
+        return 0u32
+    }
+    val_as_num(s).to_u32()
+}
+
+fn vm_index_from_f64(x: f64) -> Option<u64> {
+    if x < 0.0f64 {
+        return .None
+    }
+    if x >= 4294967296.0f64 {
+        return .None
+    }
+    let i: u64 = x.to_u64()
+    if i.to_f64() != x {
+        return .None
+    }
+    .Some(i)
+}
+
+/// A fresh array over `array_proto` holding `args[from..]`.
+fn vm_args_array(mut vm: Vm, args: Vec<Slot>, from: u64) -> Slot {
+    let proto: i32 = vm.protos.array_proto.to_i32()
+    let id: u32 = heap_alloc_array(mut vm.heap, proto)
+    let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    let n: u64 = args.len()
+    let i: u64 = from
+    while i < n {
+        vm.heap.arrays[payload].push(args[i])
+        i += 1u64
+    }
+    val_obj(id)
+}
+
+/// A fresh `arguments` object holding every passed argument; returns its object id.
+fn vm_make_arguments(mut vm: Vm, args: Vec<Slot>) -> i32 {
+    let proto: i32 = vm.protos.object_proto.to_i32()
+    let id: u32 = heap_alloc_arguments(mut vm.heap, proto)
+    let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    let n: u64 = args.len()
+    let i: u64 = 0u64
+    while i < n {
+        vm.heap.arrays[payload].push(args[i])
+        i += 1u64
+    }
+    id.to_i32()
+}
+
+/// A frame's local slots: parameters, the rest array, then `undefined` up to `nlocals`.
+fn vm_prepare_locals(mut vm: Vm, proto_id: u32, args: Vec<Slot>) -> Vec<Slot> {
+    let at: u64 = proto_id.to_u64()
+    let nlocals: u64 = vm.program.protos[at].nlocals.to_u64()
+    let nparams: u64 = vm.program.protos[at].nparams.to_u64()
+    let rest_slot: i32 = vm.program.protos[at].rest_slot
+    let locals: Vec<Slot> = []
+    let i: u64 = 0u64
+    while i < nlocals {
+        locals.push(SLOT_UNDEF)
+        i += 1u64
+    }
+    let argc: u64 = args.len()
+    i = 0u64
+    while i < nparams && i < argc {
+        locals[i] = args[i]
+        i += 1u64
+    }
+    if rest_slot >= 0i32 {
+        let rs: u64 = rest_slot.to_u32().to_u64()
+        if rs < nlocals {
+            locals[rs] = vm_args_array(mut vm, args, nparams)
+        }
+    }
+    locals
+}
+// ---------------------------------------------------------------------------
+// Errors and stack traces
+// ---------------------------------------------------------------------------
+
+/// The prototype an error named `kind_name` is created over.
+fn vm_error_proto_for(vm: Vm, kind_name: str) -> i32 {
+    if kind_name.eq("TypeError") { return vm.protos.type_error_proto.to_i32() }
+    if kind_name.eq("RangeError") { return vm.protos.range_error_proto.to_i32() }
+    if kind_name.eq("SyntaxError") { return vm.protos.syntax_error_proto.to_i32() }
+    if kind_name.eq("ReferenceError") { return vm.protos.ref_error_proto.to_i32() }
+    if kind_name.eq("EvalError") { return vm.protos.eval_error_proto.to_i32() }
+    if kind_name.eq("URIError") { return vm.protos.uri_error_proto.to_i32() }
+    if kind_name.eq("AggregateError") { return vm.protos.agg_error_proto.to_i32() }
+    vm.protos.error_proto.to_i32()
+}
+
+/// The program byte offset of the instruction that is running, or `0` outside a frame.
+fn vm_current_offset(vm: Vm) -> u32 {
+    let n: u64 = vm.frames.len()
+    if n == 0u64 {
+        return 0u32
+    }
+    let fi: u64 = n - 1u64
+    let pid: u32 = vm.frames[fi].proto_id
+    if pid.to_u64() >= vm.program.protos.len() {
+        return 0u32
+    }
+    let count: u64 = vm.program.protos[pid.to_u64()].pos.len()
+    if count == 0u64 {
+        return 0u32
+    }
+    let pc: u64 = vm.frames[fi].pc.to_u64()
+    let at: u64 = if pc > 0u64 { pc - 1u64 } else { 0u64 }
+    if at >= count {
+        return 0u32
+    }
+    vm.program.protos[pid.to_u64()].pos[at]
+}
+
+/// Records `kind_name: msg` on `err_id` and snapshots the current call stack into it.
+fn vm_capture_stack(mut vm: Vm, err_id: u32) {
+    if !vm_obj_alive(vm, err_id) {
+        return
+    }
+    let kind: u8 = vm.heap.objs[err_id.to_u64()].kind
+    if kind != KIND_ERROR {
+        return
+    }
+    let off: u32 = vm_current_offset(vm)
+    let payload: u64 = vm.heap.objs[err_id.to_u64()].payload.to_u64()
+    vm.heap.errors[payload].offset = off
+    vm.heap.errors[payload].has_offset = true
+    let kind_name: str = str_get_utf8(vm.strs, vm.heap.errors[payload].kind_name)
+    let message: str = str_get_utf8(vm.strs, vm.heap.errors[payload].message)
+    let text: str = ""
+    text.push(kind_name)
+    if message.len > 0u64 {
+        text.push(": ")
+        text.push(message)
+    }
+    let fi: u64 = vm.frames.len()
+    let shown: u64 = 0u64
+    while fi > 0u64 && shown < VM_MAX_STACK_FRAMES {
+        fi -= 1u64
+        let pid: u32 = vm.frames[fi].proto_id
+        if pid.to_u64() >= vm.program.protos.len() {
+            shown += 1u64
+            continue
+        }
+        let count: u64 = vm.program.protos[pid.to_u64()].pos.len()
+        let pc: u64 = vm.frames[fi].pc.to_u64()
+        let at: u64 = if pc > 0u64 { pc - 1u64 } else { 0u64 }
+        let pos: u32 = if at < count { vm.program.protos[pid.to_u64()].pos[at] } else { 0u32 }
+        let (line, col) = diag_line_col(vm.program.source, pos)
+        let name_id: u32 = vm.program.protos[pid.to_u64()].name
+        let fname: str = str_get_utf8(vm.strs, name_id)
+        if fname.len == 0u64 {
+            fname = "<anonymous>"
+        }
+        text.push("\n    at $fname (${vm.program.module_name}:${line}:${col})")
+        shown += 1u64
+    }
+    vm.heap.errors[payload].stack_str = str_intern(mut vm.strs, text)
+}
+
+/// Builds an error object of `kind_name` with `msg`.
+fn vm_make_error(mut vm: Vm, kind_name: str, msg: str) -> Slot {
+    let kind_id: u32 = str_intern(mut vm.strs, kind_name)
+    let msg_id: u32 = str_intern(mut vm.strs, msg)
+    let proto: i32 = vm_error_proto_for(vm, kind_name)
+    let id: u32 = heap_alloc_error(mut vm.heap, proto, kind_id, msg_id)
+    obj_define_prop(mut vm.heap, id, ATOM_MESSAGE, false, val_str(msg_id), PROP_WRIT | PROP_FIXED)
+    vm_capture_stack(mut vm, id)
+    val_obj(id)
+}
+
+/// Throws `err`. The first throw wins: a second one while unwinding is dropped.
+fn vm_throw(mut vm: Vm, err: Slot) {
+    if vm.has_fatal {
+        return
+    }
+    if !vm.has_exception {
+        vm.has_exception = true
+        vm.exception = err
+        vm.exception_offset = vm_current_offset(vm)
+    }
+}
+
+fn vm_throw_err(mut vm: Vm, kind_name: str, msg: str) {
+    let err: Slot = vm_make_error(mut vm, kind_name, msg)
+    vm_throw(mut vm, err)
+}
+
+fn vm_throw_type(mut vm: Vm, msg: str) {
+    vm_throw_err(mut vm, "TypeError", msg)
+}
+
+fn vm_throw_range(mut vm: Vm, msg: str) {
+    vm_throw_err(mut vm, "RangeError", msg)
+}
+
+fn vm_throw_ref(mut vm: Vm, msg: str) {
+    vm_throw_err(mut vm, "ReferenceError", msg)
+}
+
+fn vm_throw_syntax(mut vm: Vm, msg: str) {
+    vm_throw_err(mut vm, "SyntaxError", msg)
+}
+
+fn vm_throw_uri(mut vm: Vm, msg: str) {
+    vm_throw_err(mut vm, "URIError", msg)
+}
+
+/// Throws "<what> is not a function" for the value that was called.
+fn vm_throw_not_fn(mut vm: Vm, callee: Slot) {
+    let what: str = "value"
+    if val_is_undef(callee) {
+        what = "undefined"
+    } else if val_is_null(callee) {
+        what = "null"
+    } else if val_is_num(callee) {
+        what = "number"
+    } else if val_is_str(callee) {
+        what = "string"
+    } else if val_is_bool(callee) {
+        what = "boolean"
+    }
+    vm_throw_type(mut vm, "$what is not a function")
+}
+
+// ---------------------------------------------------------------------------
+// Frames: push, pop, return, unwind
+// ---------------------------------------------------------------------------
+
+/// Pushes a call frame for closure `callee`; `false` when the call depth or callee is invalid.
+fn vm_push_closure_frame(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>, kind: u8, aux: u32, is_ctor: bool, ctor_obj: Slot) -> bool {
+    if vm.frames.len() > VM_MAX_CALL_DEPTH {
+        vm_throw_range(mut vm, "Maximum call stack size exceeded")
+        return false
+    }
+    let id: u32 = val_as_id(callee)
+    if !val_is_obj(callee) || !vm_obj_alive(vm, id) {
+        vm_throw_not_fn(mut vm, callee)
+        return false
+    }
+    let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    let proto_id: u32 = vm.heap.closures[payload].proto_id
+    if proto_id.to_u64() >= vm.program.protos.len() {
+        vm_throw_type(mut vm, "Invalid function prototype")
+        return false
+    }
+    let locals: Vec<Slot> = vm_prepare_locals(mut vm, proto_id, args)
+    let base: u64 = vm.stack.len()
+    let nl: u64 = locals.len()
+    let i: u64 = 0u64
+    while i < nl {
+        vm.stack.push(locals[i])
+        i += 1u64
+    }
+    let this_final: Slot = this_val
+    if vm.program.protos[proto_id.to_u64()].is_arrow {
+        this_final = vm.heap.closures[payload].bound_this
+    }
+    let args_obj: i32 = -1i32
+    if vm.program.protos[proto_id.to_u64()].has_arguments {
+        args_obj = vm_make_arguments(mut vm, args)
+    }
+    let uvals: Vec<u32> = vm.heap.closures[payload].upvals.clone()
+    let argc: u32 = args.len().to_u32()
+    let hbase: u32 = vm.handlers.len().to_u32()
+    vm.frames.push(Frame {
+        proto_id: proto_id
+        pc: 0u32
+        base: base.to_u32()
+        upvals: uvals
+        hbase: hbase
+        this_val: this_final
+        callee_val: callee
+        argc: argc
+        args_obj: args_obj
+        kind: kind
+        aux_id: aux
+        is_ctor: is_ctor
+        ctor_obj: ctor_obj
+        is_base: false
+    })
+    true
+}
+
+/// Pops the top frame, dropping its try regions and stack slots.
+fn vm_pop_frame(mut vm: Vm) {
+    let n: u64 = vm.frames.len()
+    if n == 0u64 {
+        return
+    }
+    let fi: u64 = n - 1u64
+    let hbase: u64 = vm.frames[fi].hbase.to_u64()
+    if vm.handlers.len() > hbase {
+        vm.handlers.truncate(hbase)
+    }
+    let base: u64 = vm.frames[fi].base.to_u64()
+    if vm.stack.len() > base {
+        vm.stack.truncate(base)
+    }
+    vm.frames.truncate(fi)
+}
+
+/// Marks generator object `gen_id` completed and drops its saved frame.
+fn vm_finish_generator(mut vm: Vm, gen_id: u32) {
+    if !vm_obj_alive(vm, gen_id) {
+        return
+    }
+    let kind: u8 = vm.heap.objs[gen_id.to_u64()].kind
+    if kind != KIND_GENERATOR && kind != KIND_ASYNC_GENERATOR {
+        return
+    }
+    let payload: u64 = vm.heap.objs[gen_id.to_u64()].payload.to_u64()
+    vm.heap.generators[payload].state = GEN_COMPLETED
+    vm.heap.generators[payload].saved = heap_saved_frame_blank()
+    vm.heap.generators[payload].delegate_iter = SLOT_UNDEF
+}
+
+/// Returns `value` from the running frame: async frames settle their promise, a generator frame
+/// records completion, the program body records its result, and a normal frame hands the value back.
+fn vm_do_return(mut vm: Vm, value: Slot) needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    let n: u64 = vm.frames.len()
+    if n == 0u64 {
+        return
+    }
+    let fi: u64 = n - 1u64
+    let kind: u8 = vm.frames[fi].kind
+    let is_base: bool = vm.frames[fi].is_base
+    let aux: u32 = vm.frames[fi].aux_id
+    if kind == FRAME_GENERATOR {
+        vm_finish_generator(mut vm, aux)
+        vm.program_result = value
+        vm_pop_frame(mut vm)
+        return
+    }
+    if is_base {
+        vm.program_done = true
+        vm.program_result = value
+        if vm.coroutines.len() > 0u64 {
+            vm.coroutines[0u64].done = true
+            let pid: i32 = vm.coroutines[0u64].promise_id
+            if pid >= 0i32 {
+                prom_fulfill(mut vm, pid.to_u32(), value)
+            }
+        }
+        vm_pop_frame(mut vm)
+        return
+    }
+    if kind == FRAME_ASYNC {
+        let pid: i32 = -1i32
+        if aux.to_u64() < vm.coroutines.len() {
+            pid = vm.coroutines[aux.to_u64()].promise_id
+        }
+        vm_pop_frame(mut vm)
+        if pid >= 0i32 {
+            prom_resolve(mut vm, pid.to_u32(), value)
+        }
+        return
+    }
+    vm_pop_frame(mut vm)
+    vm.stack.push(value)
+}
+
+/// Routes a pending exception to the innermost catch/finally, or out of an async frame, or off the
+/// bottom of the stack. Runs until no exception is pending, a handler takes it, or an async frame
+/// owns it (the caller then turns it into a rejection).
+fn vm_unwind(mut vm: Vm) {
+    vm_unwind_to(mut vm, 0u64)
+}
+
+/// `vm_unwind` that never pops frame `floor`, which the dispatch loop that owns it is still
+/// running: an exception that escapes a native-driven inner loop leaves the outer loop to unwind
+/// its own frames, so a handler in an outer frame still receives the reason on its stack.
+fn vm_unwind_to(mut vm: Vm, floor: u64) {
+    while vm.has_exception {
+        let n: u64 = vm.frames.len()
+        if n == 0u64 {
+            return
+        }
+        let fi: u64 = n - 1u64
+        let hbase: u64 = vm.frames[fi].hbase.to_u64()
+        if vm.handlers.len() > hbase {
+            let hi: u64 = vm.handlers.len() - 1u64
+            let h: Handler = vm.handlers[hi]
+            vm.handlers.truncate(hi)
+            let sp: u64 = h.sp.to_u64()
+            if vm.stack.len() > sp {
+                vm.stack.truncate(sp)
+            }
+            let exc: Slot = vm.exception
+            vm.stack.push(exc)
+            vm.frames[fi].pc = h.pc
+            vm.has_exception = false
+            return
+        }
+        let kind: u8 = vm.frames[fi].kind
+        let aux: u32 = vm.frames[fi].aux_id
+        if kind == FRAME_GENERATOR {
+            vm_finish_generator(mut vm, aux)
+        }
+        if kind == FRAME_ASYNC {
+            // An uncaught throw that leaves the program body ends the run: keep the reason where
+            // `rt_finish_vm` reads it instead of reporting a reasonless rejection.
+            let program_owner: bool = vm.frames[fi].is_base
+            if aux.to_u64() < vm.coroutines.len() && vm.coroutines[aux.to_u64()].is_program {
+                program_owner = true
+            }
+            if program_owner {
+                vm.program_rejected = true
+                vm.program_result = vm.exception
+                vm.program_done = true
+            }
+            vm_pop_frame(mut vm)
+            return
+        }
+        if fi <= floor {
+            return
+        }
+        vm_pop_frame(mut vm)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Calls and construction
+// ---------------------------------------------------------------------------
+
+/// Runs a normal (non-async, non-generator) closure to its return; `.None` on an exception.
+fn vm_invoke_closure(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>, is_ctor: bool, ctor_obj: Slot) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    let mark: u64 = vm.stack.len()
+    if !vm_push_closure_frame(mut vm, callee, this_val, args, FRAME_NORMAL, 0u32, is_ctor, ctor_obj) {
+        return .None
+    }
+    vm_resume_loop(mut vm)
+    if vm.has_exception || vm.has_fatal {
+        return .None
+    }
+    if vm.stack.len() <= mark {
+        return .Some(SLOT_UNDEF)
+    }
+    let v: Slot = vm.stack[mark]
+    vm.stack.truncate(mark)
+    .Some(v)
+}
+
+/// An async closure's call: a fresh promise, a coroutine holding the suspended frame, and a first
+/// synchronous run up to the first `await`. Always returns the promise. The first run is a host
+/// call, so it counts against the native re-entry budget.
+fn vm_call_async(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if vm.native_depth >= VM_MAX_NATIVE_DEPTH {
+        vm_throw_range(mut vm, "Maximum call stack size exceeded")
+        return .None
+    }
+    vm.native_depth += 1u32
+    let out: Option<Slot> = vm_call_async_inner(mut vm, callee, this_val, args)
+    vm.native_depth -= 1u32
+    out
+}
+
+/// The body of `vm_call_async`, run with its native re-entry charged.
+fn vm_call_async_inner(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    let pid: u32 = prom_new(mut vm)
+    if pid == VM_NO_PROMISE {
+        return .None
+    }
+    let coro: u32 = vm.coroutines.len().to_u32()
+    vm.coroutines.push(Coroutine {
+        saved: heap_saved_frame_blank()
+        promise_id: pid.to_i32()
+        done: false
+        is_program: false
+    })
+    let mark: u64 = vm.stack.len()
+    if !vm_push_closure_frame(mut vm, callee, this_val, args, FRAME_ASYNC, coro, false, SLOT_UNDEF) {
+        vm.coroutines[coro.to_u64()].done = true
+        return .None
+    }
+    vm_resume_loop(mut vm)
+    if vm.stack.len() > mark {
+        vm.stack.truncate(mark)
+    }
+    if vm.has_exception {
+        let reason: Slot = vm.exception
+        vm.has_exception = false
+        prom_reject(mut vm, pid, reason)
+    }
+    .Some(val_obj(pid))
+}
+
+/// Calls `callee` with `this_val` and `args`.
+fn vm_call(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if vm.has_exception || vm.has_fatal {
+        return .None
+    }
+    if !val_is_obj(callee) {
+        vm_throw_not_fn(mut vm, callee)
+        return .None
+    }
+    let id: u32 = val_as_id(callee)
+    if !vm_obj_alive(vm, id) {
+        vm_throw_not_fn(mut vm, callee)
+        return .None
+    }
+    let kind: u8 = vm.heap.objs[id.to_u64()].kind
+    if kind == KIND_CLOSURE {
+        let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+        let proto_id: u32 = vm.heap.closures[payload].proto_id
+        if proto_id.to_u64() >= vm.program.protos.len() {
+            vm_throw_type(mut vm, "Invalid function prototype")
+            return .None
+        }
+        if vm.program.protos[proto_id.to_u64()].class_kind != CLASS_NONE {
+            vm_throw_type(mut vm, "Class constructor cannot be invoked without 'new'")
+            return .None
+        }
+        if vm.program.protos[proto_id.to_u64()].is_generator {
+            return .Some(vm_gen_new(mut vm, callee, this_val, args))
+        }
+        if vm.program.protos[proto_id.to_u64()].is_async {
+            return vm_call_async(mut vm, callee, this_val, args)
+        }
+        return vm_invoke_closure(mut vm, callee, this_val, args, false, SLOT_UNDEF)
+    }
+    if kind == KIND_NATIVE {
+        let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+        let native_id: u32 = vm.heap.natives[payload].native_id
+        let data: i64 = vm.heap.natives[payload].data
+        let is_ctor: bool = vm.heap.natives[payload].is_ctor
+        let is_host: bool = vm.heap.natives[payload].is_host
+        let host_idx: u32 = vm.heap.natives[payload].host_fn_idx
+        let _ = is_ctor
+        if is_host {
+            if vm.native_depth >= VM_MAX_NATIVE_DEPTH {
+                vm_throw_range(mut vm, "Maximum call stack size exceeded")
+                return .None
+            }
+            vm.native_depth += 1u32
+            let out: Slot = host_invoke_fn(mut vm, host_idx, args)
+            vm.native_depth -= 1u32
+            if vm.has_exception || vm.has_fatal {
+                return .None
+            }
+            return .Some(out)
+        }
+        if vm.native_depth >= VM_MAX_NATIVE_DEPTH {
+            vm_throw_range(mut vm, "Maximum call stack size exceeded")
+            return .None
+        }
+        vm.native_depth += 1u32
+        let out: Slot = vm_dispatch_native(mut vm, native_id, data, this_val, args, false)
+        vm.native_depth -= 1u32
+        if vm.has_exception || vm.has_fatal {
+            return .None
+        }
+        return .Some(out)
+    }
+    if kind == KIND_BOUND {
+        let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+        let target: Slot = vm.heap.bounds[payload].target
+        let this_arg: Slot = vm.heap.bounds[payload].this_arg
+        let merged: Vec<Slot> = []
+        let bn: u64 = vm.heap.bounds[payload].args.len()
+        let i: u64 = 0u64
+        while i < bn {
+            merged.push(vm.heap.bounds[payload].args[i])
+            i += 1u64
+        }
+        let an: u64 = args.len()
+        i = 0u64
+        while i < an {
+            merged.push(args[i])
+            i += 1u64
+        }
+        return vm_call(mut vm, target, this_arg, merged)
+    }
+    vm_throw_not_fn(mut vm, callee)
+    .None
+}
+
+/// A fresh ordinary object whose prototype is `ctor`'s own `prototype` when that is an object.
+fn vm_new_instance(mut vm: Vm, ctor: Slot) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    let pt: i32 = vm.protos.object_proto.to_i32()
+    if val_is_obj(ctor) {
+        let got: Option<Slot> = ops_get_prop(mut vm, ctor, ATOM_PROTOTYPE, false)
+        if got is .Some(candidate) {
+            if val_is_obj(candidate) {
+                pt = val_as_id(candidate).to_i32()
+            } else if val_is_undef(candidate) {
+                // A plain function's `prototype` object exists from its creation in ECMAScript;
+                // this VM makes it on the first `new`, so the instance chains through it and
+                // `instanceof` answers the same way.
+                let made: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
+                obj_define_prop(mut vm.heap, made, ATOM_CONSTRUCTOR, false, ctor, PROP_WRIT | PROP_FIXED)
+                obj_define_prop(mut vm.heap, val_as_id(ctor), ATOM_PROTOTYPE, false, val_obj(made), PROP_WRIT)
+                pt = made.to_i32()
+            }
+        }
+    }
+    if vm.has_exception {
+        return SLOT_UNDEF
+    }
+    let id: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, pt, 0u32)
+    val_obj(id)
+}
+
+/// `new ctor(...args)`: runs the constructor with a fresh instance as `this` (a derived class
+/// constructor starts with `this` uninitialised and binds it at `super()`).
+fn vm_construct(mut vm: Vm, ctor: Slot, args: Vec<Slot>) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if vm.has_exception || vm.has_fatal {
+        return .None
+    }
+    if !val_is_obj(ctor) {
+        vm_throw_type(mut vm, "value is not a constructor")
+        return .None
+    }
+    let id: u32 = val_as_id(ctor)
+    if !vm_obj_alive(vm, id) {
+        vm_throw_type(mut vm, "value is not a constructor")
+        return .None
+    }
+    let kind: u8 = vm.heap.objs[id.to_u64()].kind
+    if kind == KIND_BOUND {
+        let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+        let target: Slot = vm.heap.bounds[payload].target
+        let merged: Vec<Slot> = []
+        let bn: u64 = vm.heap.bounds[payload].args.len()
+        let i: u64 = 0u64
+        while i < bn {
+            merged.push(vm.heap.bounds[payload].args[i])
+            i += 1u64
+        }
+        let an: u64 = args.len()
+        i = 0u64
+        while i < an {
+            merged.push(args[i])
+            i += 1u64
+        }
+        return vm_construct(mut vm, target, merged)
+    }
+    if kind == KIND_NATIVE {
+        let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+        let native_id: u32 = vm.heap.natives[payload].native_id
+        let data: i64 = vm.heap.natives[payload].data
+        let is_ctor: bool = vm.heap.natives[payload].is_ctor
+        if !is_ctor {
+            vm_throw_type(mut vm, "value is not a constructor")
+            return .None
+        }
+        let out: Slot = vm_dispatch_native(mut vm, native_id, data, SLOT_UNDEF, args, true)
+        if vm.has_exception || vm.has_fatal {
+            return .None
+        }
+        return .Some(out)
+    }
+    if kind != KIND_CLOSURE {
+        vm_throw_type(mut vm, "value is not a constructor")
+        return .None
+    }
+    let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    let proto_id: u32 = vm.heap.closures[payload].proto_id
+    if proto_id.to_u64() >= vm.program.protos.len() {
+        vm_throw_type(mut vm, "value is not a constructor")
+        return .None
+    }
+    if vm.program.protos[proto_id.to_u64()].is_arrow {
+        vm_throw_type(mut vm, "value is not a constructor")
+        return .None
+    }
+    let class_kind: u8 = vm.program.protos[proto_id.to_u64()].class_kind
+    let derived: bool = class_kind == CLASS_DERIVED
+    let inst: Slot = SLOT_UNDEF
+    let this_arg: Slot = SLOT_UNDEF
+    if derived {
+        this_arg = SLOT_UNINIT
+    } else {
+        inst = vm_new_instance(mut vm, ctor)
+        if vm.has_exception {
+            return .None
+        }
+        this_arg = inst
+    }
+    let mark: u64 = vm.stack.len()
+    if !vm_push_closure_frame(mut vm, ctor, this_arg, args, FRAME_NORMAL, 0u32, true, ctor) {
+        return .None
+    }
+    vm_resume_loop(mut vm)
+    if vm.has_exception || vm.has_fatal {
+        return .None
+    }
+    let out: Slot = SLOT_UNDEF
+    if vm.stack.len() > mark {
+        out = vm.stack[mark]
+        vm.stack.truncate(mark)
+    }
+    if val_is_obj(out) {
+        return .Some(out)
+    }
+    if derived {
+        return .Some(out)
+    }
+    .Some(inst)
+}
+
+// ---------------------------------------------------------------------------
+// Built-in and global registration
+// ---------------------------------------------------------------------------
+
+/// Defines own `name` and `length` on a fresh native function object.
+fn vm_native_props(mut vm: Vm, fn_id: u32, name_id: u32, length: u8) {
+    obj_define_prop(mut vm.heap, fn_id, ATOM_NAME, false, val_str(name_id), PROP_FIXED)
+    obj_define_prop(mut vm.heap, fn_id, ATOM_LENGTH, false, val_u32(length.to_u32()), PROP_FIXED)
+}
+
+/// A fresh native method on object `obj_id`, non-enumerable and writable.
+fn vm_define_native_method(mut vm: Vm, obj_id: u32, name: str, native_id: u32, data: i64, length: u8) {
+    if !vm_obj_alive(vm, obj_id) {
+        return
+    }
+    let name_id: u32 = str_intern(mut vm.strs, name)
+    let proto: i32 = vm.protos.function_proto.to_i32()
+    let fn_id: u32 = heap_alloc_native(mut vm.heap, proto, native_id, name_id, length, false, false, 0u32)
+    let payload: u64 = vm.heap.objs[fn_id.to_u64()].payload.to_u64()
+    vm.heap.natives[payload].data = data
+    vm_native_props(mut vm, fn_id, name_id, length)
+    obj_define_prop(mut vm.heap, obj_id, name_id, false, val_obj(fn_id), PROP_WRIT | PROP_FIXED)
+}
+
+/// One accessor half: a native with `data` bound, or `SLOT_UNDEF` when `native_id` is `0`.
+fn vm_make_native_half(mut vm: Vm, name_id: u32, native_id: u32, data: i64) -> Slot {
+    if native_id == 0u32 {
+        return SLOT_UNDEF
+    }
+    let proto: i32 = vm.protos.function_proto.to_i32()
+    let fn_id: u32 = heap_alloc_native(mut vm.heap, proto, native_id, name_id, 0u8, false, false, 0u32)
+    let payload: u64 = vm.heap.objs[fn_id.to_u64()].payload.to_u64()
+    vm.heap.natives[payload].data = data
+    vm_native_props(mut vm, fn_id, name_id, 0u8)
+    val_obj(fn_id)
+}
+
+/// A native getter/setter pair on object `obj_id`; pass `0` for an absent half.
+fn vm_define_native_getter(mut vm: Vm, obj_id: u32, name: str, get_native_id: u32, get_data: i64, set_native_id: u32, set_data: i64) {
+    if !vm_obj_alive(vm, obj_id) {
+        return
+    }
+    let name_id: u32 = str_intern(mut vm.strs, name)
+    let get_slot: Slot = vm_make_native_half(mut vm, name_id, get_native_id, get_data)
+    let set_slot: Slot = vm_make_native_half(mut vm, name_id, set_native_id, set_data)
+    let acc: u32 = heap_alloc_accessor(mut vm.heap, get_slot, set_slot)
+    obj_define_prop(mut vm.heap, obj_id, name_id, false, Slot { raw: acc.to_u64() }, PROP_ACCESSOR | PROP_FIXED)
+}
+
+/// Defines the global binding `name` (an undeclared read of it then resolves; absence throws).
+fn vm_define_global(mut vm: Vm, name: str, val: Slot) {
+    let id: u32 = str_intern(mut vm.strs, name)
+    vm.globals.insert(id, val)
+}
+
+// ---------------------------------------------------------------------------
+// Console output, clocks and randomness
+// ---------------------------------------------------------------------------
+
+/// Appends one console line unless it would exceed `max_output_bytes`; counted when dropped.
+fn vm_push_log(mut vm: Vm, line: str) {
+    if vm.limits.has_max_output_bytes {
+        let next: u64 = vm.log_bytes + line.len
+        if next > vm.limits.max_output_bytes {
+            vm.dropped_logs += 1u64
+            return
+        }
+        vm.log_bytes = next
+        vm.logs.push(line.clone())
+        return
+    }
+    vm.log_bytes = vm.log_bytes + line.len
+    vm.logs.push(line.clone())
+}
+
+/// Wall-clock milliseconds since the epoch.
+fn vm_now_ms() -> i64 needs { std.sys.Time } {
+    std.sys.Time.now().ns / 1_000_000i64
+}
+
+/// The monotonic clock in nanoseconds.
+fn vm_mono_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+/// xorshift64*: the VM's only randomness source (`Math.random`, `crypto` seeds).
+@overflow(wrap)
+fn vm_next_rand_u64(mut vm: Vm) -> u64 {
+    let x: u64 = vm.rng_state
+    if x == 0u64 {
+        x = 0x9e37_79b9_7f4a_7c15u64
+    }
+    x ^= x << 13u64
+    x ^= x >> 7u64
+    x ^= x << 17u64
+    vm.rng_state = x
+    x
+}
+
+// ---------------------------------------------------------------------------
+// Limits, collector and heap accounting
+// ---------------------------------------------------------------------------
+
+/// Every `Slot` still reachable outside the heap: stack, cells, globals, frames, coroutine resumes,
+/// jobs, the pending exception, the program result and the constant pool.
+fn vm_collect_roots(vm: Vm) -> Vec<Slot> {
+    let roots: Vec<Slot> = []
+    let i: u64 = 0u64
+    let n: u64 = vm.stack.len()
+    while i < n {
+        roots.push(vm.stack[i])
+        i += 1u64
+    }
+    i = 0u64
+    n = vm.cells.len()
+    while i < n {
+        roots.push(vm.cells[i])
+        i += 1u64
+    }
+    for v in vm.globals.values() {
+        roots.push(v)
+    }
+    i = 0u64
+    n = vm.templates_cache.len()
+    while i < n {
+        roots.push(vm.templates_cache[i])
+        i += 1u64
+    }
+    i = 0u64
+    n = vm.frames.len()
+    while i < n {
+        roots.push(vm.frames[i].this_val)
+        roots.push(vm.frames[i].callee_val)
+        roots.push(vm.frames[i].ctor_obj)
+        i += 1u64
+    }
+    i = 0u64
+    n = vm.coroutines.len()
+    while i < n {
+        let pid: i32 = vm.coroutines[i].promise_id
+        if pid >= 0i32 {
+            roots.push(val_obj(pid.to_u32()))
+        }
+        let sc: u64 = vm.coroutines[i].saved.stack.len()
+        let j: u64 = 0u64
+        while j < sc {
+            roots.push(vm.coroutines[i].saved.stack[j])
+            j += 1u64
+        }
+        let lc: u64 = vm.coroutines[i].saved.locals.len()
+        j = 0u64
+        while j < lc {
+            roots.push(vm.coroutines[i].saved.locals[j])
+            j += 1u64
+        }
+        roots.push(vm.coroutines[i].saved.this_val)
+        roots.push(vm.coroutines[i].saved.callee_val)
+        roots.push(vm.coroutines[i].saved.ctor_obj)
+        i += 1u64
+    }
+    i = vm.jobs_head
+    n = vm.jobs.len()
+    while i < n {
+        roots.push(vm.jobs[i].reaction.on_fulfill)
+        roots.push(vm.jobs[i].reaction.on_reject)
+        if vm.jobs[i].reaction.child_promise >= 0i32 {
+            roots.push(val_obj(vm.jobs[i].reaction.child_promise.to_u32()))
+        }
+        roots.push(val_obj(vm.jobs[i].promise_id))
+        roots.push(vm.jobs[i].value)
+        roots.push(vm.jobs[i].thenable)
+        roots.push(vm.jobs[i].then_fn)
+        i += 1u64
+    }
+    i = 0u64
+    n = vm.heap.combinators.len()
+    while i < n {
+        if !vm.heap.combinators[i].done {
+            roots.push(val_obj(vm.heap.combinators[i].promise_id))
+            let rl: u64 = vm.heap.combinators[i].results.len()
+            let rj: u64 = 0u64
+            while rj < rl {
+                roots.push(vm.heap.combinators[i].results[rj])
+                rj += 1u64
+            }
+        }
+        i += 1u64
+    }
+    i = 0u64
+    n = vm.pending_calls.len()
+    while i < n {
+        if !vm.pending_calls[i].settled {
+            roots.push(val_obj(vm.pending_calls[i].promise_id))
+        }
+        i += 1u64
+    }
+    roots.push(vm.exception)
+    roots.push(vm.program_result)
+    roots.push(vm.session_exports)
+    i = 0u64
+    n = vm.program.consts.len()
+    while i < n {
+        roots.push(vm.program.consts[i])
+        i += 1u64
+    }
+    roots
+}
+
+/// Turns an over-budget heap measurement into the one fatal memory diagnostic.
+fn vm_set_heap_fatal(mut vm: Vm) {
+    if vm.has_fatal {
+        return
+    }
+    vm.has_fatal = true
+    vm.fatal = diag_new(DIAG_MEMORY_LIMIT_EXCEEDED, "The heap exceeded the configured maxHeapBytes budget.")
+}
+
+/// Collects when the meter says the heap grew enough to be worth a walk.
+fn vm_gc_if_needed(mut vm: Vm) {
+    if !gc_meter_needs_measure(vm.meter, vm.heap.objs.len(), vm.strs.entries.len()) {
+        return
+    }
+    let roots: Vec<Slot> = vm_collect_roots(vm)
+    gc_collect(mut vm.gc, mut vm.heap, mut vm.strs, vm.cells, roots)
+    let again: Vec<Slot> = vm_collect_roots(vm)
+    let measured: u64 = gc_measure_bytes(vm.heap, vm.strs, vm.cells, again, vm.log_bytes)
+    let over: bool = gc_meter_record(mut vm.meter, measured, vm.heap.objs.len(), vm.strs.entries.len())
+    if over {
+        vm_set_heap_fatal(mut vm)
+    }
+}
+
+/// Measures the reachable heap and reports whether it is still under `max_heap_bytes`.
+fn vm_check_heap_limit(mut vm: Vm) -> bool {
+    if !vm.limits.has_max_heap_bytes {
+        return true
+    }
+    let roots: Vec<Slot> = vm_collect_roots(vm)
+    let measured: u64 = gc_measure_bytes(vm.heap, vm.strs, vm.cells, roots, vm.log_bytes)
+    let over: bool = gc_meter_record(mut vm.meter, measured, vm.heap.objs.len(), vm.strs.entries.len())
+    if over || measured > vm.limits.max_heap_bytes {
+        vm_set_heap_fatal(mut vm)
+        return false
+    }
+    true
+}
+
+/// Charges `step_cost` steps and checks every applicable budget; `false` means a fatal limit hit.
+@overflow(wrap)
+fn vm_check_limits(mut vm: Vm, step_cost: u64) -> bool needs { std.sys.Clock } {
+    if vm.has_fatal {
+        return false
+    }
+    if step_cost > 0u64 {
+        vm.steps += step_cost
+    }
+    let now: u64 = vm_mono_ns()
+    if vm.start_ns == 0u64 {
+        vm.start_ns = now
+    }
+    if vm.slice_start_ns == 0u64 {
+        vm.slice_start_ns = now
+    }
+    if vm.limits.has_max_steps {
+        if vm.steps > vm.limits.max_steps {
+            vm.has_fatal = true
+            vm.fatal = diag_new(DIAG_STEP_EXCEEDED, "Execution exceeded the configured maxSteps budget.")
+            return false
+        }
+    }
+    if vm.limits.has_timeout_ms {
+        let elapsed: u64 = (now - vm.start_ns) / 1_000_000u64
+        if elapsed >= vm.limits.timeout_ms {
+            vm.has_fatal = true
+            vm.fatal = diag_new(DIAG_TIMEOUT_EXCEEDED, "Execution exceeded the configured timeoutMs budget.")
+            return false
+        }
+    }
+    if vm.limits.has_slice_ms {
+        let elapsed: u64 = (now - vm.slice_start_ns) / 1_000_000u64
+        if elapsed >= vm.limits.slice_ms {
+            vm.has_fatal = true
+            vm.fatal = diag_new(DIAG_SLICE_EXCEEDED, "This session call exceeded the configured sliceMs budget.")
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Native dispatch by id range
+// ---------------------------------------------------------------------------
+
+/// Routes a built-in call to the module that owns its native-id range.
+fn vm_dispatch_native(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if native_id >= 700u32 {
+        return bi_re_web_dispatch(mut vm, native_id, data, this_val, args, is_ctor)
+    }
+    if native_id >= 600u32 {
+        return bi_typed_dispatch(mut vm, native_id, data, this_val, args, is_ctor)
+    }
+    if native_id >= 500u32 {
+        return bi_col_dispatch(mut vm, native_id, data, this_val, args, is_ctor)
+    }
+    if native_id >= 400u32 {
+        return bi_str_dispatch(mut vm, native_id, data, this_val, args, is_ctor)
+    }
+    if native_id >= 300u32 {
+        return bi_arr_dispatch(mut vm, native_id, data, this_val, args, is_ctor)
+    }
+    if native_id >= 200u32 {
+        return bi_core_dispatch(mut vm, native_id, data, this_val, args, is_ctor)
+    }
+    if native_id >= 100u32 {
+        return iter_dispatch(mut vm, native_id, data, this_val, args, is_ctor)
+    }
+    if native_id >= 1u32 {
+        return prom_dispatch(mut vm, native_id, data, this_val, args, is_ctor)
+    }
+    SLOT_UNDEF
+}
+// ---------------------------------------------------------------------------
+// Suspension: await and yield
+// ---------------------------------------------------------------------------
+
+/// The closure's home object (the object or prototype a method was defined on), or `-1`.
+fn vm_home_object(vm: Vm) -> i32 {
+    let n: u64 = vm.frames.len()
+    if n == 0u64 {
+        return -1i32
+    }
+    let callee: Slot = vm.frames[n - 1u64].callee_val
+    if !val_is_obj(callee) {
+        return -1i32
+    }
+    let id: u32 = val_as_id(callee)
+    if vm_obj_kind(vm, id) != KIND_CLOSURE {
+        return -1i32
+    }
+    let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    vm.heap.closures[payload].home_obj
+}
+
+/// The parent class of the closure in `callee`, or `-1`.
+fn vm_class_parent(vm: Vm, callee: Slot) -> i32 {
+    if !val_is_obj(callee) {
+        return -1i32
+    }
+    let id: u32 = val_as_id(callee)
+    if vm_obj_kind(vm, id) != KIND_CLOSURE {
+        return -1i32
+    }
+    let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    vm.heap.closures[payload].class_parent
+}
+
+/// A class's instance field-initializer closure id, or `-1`.
+fn vm_closure_fields(vm: Vm, ctor: Slot) -> i32 {
+    if !val_is_obj(ctor) {
+        return -1i32
+    }
+    let id: u32 = val_as_id(ctor)
+    if vm_obj_kind(vm, id) != KIND_CLOSURE {
+        return -1i32
+    }
+    let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    vm.heap.closures[payload].fields_proto
+}
+
+/// Copies frame `fi` into a `SavedFrame`, with handler `sp` made relative to the frame base.
+fn vm_save_frame(vm: Vm, fi: u64) -> SavedFrame {
+    let proto_id: u32 = vm.frames[fi].proto_id
+    let base: u64 = vm.frames[fi].base.to_u64()
+    let nlocals: u64 = vm.program.protos[proto_id.to_u64()].nlocals.to_u64()
+    let locals: Vec<Slot> = []
+    let i: u64 = 0u64
+    while i < nlocals {
+        let at: u64 = base + i
+        if at < vm.stack.len() {
+            locals.push(vm.stack[at])
+        } else {
+            locals.push(SLOT_UNDEF)
+        }
+        i += 1u64
+    }
+    let ostack: Vec<Slot> = []
+    i = base + nlocals
+    while i < vm.stack.len() {
+        ostack.push(vm.stack[i])
+        i += 1u64
+    }
+    let handlers: Vec<Handler> = []
+    let hbase: u64 = vm.frames[fi].hbase.to_u64()
+    i = hbase
+    while i < vm.handlers.len() {
+        let h: Handler = vm.handlers[i]
+        let sp: u64 = h.sp.to_u64()
+        let rel: u64 = if sp > base { sp - base } else { 0u64 }
+        handlers.push(Handler {
+            pc: h.pc
+            sp: rel.to_u32()
+            is_finally: h.is_finally
+            frame_idx: fi.to_u32()
+        })
+        i += 1u64
+    }
+    SavedFrame {
+        proto_id: proto_id
+        pc: vm.frames[fi].pc
+        locals: locals
+        upvals: vm.frames[fi].upvals.clone()
+        stack: ostack
+        handlers: handlers
+        this_val: vm.frames[fi].this_val
+        callee_val: vm.frames[fi].callee_val
+        args_obj: vm.frames[fi].args_obj
+        yield_pc: 0u32
+        is_ctor: vm.frames[fi].is_ctor
+        ctor_obj: vm.frames[fi].ctor_obj
+    }
+}
+
+/// Suspends the running frame at an `await`: the coroutine's saved frame is stored and the reaction
+/// is attached to the awaited value (a plain value is wrapped in a settled promise).
+fn vm_suspend_await(mut vm: Vm, awaited: Slot) {
+    let n: u64 = vm.frames.len()
+    if n == 0u64 {
+        return
+    }
+    let fi: u64 = n - 1u64
+    if vm.frames[fi].kind == FRAME_GENERATOR {
+        vm.stack.push(awaited)
+        vm_op_yield(mut vm, fi)
+        return
+    }
+    let coro: u32 = vm.frames[fi].aux_id
+    if coro.to_u64() >= vm.coroutines.len() {
+        vm_push(mut vm, awaited)
+        return
+    }
+    prom_enqueue_await(mut vm, awaited, coro)
+    if vm.has_exception {
+        return
+    }
+    let saved: SavedFrame = vm_save_frame(vm, fi)
+    vm.coroutines[coro.to_u64()].saved = saved
+    vm.coroutines[coro.to_u64()].done = false
+    vm_pop_frame(mut vm)
+}
+
+/// Suspends the running generator frame, leaving a `{ value, done }` result on the stack.
+fn vm_op_yield(mut vm: Vm, fi: u64) {
+    let gen_id: u32 = vm.frames[fi].aux_id
+    if !vm_obj_alive(vm, gen_id) {
+        vm_throw_type(mut vm, "'yield' outside a generator")
+        return
+    }
+    let payload: u64 = vm.heap.objs[gen_id.to_u64()].payload.to_u64()
+    let resumed: bool = vm.heap.generators[payload].saved.yield_pc == VM_YIELD_MARK
+    if resumed {
+        vm.heap.generators[payload].saved.yield_pc = 0u32
+        let req_slot: Slot = vm_pop(mut vm)
+        let req: u32 = 0u32
+        if val_is_num(req_slot) {
+            req = val_as_num(req_slot).to_u32()
+        }
+        let arg: Slot = vm_pop(mut vm)
+        if req == 2u32 {
+            vm_throw(mut vm, arg)
+            return
+        }
+        if req == 1u32 {
+            vm.heap.generators[payload].state = GEN_COMPLETED
+            vm.heap.generators[payload].delegate_iter = SLOT_UNDEF
+            vm.program_result = arg
+            vm_pop_frame(mut vm)
+            return
+        }
+        vm.stack.push(arg)
+        return
+    }
+    let value: Slot = vm_pop(mut vm)
+    let back: u32 = vm.frames[fi].pc
+    if back > 0u32 {
+        vm.frames[fi].pc = back - 1u32
+    }
+    let saved: SavedFrame = vm_save_frame(vm, fi)
+    vm.heap.generators[payload].saved = saved
+    vm.heap.generators[payload].saved.yield_pc = VM_YIELD_MARK
+    vm.heap.generators[payload].state = GEN_SUSPENDED_YIELD
+    vm.program_result = value
+    vm_pop_frame(mut vm)
+}
+
+/// A generator object for a call to a generator function: no body runs until `next()`.
+fn vm_gen_new(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>) -> Slot {
+    let id: u32 = val_as_id(callee)
+    let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    let proto_id: u32 = vm.heap.closures[payload].proto_id
+    let is_async: bool = vm.program.protos[proto_id.to_u64()].is_async
+    let gen_proto: i32 = vm.protos.gen_proto.to_i32()
+    if is_async {
+        gen_proto = vm.protos.async_gen_proto.to_i32()
+    }
+    let gen_id: u32 = heap_alloc_generator(mut vm.heap, gen_proto, is_async)
+    let gpay: u64 = vm.heap.objs[gen_id.to_u64()].payload.to_u64()
+    let locals: Vec<Slot> = vm_prepare_locals(mut vm, proto_id, args)
+    let this_final: Slot = this_val
+    if vm.program.protos[proto_id.to_u64()].is_arrow {
+        this_final = vm.heap.closures[payload].bound_this
+    }
+    let args_obj: i32 = -1i32
+    if vm.program.protos[proto_id.to_u64()].has_arguments {
+        args_obj = vm_make_arguments(mut vm, args)
+    }
+    let uvals: Vec<u32> = vm.heap.closures[payload].upvals.clone()
+    vm.heap.generators[gpay].saved = SavedFrame {
+        proto_id: proto_id
+        pc: 0u32
+        locals: locals
+        upvals: uvals
+        stack: []
+        handlers: []
+        this_val: this_final
+        callee_val: callee
+        args_obj: args_obj
+        yield_pc: 0u32
+        is_ctor: false
+        ctor_obj: SLOT_UNDEF
+    }
+    val_obj(gen_id)
+}
+
+
+/// A tagged template's cooked/raw array pair, cached per template site.
+fn vm_template_object(mut vm: Vm, idx: u32) -> Slot {
+    let at: u64 = idx.to_u64()
+    if at < vm.templates_cache.len() {
+        let cached: Slot = vm.templates_cache[at]
+        if !val_is_uninit(cached) {
+            return cached
+        }
+    }
+    if at >= vm.program.templates.len() {
+        return SLOT_UNDEF
+    }
+    let arr_proto: i32 = vm.protos.array_proto.to_i32()
+    let arr: u32 = heap_alloc_array(mut vm.heap, arr_proto)
+    let ap: u64 = vm.heap.objs[arr.to_u64()].payload.to_u64()
+    let site: TemplateSite = vm.program.templates[at].clone()
+    let i: u64 = 0u64
+    let cn: u64 = site.cooked.len()
+    while i < cn {
+        let c: i32 = site.cooked[i]
+        if c < 0i32 {
+            vm.heap.arrays[ap].push(SLOT_UNDEF)
+        } else {
+            vm.heap.arrays[ap].push(val_str(c.to_u32()))
+        }
+        i += 1u64
+    }
+    let raw: u32 = heap_alloc_array(mut vm.heap, arr_proto)
+    let rp: u64 = vm.heap.objs[raw.to_u64()].payload.to_u64()
+    i = 0u64
+    let rn: u64 = site.raw.len()
+    while i < rn {
+        vm.heap.arrays[rp].push(val_str(site.raw[i]))
+        i += 1u64
+    }
+    vm.heap.objs[raw.to_u64()].flags = vm.heap.objs[raw.to_u64()].flags | OBJ_FROZEN | OBJ_NON_EXTENSIBLE
+    obj_define_prop(mut vm.heap, arr, ATOM_RAW, false, val_obj(raw), PROP_FIXED)
+    vm.heap.objs[arr.to_u64()].flags = vm.heap.objs[arr.to_u64()].flags | OBJ_FROZEN | OBJ_NON_EXTENSIBLE
+    let out: Slot = val_obj(arr)
+    if at < vm.templates_cache.len() {
+        vm.templates_cache[at] = out
+    }
+    out
+}
+// ---------------------------------------------------------------------------
+// Program entry
+// ---------------------------------------------------------------------------
+
+/// Runs the loaded program body as an async frame and then drains every microtask it queued.
+fn vm_run_program(mut vm: Vm) needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if vm.program.protos.len() == 0u64 {
+        vm.program_done = true
+        return
+    }
+    vm.start_ns = vm_mono_ns()
+    vm.slice_start_ns = vm.start_ns
+    vm.program_done = false
+    vm.program_result = SLOT_UNDEF
+    vm.program_rejected = false
+    vm.has_exception = false
+    vm.has_fatal = false
+    vm.suspended = false
+    // The program body gets a promise of its own, as the reference's does: an uncaught throw
+    // that escapes a resumed `await` rejects it, and the run reports that reason.
+    let program_promise: u32 = prom_new(mut vm)
+    let program_pid: i32 = if program_promise == VM_NO_PROMISE { -1i32 } else { program_promise.to_i32() }
+    vm.coroutines.push(Coroutine {
+        saved: heap_saved_frame_blank()
+        promise_id: program_pid
+        done: false
+        is_program: true
+    })
+    let none: Vec<Slot> = []
+    let locals: Vec<Slot> = vm_prepare_locals(mut vm, 0u32, none)
+    let base: u64 = vm.stack.len()
+    let i: u64 = 0u64
+    let nl: u64 = locals.len()
+    while i < nl {
+        vm.stack.push(locals[i])
+        i += 1u64
+    }
+    vm.frames.push(Frame {
+        proto_id: 0u32
+        pc: 0u32
+        base: base.to_u32()
+        upvals: []
+        hbase: vm.handlers.len().to_u32()
+        this_val: SLOT_UNDEF
+        callee_val: SLOT_UNDEF
+        argc: 0u32
+        args_obj: -1i32
+        kind: FRAME_ASYNC
+        aux_id: 0u32
+        is_ctor: false
+        ctor_obj: SLOT_UNDEF
+        is_base: true
+    })
+    vm_resume_loop(mut vm)
+    vm_drain_program(mut vm)
+    vm_unwrap_program_result(mut vm)
+}
+
+/// A program body that finished with a promise (an async host call, `return Promise.resolve(42)`)
+/// reports the settled value, and a reasonless program rejection reports the reason its promise
+/// carried.
+fn vm_unwrap_program_result(mut vm: Vm) {
+    if vm.has_fatal {
+        return
+    }
+    if vm.program_rejected && val_is_undef(vm.program_result) {
+        let pid: u32 = vm_program_promises_pid(vm)
+        if pid != VM_NO_PROMISE {
+            let payload: u64 = prom_payload(vm, pid)
+            if payload < vm.heap.promises.len() && vm.heap.promises[payload].state == PROM_REJECTED {
+                vm.program_result = vm.heap.promises[payload].result
+            }
+        }
+    }
+    let rounds: u64 = 0u64
+    while rounds < 8u64 && !vm.has_exception && !vm.has_fatal && !vm.program_rejected && vm.program_done {
+        rounds += 1u64
+        if !prom_is_promise(vm, vm.program_result) {
+            return
+        }
+        let pid: u32 = val_as_id(vm.program_result)
+        let payload: u64 = prom_payload(vm, pid)
+        if payload >= vm.heap.promises.len() {
+            return
+        }
+        let state: u8 = vm.heap.promises[payload].state
+        if state == PROM_FULFILLED {
+            vm.program_result = vm.heap.promises[payload].result
+        } else if state == PROM_REJECTED {
+            vm.program_result = vm.heap.promises[payload].result
+            vm.program_rejected = true
+            return
+        } else {
+            return
+        }
+    }
+}
+
+/// The promise the program coroutine owns, or `VM_NO_PROMISE`.
+fn vm_program_promises_pid(vm: Vm) -> u32 {
+    let i: u64 = 0u64
+    while i < vm.coroutines.len() {
+        if vm.coroutines[i].is_program && vm.coroutines[i].promise_id >= 0i32 {
+            return vm.coroutines[i].promise_id.to_u32()
+        }
+        i += 1u64
+    }
+    VM_NO_PROMISE
+}
+
+/// Runs queued microtasks (which resume `await`s) until none are left, then reports unhandled
+/// rejections and re-checks the heap budget.
+fn vm_drain_program(mut vm: Vm) needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    let rounds: u64 = 0u64
+    while rounds < VM_MAX_DRAIN_ROUNDS {
+        rounds += 1u64
+        if vm.has_fatal {
+            return
+        }
+        if vm.has_exception {
+            vm.program_done = true
+            vm.program_result = vm.exception
+            return
+        }
+        if vm.jobs_head >= vm.jobs.len() {
+            break
+        }
+        prom_drain_jobs(mut vm)
+    }
+    if vm.has_fatal {
+        return
+    }
+    if vm.has_exception {
+        vm.program_done = true
+        vm.program_result = vm.exception
+        return
+    }
+    prom_collect_unhandled(mut vm)
+    if !vm_check_heap_limit(mut vm) {
+        return
+    }
+    if !vm.program_done {
+        vm.suspended = true
+    }
+}
+
+/// Resumes the top frame and runs until it returns, suspends, or an exception escapes it.
+fn vm_resume_loop(mut vm: Vm) needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    vm.suspended = false
+    let stop: u64 = 0u64
+    let n: u64 = vm.frames.len()
+    if n > 0u64 {
+        stop = n - 1u64
+    }
+    vm_exec_loop(mut vm, stop)
+}
+
+/// A closure object for prototype `proto_id`, resolving its capture list against frame `fi`.
+fn vm_make_closure(mut vm: Vm, proto_id: u32, fi: u64) -> Slot {
+    let closure_proto: i32 = vm.protos.function_proto.to_i32()
+    let id: u32 = heap_alloc_closure(mut vm.heap, closure_proto, proto_id)
+    let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    let nc: u64 = vm.program.protos[proto_id.to_u64()].captures.len()
+    let i: u64 = 0u64
+    while i < nc {
+        let cap: Capture = vm.program.protos[proto_id.to_u64()].captures[i]
+        if cap.is_local {
+            let base: u64 = vm.frames[fi].base.to_u64()
+            let at: u64 = base + cap.idx.to_u64()
+            let cell: u32 = 0u32
+            if at < vm.stack.len() {
+                cell = vm_cell_id(vm.stack[at])
+            }
+            vm.heap.closures[payload].upvals.push(cell)
+        } else {
+            let uv: u32 = 0u32
+            if cap.idx.to_u64() < vm.frames[fi].upvals.len() {
+                uv = vm.frames[fi].upvals[cap.idx.to_u64()]
+            }
+            vm.heap.closures[payload].upvals.push(uv)
+        }
+        i += 1u64
+    }
+    if vm.program.protos[proto_id.to_u64()].is_arrow {
+        vm.heap.closures[payload].bound_this = vm.frames[fi].this_val
+    }
+    val_obj(id)
+}
+
+/// How `OP_CALL` may enter `callee` without a host-stack call: `1` for a plain synchronous
+/// closure (a frame pushed straight onto `vm.frames`), `2` for a class constructor `OP_NEW` runs
+/// the same way, `0` for everything that needs `vm_call` (async, generator, native, bound).
+fn vm_fast_callee_kind(vm: Vm, callee: Slot) -> u8 {
+    if !val_is_obj(callee) {
+        return 0u8
+    }
+    let id: u32 = val_as_id(callee)
+    if !vm_obj_alive(vm, id) || vm.heap.objs[id.to_u64()].kind != KIND_CLOSURE {
+        return 0u8
+    }
+    let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    let proto_id: u32 = vm.heap.closures[payload].proto_id
+    if proto_id.to_u64() >= vm.program.protos.len() {
+        return 0u8
+    }
+    let ck: u8 = vm.program.protos[proto_id.to_u64()].class_kind
+    if ck != CLASS_NONE {
+        return 2u8
+    }
+    if vm.program.protos[proto_id.to_u64()].is_generator || vm.program.protos[proto_id.to_u64()].is_async {
+        return 0u8
+    }
+    1u8
+}
+
+/// Whether `callee` is a class constructor `OP_NEW` may run without a host-stack call.
+fn vm_fast_callee_kind_is_ctor(vm: Vm, callee: Slot) -> bool {
+    vm_fast_callee_kind(vm, callee) == 2u8
+}
+
+/// Whether class constructor `callee` is derived (its `this` starts uninitialised).
+fn vm_fast_ctor_derived(vm: Vm, callee: Slot) -> bool {
+    let id: u32 = val_as_id(callee)
+    let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    let proto_id: u32 = vm.heap.closures[payload].proto_id
+    vm.program.protos[proto_id.to_u64()].class_kind == CLASS_DERIVED
+}
+
+/// Byte `i` of storage `st` as an unsigned integer.
+fn vm_store_u8(vm: Vm, st: u64, i: u64) -> u32 {
+    vm.heap.storages[st].data[i].to_u32()
+}
+
+/// Four little-endian bytes of storage `st` at `at`, as an unsigned integer.
+@overflow(wrap)
+fn vm_store_u32(vm: Vm, st: u64, at: u64) -> u32 {
+    vm_store_u8(vm, st, at) | (vm_store_u8(vm, st, at + 1u64) << 8u32) | (vm_store_u8(vm, st, at + 2u64) << 16u32) | (vm_store_u8(vm, st, at + 3u64) << 24u32)
+}
+
+/// Eight little-endian bytes of storage `st` at `at`, as an unsigned integer.
+@overflow(wrap)
+fn vm_store_u64(vm: Vm, st: u64, at: u64) -> u64 {
+    vm_store_u32(vm, st, at).to_u64() | (vm_store_u32(vm, st, at + 4u64).to_u64() << 32u64)
+}
+
+/// The width in bytes of a typed view's element kind, or `0` for one this fast path skips.
+fn vm_elem_width(kind: u8) -> u64 {
+    if kind == ELEM_F64 {
+        return 8u64
+    }
+    if kind == ELEM_F32 || kind == ELEM_I32 || kind == ELEM_U32 {
+        return 4u64
+    }
+    if kind == ELEM_U8 || kind == ELEM_I8 || kind == ELEM_U8C {
+        return 1u64
+    }
+    0u64
+}
+
+/// Element `idx` of the typed view at `tid` read straight out of its bytes. `.None` when the view
+/// is another kind, out of range or detached, so the caller falls back to `ops_get_elem`.
+fn vm_typed_elem_get(vm: Vm, tid: u64, idx: u64) -> Option<Slot> {
+    if tid >= vm.heap.typed_views.len() {
+        return .None
+    }
+    let view: TypedViewObj = vm.heap.typed_views[tid]
+    if idx >= view.elem_len {
+        return .None
+    }
+    let kind: u8 = view.elem_kind
+    let width: u64 = vm_elem_width(kind)
+    if width == 0u64 {
+        return .None
+    }
+    let st: u64 = view.store_id.to_u64()
+    if st >= vm.heap.storages.len() || vm.heap.storages[st].detached {
+        return .None
+    }
+    let at: u64 = view.byte_offset + idx * width
+    if at + width > vm.heap.storages[st].data.len() {
+        return .None
+    }
+    if kind == ELEM_F32 {
+        return .Some(val_num(std.f32.from_bits(vm_store_u32(vm, st, at)).to_f64()))
+    }
+    if kind == ELEM_F64 {
+        return .Some(val_num(std.f64.from_bits(vm_store_u64(vm, st, at))))
+    }
+    if kind == ELEM_U8 || kind == ELEM_U8C {
+        return .Some(val_num(vm_store_u8(vm, st, at).to_f64()))
+    }
+    if kind == ELEM_I8 {
+        let raw: u32 = vm_store_u8(vm, st, at)
+        if raw >= 128u32 {
+            return .Some(val_int(raw.to_i32() - 256i32))
+        }
+        return .Some(val_int(raw.to_i32()))
+    }
+    if kind == ELEM_U32 {
+        return .Some(val_num(vm_store_u32(vm, st, at).to_f64()))
+    }
+    .Some(val_int(vm_store_u32(vm, st, at).to_i32()))
+}
+
+/// `vm_typed_elem_get`'s write side: element `idx` of the typed view at `tid` set from a number,
+/// rounded to the element type. `.false` when another element kind or a non-number value needs the
+/// slow path.
+@overflow(wrap)
+fn vm_typed_elem_set(mut vm: Vm, tid: u64, idx: u64, val: Slot) -> bool {
+    if !val_is_num(val) || tid >= vm.heap.typed_views.len() {
+        return false
+    }
+    let view: TypedViewObj = vm.heap.typed_views[tid]
+    if idx >= view.elem_len {
+        return false
+    }
+    let kind: u8 = view.elem_kind
+    let width: u64 = vm_elem_width(kind)
+    if width == 0u64 {
+        return false
+    }
+    let st: u64 = view.store_id.to_u64()
+    if st >= vm.heap.storages.len() || vm.heap.storages[st].detached {
+        return false
+    }
+    let at: u64 = view.byte_offset + idx * width
+    if at + width > vm.heap.storages[st].data.len() {
+        return false
+    }
+    let x: f64 = val_as_num(val)
+    if kind == ELEM_F64 {
+        let bits: u64 = x.to_bits()
+        vm_store_put_u32(mut vm, st, at, bits.to_u32())
+        vm_store_put_u32(mut vm, st, at + 4u64, (bits >> 32u64).to_u32())
+        return true
+    }
+    if kind == ELEM_F32 {
+        vm_store_put_u32(mut vm, st, at, val_fround(x).to_f32().to_bits())
+        return true
+    }
+    if kind == ELEM_U8 || kind == ELEM_U8C {
+        vm.heap.storages[st].data[at] = (val_to_uint32(x) & 0xffu32).to_u8()
+        return true
+    }
+    if kind == ELEM_I8 {
+        vm.heap.storages[st].data[at] = (val_to_int32(x).to_u32() & 0xffu32).to_u8()
+        return true
+    }
+    if kind == ELEM_I32 {
+        vm_store_put_u32(mut vm, st, at, val_to_int32(x).to_u32())
+        return true
+    }
+    vm_store_put_u32(mut vm, st, at, val_to_uint32(x))
+    true
+}
+
+/// Stores `bits` as four little-endian bytes of storage `st` at `at`.
+@overflow(wrap)
+fn vm_store_put_u32(mut vm: Vm, st: u64, at: u64, bits: u32) {
+    vm.heap.storages[st].data[at] = (bits & 0xffu32).to_u8()
+    vm.heap.storages[st].data[at + 1u64] = ((bits >> 8u32) & 0xffu32).to_u8()
+    vm.heap.storages[st].data[at + 2u64] = ((bits >> 16u32) & 0xffu32).to_u8()
+    vm.heap.storages[st].data[at + 3u64] = ((bits >> 24u32) & 0xffu32).to_u8()
+}
+
+/// The main bytecode dispatch loop: runs while more than `stop` frames are live.
+@overflow(wrap)
+fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    while vm.frames.len() > stop {
+        if vm.has_exception || vm.has_fatal {
+            return
+        }
+        let fi: u64 = vm.frames.len() - 1u64
+        let proto_id: u32 = vm.frames[fi].proto_id
+        let at: u64 = proto_id.to_u64()
+        if at >= vm.program.protos.len() {
+            vm_throw_type(mut vm, "Invalid function prototype")
+            vm_unwind_to(mut vm, stop)
+            return
+        }
+        let code_len: u64 = vm.program.protos[at].code.len()
+        let pc: u64 = vm.frames[fi].pc.to_u64()
+        if pc >= code_len {
+            vm_do_return(mut vm, SLOT_UNDEF)
+            continue
+        }
+        let ins: Inst = vm.program.protos[at].code[pc]
+        vm.frames[fi].pc = (pc + 1u64).to_u32()
+        vm.steps += 1u64
+        if vm.limits.has_max_steps && vm.steps > vm.limits.max_steps {
+            vm.has_fatal = true
+            vm.fatal = diag_new(DIAG_STEP_EXCEEDED, "Execution exceeded the configured maxSteps budget.")
+            return
+        }
+        if (vm.steps & 4095u64) == 0u64 {
+            if !vm_check_limits(mut vm, 0u64) {
+                return
+            }
+            vm_gc_if_needed(mut vm)
+            if vm.has_fatal {
+                return
+            }
+        }
+        if (vm.steps & 65535u64) == 0u64 {
+            if !vm_check_heap_limit(mut vm) {
+                return
+            }
+        }
+        let base: u64 = vm.frames[fi].base.to_u64()
+        let a: u32 = ins.a
+        let b: u32 = ins.b
+        let op: u8 = ins.op
+        if op < 33u8 {
+            if op < 17u8 {
+                if op == OP_NOP {
+                    vm.steps += 0u64
+                } else if op == OP_POP {
+                    let _ = vm_pop(mut vm)
+                } else if op == OP_DUP {
+                    let v: Slot = vm_peek(vm)
+                    vm.stack.push(v)
+                } else if op == OP_DUP2 {
+                    let n: u64 = vm.stack.len()
+                    if n >= 2u64 {
+                        let x: Slot = vm.stack[n - 2u64]
+                        let y: Slot = vm.stack[n - 1u64]
+                        vm.stack.push(x)
+                        vm.stack.push(y)
+                    }
+                } else if op == OP_SWAP {
+                    let n: u64 = vm.stack.len()
+                    if n >= 2u64 {
+                        let x: Slot = vm.stack[n - 2u64]
+                        let y: Slot = vm.stack[n - 1u64]
+                        vm.stack[n - 2u64] = y
+                        vm.stack[n - 1u64] = x
+                    }
+                } else if op == OP_ROT3 {
+                    let n: u64 = vm.stack.len()
+                    if n >= 3u64 {
+                        let x: Slot = vm.stack[n - 3u64]
+                        let y: Slot = vm.stack[n - 2u64]
+                        let z: Slot = vm.stack[n - 1u64]
+                        vm.stack[n - 3u64] = y
+                        vm.stack[n - 2u64] = z
+                        vm.stack[n - 1u64] = x
+                    }
+                } else if op == OP_UNDEF {
+                    vm.stack.push(SLOT_UNDEF)
+                } else if op == OP_NULL {
+                    vm.stack.push(SLOT_NULL)
+                } else if op == OP_TRUE {
+                    vm.stack.push(SLOT_TRUE)
+                } else if op == OP_FALSE {
+                    vm.stack.push(SLOT_FALSE)
+                } else if op == OP_UNINIT {
+                    vm.stack.push(SLOT_UNINIT)
+                } else if op == OP_INT {
+                    vm.stack.push(val_int(a.to_i32()))
+                } else if op == OP_CONST {
+                    let idx: u64 = a.to_u64()
+                    let v: Slot = SLOT_UNDEF
+                    if idx < vm.program.consts.len() {
+                        v = vm.program.consts[idx]
+                    }
+                    vm.stack.push(v)
+                } else if op == OP_STR {
+                    let idx: u64 = a.to_u64()
+                    let sid: u32 = ATOM_EMPTY
+                    if idx < vm.program.const_strs.len() {
+                        sid = vm.program.const_strs[idx]
+                    }
+                    vm.stack.push(val_str(sid))
+                } else if op == OP_BIGINT {
+                    let idx: u64 = a.to_u64()
+                    if idx < vm.program.const_bigints.len() {
+                        let big: BigIntVal = vm.program.const_bigints[idx].clone()
+                        let bid: u32 = heap_alloc_bigint(mut vm.heap, big)
+                        vm.stack.push(val_big(bid))
+                    } else {
+                        vm.stack.push(SLOT_UNDEF)
+                    }
+                } else if op == OP_REGEXP {
+                    let idx: u64 = a.to_u64()
+                    let pat: u32 = ATOM_EMPTY
+                    let flags: u8 = 0u8
+                    if idx < vm.program.regex_pats.len() {
+                        pat = vm.program.regex_pats[idx]
+                        flags = vm.program.regex_flags[idx]
+                    }
+                    let made: Option<Slot> = bi_re_new(mut vm, pat, flags)
+                    if made is .Some(re) {
+                        vm.stack.push(re)
+                    }
+                } else if op == OP_TEMPLATE {
+                    let site: Slot = vm_template_object(mut vm, a)
+                    vm.stack.push(site)
+                }
+            } else {
+                if op == OP_GET_LOCAL {
+                    let slot: u64 = base + a.to_u64()
+                    let v: Slot = SLOT_UNDEF
+                    if slot < vm.stack.len() {
+                        v = vm.stack[slot]
+                    }
+                    vm.stack.push(v)
+                } else if op == OP_SET_LOCAL {
+                    let v: Slot = vm_pop(mut vm)
+                    let slot: u64 = base + a.to_u64()
+                    if slot < vm.stack.len() {
+                        vm.stack[slot] = v
+                    }
+                } else if op == OP_GET_LOCAL_CHK {
+                    let slot: u64 = base + a.to_u64()
+                    let v: Slot = SLOT_UNDEF
+                    if slot < vm.stack.len() {
+                        v = vm.stack[slot]
+                    }
+                    if val_is_uninit(v) {
+                        vm_throw_ref(mut vm, "Cannot access a lexical binding before initialization")
+                    } else {
+                        vm.stack.push(v)
+                    }
+                } else if op == OP_NEW_CELL {
+                    let slot: u64 = base + a.to_u64()
+                    if slot < vm.stack.len() {
+                        let cur: Slot = vm.stack[slot]
+                        let cid: u32 = vm.cells.len().to_u32()
+                        vm.cells.push(cur)
+                        vm.stack[slot] = val_u32(cid)
+                    }
+                } else if op == OP_GET_CELL {
+                    let slot: u64 = base + a.to_u64()
+                    let cid: u32 = 0u32
+                    if slot < vm.stack.len() {
+                        cid = vm_cell_id(vm.stack[slot])
+                    }
+                    let v: Slot = SLOT_UNDEF
+                    if cid.to_u64() < vm.cells.len() {
+                        v = vm.cells[cid.to_u64()]
+                    }
+                    vm.stack.push(v)
+                } else if op == OP_SET_CELL {
+                    let v: Slot = vm_pop(mut vm)
+                    let slot: u64 = base + a.to_u64()
+                    let cid: u32 = 0u32
+                    if slot < vm.stack.len() {
+                        cid = vm_cell_id(vm.stack[slot])
+                    }
+                    if cid.to_u64() < vm.cells.len() {
+                        vm.cells[cid.to_u64()] = v
+                    }
+                } else if op == OP_GET_CELL_CHK {
+                    let slot: u64 = base + a.to_u64()
+                    let cid: u32 = 0u32
+                    if slot < vm.stack.len() {
+                        cid = vm_cell_id(vm.stack[slot])
+                    }
+                    let v: Slot = SLOT_UNDEF
+                    if cid.to_u64() < vm.cells.len() {
+                        v = vm.cells[cid.to_u64()]
+                    }
+                    if val_is_uninit(v) {
+                        vm_throw_ref(mut vm, "Cannot access a lexical binding before initialization")
+                    } else {
+                        vm.stack.push(v)
+                    }
+                } else if op == OP_GET_UPVAL {
+                    let idx: u64 = a.to_u64()
+                    let cid: u32 = 0u32
+                    if idx < vm.frames[fi].upvals.len() {
+                        cid = vm.frames[fi].upvals[idx]
+                    }
+                    let v: Slot = SLOT_UNDEF
+                    if cid.to_u64() < vm.cells.len() {
+                        v = vm.cells[cid.to_u64()]
+                    }
+                    vm.stack.push(v)
+                } else if op == OP_SET_UPVAL {
+                    let v: Slot = vm_pop(mut vm)
+                    let idx: u64 = a.to_u64()
+                    let cid: u32 = 0u32
+                    if idx < vm.frames[fi].upvals.len() {
+                        cid = vm.frames[fi].upvals[idx]
+                    }
+                    if cid.to_u64() < vm.cells.len() {
+                        vm.cells[cid.to_u64()] = v
+                    }
+                } else if op == OP_GET_UPVAL_CHK {
+                    let idx: u64 = a.to_u64()
+                    let cid: u32 = 0u32
+                    if idx < vm.frames[fi].upvals.len() {
+                        cid = vm.frames[fi].upvals[idx]
+                    }
+                    let v: Slot = SLOT_UNDEF
+                    if cid.to_u64() < vm.cells.len() {
+                        v = vm.cells[cid.to_u64()]
+                    }
+                    if val_is_uninit(v) {
+                        vm_throw_ref(mut vm, "Cannot access a lexical binding before initialization")
+                    } else {
+                        vm.stack.push(v)
+                    }
+                } else if op == OP_GET_GLOBAL {
+                    let idx: u64 = a.to_u64()
+                    let name_id: u32 = ATOM_EMPTY
+                    if idx < vm.program.globals.len() {
+                        name_id = vm.program.globals[idx]
+                    }
+                    let found: Option<Slot> = vm.globals.lookup(name_id)
+                    let missing: bool = true
+                    if found is .Some(v) {
+                        if val_is_uninit(v) {
+                            missing = true
+                        } else {
+                            vm.stack.push(v)
+                            missing = false
+                        }
+                    }
+                    if missing {
+                        let nm: str = str_get_utf8(vm.strs, name_id)
+                        vm_throw_ref(mut vm, "$nm is not defined.")
+                    }
+                } else if op == OP_TYPEOF_GLOBAL {
+                    let idx: u64 = a.to_u64()
+                    let name_id: u32 = ATOM_EMPTY
+                    if idx < vm.program.globals.len() {
+                        name_id = vm.program.globals[idx]
+                    }
+                    let found: Option<Slot> = vm.globals.lookup(name_id)
+                    let t: u32 = 0u32
+                    if found is .Some(v) {
+                        if !val_is_uninit(v) {
+                            t = ops_typeof(mut vm, v)
+                        } else {
+                            t = ops_typeof(mut vm, SLOT_UNDEF)
+                        }
+                    } else {
+                        t = ops_typeof(mut vm, SLOT_UNDEF)
+                    }
+                    vm.stack.push(val_str(t))
+                } else if op == OP_THIS {
+                    let v: Slot = vm.frames[fi].this_val
+                    if val_is_uninit(v) {
+                        vm_throw_ref(mut vm, "Must call super constructor in derived class before accessing 'this'")
+                    } else {
+                        vm.stack.push(v)
+                    }
+                } else if op == OP_CALLEE {
+                    vm.stack.push(vm.frames[fi].callee_val)
+                } else if op == OP_ARGUMENTS {
+                    let args_obj: i32 = vm.frames[fi].args_obj
+                    if args_obj < 0i32 {
+                        let empty: Vec<Slot> = []
+                        let made: i32 = vm_make_arguments(mut vm, empty)
+                        vm.frames[fi].args_obj = made
+                        vm.stack.push(val_obj(made.to_u32()))
+                    } else {
+                        vm.stack.push(val_obj(args_obj.to_u32()))
+                    }
+                } else if op == OP_REST {
+                    let pid: u32 = vm.frames[fi].proto_id
+                    let np: u64 = vm.program.protos[pid.to_u64()].nparams.to_u64()
+                    let args_obj: i32 = vm.frames[fi].args_obj
+                    let out: Vec<Slot> = []
+                    if args_obj >= 0i32 {
+                        let oid: u32 = args_obj.to_u32()
+                        if vm_obj_alive(vm, oid) {
+                            let payload: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+                            let n: u64 = vm.heap.arrays[payload].len()
+                            let i: u64 = np
+                            while i < n {
+                                out.push(vm.heap.arrays[payload][i])
+                                i += 1u64
+                            }
+                        }
+                    }
+                    let arr: Slot = vm_args_array(mut vm, out, 0u64)
+                    vm.stack.push(arr)
+                }
+            }
+        } else if op < 96u8 {
+            if op < 44u8 {
+                if op == OP_GET_PROP {
+                    let obj: Slot = vm_pop(mut vm)
+                    let out: Option<Slot> = ops_get_prop(mut vm, obj, a, false)
+                    if out is .Some(r) {
+                        vm.stack.push(r)
+                    }
+                } else if op == OP_SET_PROP {
+                    let value: Slot = vm_pop(mut vm)
+                    let obj: Slot = vm_pop(mut vm)
+                    ops_set_prop(mut vm, obj, a, false, value)
+                    vm.stack.push(value)
+                } else if op == OP_DEL_PROP {
+                    let obj: Slot = vm_pop(mut vm)
+                    let out: Option<bool> = ops_del_prop(mut vm, obj, a, false)
+                    if out is .Some(r) {
+                        vm.stack.push(val_bool(r))
+                    } else {
+                        vm.stack.push(SLOT_FALSE)
+                    }
+                } else if op == OP_GET_ELEM {
+                    let key: Slot = vm_pop(mut vm)
+                    let obj: Slot = vm_pop(mut vm)
+                    let keep: bool = b == 1u32
+                    let fast: bool = false
+                    if val_is_num(key) && val_is_obj(obj) {
+                        let oid: u32 = val_as_id(obj)
+                        let okind: u8 = vm_obj_kind(vm, oid)
+                        if okind == KIND_ARRAY && (vm.heap.objs[oid.to_u64()].flags & OBJ_SPARSE) == 0u8 {
+                            let idx_at: Option<u64> = vm_index_from_f64(val_as_num(key))
+                            if idx_at is .Some(idx) {
+                                let payload: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+                                if idx < vm.heap.arrays[payload].len() {
+                                    let found: Slot = vm.heap.arrays[payload][idx]
+                                    if keep {
+                                        vm.stack.push(obj)
+                                    }
+                                    vm.stack.push(found)
+                                    fast = true
+                                }
+                            }
+                        } else if okind == KIND_TYPED_VIEW {
+                            // A typed array's element is its bytes: read them here, not through the
+                            // generic property path (the typed benchmarks live in this loop).
+                            let idx_at: Option<u64> = vm_index_from_f64(val_as_num(key))
+                            if idx_at is .Some(idx) {
+                                let tid: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+                                let got: Option<Slot> = vm_typed_elem_get(vm, tid, idx)
+                                if got is .Some(v) {
+                                    if keep {
+                                        vm.stack.push(obj)
+                                    }
+                                    vm.stack.push(v)
+                                    fast = true
+                                }
+                            }
+                        }
+                    }
+                    if !fast {
+                        let out: Option<Slot> = ops_get_elem(mut vm, obj, key)
+                        if out is .Some(r) {
+                            if keep {
+                                vm.stack.push(obj)
+                            }
+                            vm.stack.push(r)
+                        }
+                    }
+                } else if op == OP_SET_ELEM {
+                    let value: Slot = vm_pop(mut vm)
+                    let key: Slot = vm_pop(mut vm)
+                    let obj: Slot = vm_pop(mut vm)
+                    let fast: bool = false
+                    if val_is_num(key) && val_is_obj(obj) {
+                        let oid: u32 = val_as_id(obj)
+                        let okind: u8 = vm_obj_kind(vm, oid)
+                        if okind == KIND_ARRAY && (vm.heap.objs[oid.to_u64()].flags & (OBJ_SPARSE | OBJ_FROZEN | OBJ_SEALED | OBJ_NON_EXTENSIBLE)) == 0u8 {
+                            let idx_at: Option<u64> = vm_index_from_f64(val_as_num(key))
+                            if idx_at is .Some(idx) {
+                                let payload: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+                                let len: u64 = vm.heap.arrays[payload].len()
+                                if idx < len {
+                                    vm.heap.arrays[payload][idx] = value
+                                    fast = true
+                                } else if idx == len {
+                                    vm.heap.arrays[payload].push(value)
+                                    fast = true
+                                }
+                            }
+                        } else if okind == KIND_TYPED_VIEW {
+                            let idx_at: Option<u64> = vm_index_from_f64(val_as_num(key))
+                            if idx_at is .Some(idx) {
+                                let tid: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+                                fast = vm_typed_elem_set(mut vm, tid, idx, value)
+                            }
+                        }
+                    }
+                    if !fast {
+                        ops_set_elem(mut vm, obj, key, value)
+                    }
+                    vm.stack.push(value)
+                } else if op == OP_DEL_ELEM {
+                    let key: Slot = vm_pop(mut vm)
+                    let obj: Slot = vm_pop(mut vm)
+                    let out: Option<bool> = ops_del_elem(mut vm, obj, key)
+                    if out is .Some(r) {
+                        vm.stack.push(val_bool(r))
+                    } else {
+                        vm.stack.push(SLOT_FALSE)
+                    }
+                } else if op == OP_IN {
+                    let obj: Slot = vm_pop(mut vm)
+                    let key: Slot = vm_pop(mut vm)
+                    let out: Option<bool> = ops_in(mut vm, key, obj)
+                    if out is .Some(r) {
+                        vm.stack.push(val_bool(r))
+                    }
+                } else if op == OP_INSTANCEOF {
+                    let rhs: Slot = vm_pop(mut vm)
+                    let lhs: Slot = vm_pop(mut vm)
+                    let out: Option<bool> = ops_instanceof(mut vm, lhs, rhs)
+                    if out is .Some(r) {
+                        vm.stack.push(val_bool(r))
+                    }
+                } else if op == OP_TO_KEY {
+                    let v: Slot = vm_pop(mut vm)
+                    let out: Option<PropKey> = ops_to_prop_key(mut vm, v)
+                    if out is .Some(k) {
+                        if k.is_sym {
+                            vm.stack.push(val_sym(k.key))
+                        } else {
+                            vm.stack.push(val_str(k.key))
+                        }
+                    }
+                } else if op == OP_REQUIRE_COERCIBLE {
+                    let v: Slot = vm_peek(vm)
+                    if val_is_nullish(v) {
+                        vm_throw_type(mut vm, "Cannot read properties of a nullish value")
+                    }
+                } else if op == OP_GET_METHOD {
+                    let obj: Slot = vm_pop(mut vm)
+                    let out: Option<Slot> = ops_get_prop(mut vm, obj, a, false)
+                    if out is .Some(r) {
+                        vm.stack.push(obj)
+                        vm.stack.push(r)
+                    }
+                }
+            } else if op < 67u8 {
+                if op < 54u8 {
+                    if op == OP_NEW_OBJECT {
+                        let proto: i32 = vm.protos.object_proto.to_i32()
+                        let id: u32 = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, proto, 0u32)
+                        vm.stack.push(val_obj(id))
+                    } else if op == OP_NEW_ARRAY {
+                        let n: u64 = a.to_u64()
+                        let vals: Vec<Slot> = vm_take_args(mut vm, n)
+                        let proto: i32 = vm.protos.array_proto.to_i32()
+                        let id: u32 = heap_alloc_array(mut vm.heap, proto)
+                        let payload: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+                        let i: u64 = 0u64
+                        let total: u64 = vals.len()
+                        while i < total {
+                            vm.heap.arrays[payload].push(vals[i])
+                            i += 1u64
+                        }
+                        vm.stack.push(val_obj(id))
+                    } else if op == OP_ARRAY_PUSH {
+                        if a == 1u32 {
+                            let arr: Slot = vm_peek(vm)
+                            if val_is_obj(arr) {
+                                let oid: u32 = val_as_id(arr)
+                                if vm_obj_kind(vm, oid) == KIND_ARRAY {
+                                    let payload: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+                                    vm.heap.arrays[payload].push(SLOT_UNINIT)
+                                }
+                            }
+                        } else {
+                            let value: Slot = vm_pop(mut vm)
+                            let arr: Slot = vm_peek(vm)
+                            if val_is_obj(arr) {
+                                let oid: u32 = val_as_id(arr)
+                                if vm_obj_kind(vm, oid) == KIND_ARRAY {
+                                    let payload: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
+                                    vm.heap.arrays[payload].push(value)
+                                }
+                            }
+                        }
+                    } else if op == OP_ARRAY_SPREAD {
+                        let iterable: Slot = vm_pop(mut vm)
+                        let arr: Slot = vm_peek(vm)
+                        ops_array_spread(mut vm, arr, iterable)
+                    } else if op == OP_OBJECT_SPREAD {
+                        let src: Slot = vm_pop(mut vm)
+                        let target: Slot = vm_peek(vm)
+                        ops_object_spread(mut vm, target, src)
+                    } else if op == OP_OBJ_REST {
+                        let src: Slot = vm_pop(mut vm)
+                        let keys: Slot = vm_pop(mut vm)
+                        let out: Option<Slot> = ops_obj_rest(mut vm, src, keys)
+                        if out is .Some(r) {
+                            vm.stack.push(r)
+                        }
+                    } else if op == OP_DEFINE_FIELD {
+                        let value: Slot = vm_pop(mut vm)
+                        let obj: Slot = vm_peek(vm)
+                        vm_define_data_field(mut vm, obj, a, false, value)
+                        vm_stack_note_home(mut vm, value, obj)
+                    } else if op == OP_DEFINE_ELEM {
+                        let value: Slot = vm_pop(mut vm)
+                        let key: Slot = vm_pop(mut vm)
+                        let obj: Slot = vm_peek(vm)
+                        let out: Option<PropKey> = ops_to_prop_key(mut vm, key)
+                        if out is .Some(k) {
+                            vm_define_data_key(mut vm, obj, k, value)
+                            vm_stack_note_home(mut vm, value, obj)
+                        }
+                    } else if op == OP_DEFINE_ACCESSOR {
+                        let fn_slot: Slot = vm_pop(mut vm)
+                        let obj: Slot = vm_peek(vm)
+                        vm_define_accessor(mut vm, obj, a, false, fn_slot, b == 1u32)
+                    } else if op == OP_DEFINE_ACCESSOR_ELEM {
+                        let fn_slot: Slot = vm_pop(mut vm)
+                        let key: Slot = vm_pop(mut vm)
+                        let obj: Slot = vm_peek(vm)
+                        let out: Option<PropKey> = ops_to_prop_key(mut vm, key)
+                        if out is .Some(k) {
+                            vm_define_accessor_key(mut vm, obj, k, fn_slot, b == 1u32)
+                        }
+                    }
+                } else {
+                    if op == OP_CLOSURE {
+                        let made: Slot = vm_make_closure(mut vm, a, fi)
+                        vm.stack.push(made)
+                    } else if op == OP_CLASS {
+                        // `comp_class` evaluates the heritage first, so the stack is [parent, ctor]: the
+                        // constructor is on top.
+                        let ctor: Slot = vm_pop(mut vm)
+                        let parent: Slot = SLOT_UNDEF
+                        if b != 0u32 {
+                            parent = vm_pop(mut vm)
+                        }
+                        let out: Option<Slot> = ops_define_class(mut vm, ctor, parent, b != 0u32)
+                        if out is .Some(r) {
+                            if val_is_obj(parent) && val_is_obj(r) && vm_obj_kind(vm, val_as_id(r)) == KIND_CLOSURE {
+                                let payload: u64 = vm.heap.objs[val_as_id(r).to_u64()].payload.to_u64()
+                                vm.heap.closures[payload].class_parent = val_as_id(parent).to_i32()
+                            }
+                            vm.stack.push(r)
+                        }
+                    } else if op == OP_DEFINE_METHOD {
+                        let fn_slot: Slot = vm_pop(mut vm)
+                        let target: Slot = vm_pop(mut vm)
+                        let pk: PropKey = PropKey { key: a, is_sym: false }
+                        ops_define_method(mut vm, target, pk, fn_slot, b.to_u8())
+                        vm_note_method_home(mut vm, target, fn_slot, b.to_u8())
+                        vm.stack.push(target)
+                    } else if op == OP_DEFINE_METHOD_ELEM {
+                        let fn_slot: Slot = vm_pop(mut vm)
+                        let key: Slot = vm_pop(mut vm)
+                        let target: Slot = vm_pop(mut vm)
+                        let out: Option<PropKey> = ops_to_prop_key(mut vm, key)
+                        if out is .Some(k) {
+                            ops_define_method(mut vm, target, k, fn_slot, b.to_u8())
+                        }
+                        vm_note_method_home(mut vm, target, fn_slot, b.to_u8())
+                        vm.stack.push(target)
+                    } else if op == OP_SET_FIELDS {
+                        let fn_slot: Slot = vm_pop(mut vm)
+                        let cls: Slot = vm_pop(mut vm)
+                        if val_is_obj(cls) && val_is_obj(fn_slot) {
+                            let cid: u32 = val_as_id(cls)
+                            if vm_obj_kind(vm, cid) == KIND_CLOSURE {
+                                if a == 0u32 {
+                                    let payload: u64 = vm.heap.objs[cid.to_u64()].payload.to_u64()
+                                    vm.heap.closures[payload].fields_proto = val_as_id(fn_slot).to_i32()
+                                } else {
+                                    let key: u32 = str_intern(mut vm.strs, VM_STATIC_FIELDS_NAME)
+                                    obj_define_prop(mut vm.heap, cid, key, false, fn_slot, PROP_FIXED)
+                                }
+                            }
+                        }
+                        vm.stack.push(cls)
+                    } else if op == OP_INIT_FIELDS {
+                        let ctor_obj: Slot = vm.frames[fi].ctor_obj
+                        let this_val: Slot = vm.frames[fi].this_val
+                        let fn_id: i32 = vm_closure_fields(vm, ctor_obj)
+                        if fn_id >= 0i32 {
+                            let empty: Vec<Slot> = []
+                            let out: Option<Slot> = vm_call(mut vm, val_obj(fn_id.to_u32()), this_val, empty)
+                            if out is .Some(r) {
+                                vm.stack.push(r)
+                            } else {
+                                vm.stack.push(SLOT_UNDEF)
+                            }
+                        } else {
+                            vm.stack.push(SLOT_UNDEF)
+                        }
+                    } else if op == OP_INIT_STATIC {
+                        let cls: Slot = vm_pop(mut vm)
+                        let fn_slot: Slot = SLOT_UNDEF
+                        if val_is_obj(cls) {
+                            let cid: u32 = val_as_id(cls)
+                            if vm_obj_alive(vm, cid) {
+                                let key: u32 = str_intern(mut vm.strs, VM_STATIC_FIELDS_NAME)
+                                let got: Option<Prop> = obj_get_own(vm.heap, cid, key, false)
+                                if got is .Some(p) {
+                                    fn_slot = p.val
+                                }
+                            }
+                        }
+                        if val_is_obj(fn_slot) {
+                            let empty: Vec<Slot> = []
+                            let out: Option<Slot> = vm_call(mut vm, fn_slot, cls, empty)
+                            if out is .Some(r) {
+                                vm.stack.push(r)
+                            } else {
+                                vm.stack.push(SLOT_UNDEF)
+                            }
+                        } else {
+                            vm.stack.push(SLOT_UNDEF)
+                        }
+                    } else if op == OP_SUPER_CALL {
+                        let args: Vec<Slot> = []
+                        if a == 0xffff_ffffu32 {
+                            args = vm_take_args_array(mut vm)
+                        } else {
+                            args = vm_take_args(mut vm, a.to_u64())
+                        }
+                        let ctor: Slot = vm.frames[fi].ctor_obj
+                        let parent_id: i32 = vm_class_parent(vm, vm.frames[fi].callee_val)
+                        if parent_id < 0i32 {
+                            vm_throw_type(mut vm, "super() called in a class without a parent")
+                        } else {
+                            let inst: Slot = vm_new_instance(mut vm, ctor)
+                            if !vm.has_exception {
+                                let parent_slot: Slot = val_obj(parent_id.to_u32())
+                                let out: Option<Slot> = vm_call_ctor(mut vm, parent_slot, inst, args)
+                                if out is .Some(r) {
+                                    vm.stack.push(r)
+                                } else {
+                                    vm.stack.push(inst)
+                                }
+                            }
+                        }
+                    } else if op == OP_SUPER_BIND {
+                        let inst: Slot = vm_pop(mut vm)
+                        let slot: u64 = base + b.to_u64()
+                        if slot < vm.stack.len() {
+                            vm.stack[slot] = inst
+                        }
+                        if a != 0u32 {
+                            let cid: u32 = vm.cells.len().to_u32()
+                            vm.cells.push(inst)
+                            if slot < vm.stack.len() {
+                                vm.stack[slot] = val_u32(cid)
+                            }
+                        }
+                        vm.frames[fi].this_val = inst
+                    } else if op == OP_GET_SUPER {
+                        let computed: bool = (b & 1u32) != 0u32
+                        let keep: bool = (b & 2u32) != 0u32
+                        let key: Slot = SLOT_UNDEF
+                        if computed {
+                            key = vm_pop(mut vm)
+                        } else {
+                            key = val_str(a)
+                        }
+                        let recv: Slot = vm_pop(mut vm)
+                        let home_id: i32 = vm_home_object(vm)
+                        if home_id < 0i32 {
+                            vm_throw_type(mut vm, "'super' keyword unexpected here")
+                        } else {
+                            let out: Option<Slot> = ops_get_super(mut vm, val_obj(home_id.to_u32()), recv, key)
+                            if out is .Some(r) {
+                                if keep {
+                                    vm.stack.push(recv)
+                                }
+                                vm.stack.push(r)
+                            }
+                        }
+                    } else if op == OP_SET_SUPER {
+                        let computed: bool = (b & 1u32) != 0u32
+                        let value: Slot = vm_pop(mut vm)
+                        let key: Slot = SLOT_UNDEF
+                        if computed {
+                            key = vm_pop(mut vm)
+                        } else {
+                            key = val_str(a)
+                        }
+                        let recv: Slot = vm_pop(mut vm)
+                        let home_id: i32 = vm_home_object(vm)
+                        if home_id < 0i32 {
+                            vm_throw_type(mut vm, "'super' keyword unexpected here")
+                        } else {
+                            ops_set_super(mut vm, val_obj(home_id.to_u32()), recv, key, value)
+                        }
+                        vm.stack.push(value)
+                    } else if op == OP_CTOR_RETURN {
+                        let v: Slot = vm_pop(mut vm)
+                        let this_val: Slot = vm.frames[fi].this_val
+                        if val_is_obj(v) {
+                            vm_do_return(mut vm, v)
+                        } else if val_is_uninit(this_val) {
+                            vm_throw_ref(mut vm, "Must call super constructor in derived class before returning from it")
+                        } else {
+                            vm_do_return(mut vm, this_val)
+                        }
+                    } else if op == OP_DEFINE_CLASS_FIELD {
+                        let value: Slot = vm_pop(mut vm)
+                        let obj: Slot = vm_peek(vm)
+                        vm_define_data_field(mut vm, obj, a, false, value)
+                    }
+                }
+            } else {
+                if op < 72u8 {
+                    if op == OP_ADD {
+                        let rhs: Slot = vm_pop(mut vm)
+                        let lhs: Slot = vm_pop(mut vm)
+                        if val_is_num(lhs) && val_is_num(rhs) {
+                            vm.stack.push(val_num(val_as_num(lhs) + val_as_num(rhs)))
+                        } else {
+                            let sum: Option<Slot> = ops_add(mut vm, lhs, rhs)
+                            if sum is .Some(r) {
+                                vm.stack.push(r)
+                            }
+                        }
+                    } else if op == OP_SUB {
+                        let rhs: Slot = vm_pop(mut vm)
+                        let lhs: Slot = vm_pop(mut vm)
+                        if val_is_num(lhs) && val_is_num(rhs) {
+                            vm.stack.push(val_num(val_as_num(lhs) - val_as_num(rhs)))
+                        } else {
+                            let out: Option<Slot> = ops_sub(mut vm, lhs, rhs)
+                            if out is .Some(r) {
+                                vm.stack.push(r)
+                            }
+                        }
+                    } else if op == OP_MUL {
+                        let rhs: Slot = vm_pop(mut vm)
+                        let lhs: Slot = vm_pop(mut vm)
+                        if val_is_num(lhs) && val_is_num(rhs) {
+                            vm.stack.push(val_num(val_as_num(lhs) * val_as_num(rhs)))
+                        } else {
+                            let out: Option<Slot> = ops_mul(mut vm, lhs, rhs)
+                            if out is .Some(r) {
+                                vm.stack.push(r)
+                            }
+                        }
+                    } else if op == OP_DIV {
+                        let rhs: Slot = vm_pop(mut vm)
+                        let lhs: Slot = vm_pop(mut vm)
+                        if val_is_num(lhs) && val_is_num(rhs) {
+                            vm.stack.push(val_num(val_as_num(lhs) / val_as_num(rhs)))
+                        } else {
+                            let out: Option<Slot> = ops_div(mut vm, lhs, rhs)
+                            if out is .Some(r) {
+                                vm.stack.push(r)
+                            }
+                        }
+                    } else if op == OP_MOD {
+                        let rhs: Slot = vm_pop(mut vm)
+                        let lhs: Slot = vm_pop(mut vm)
+                        if val_is_num(lhs) && val_is_num(rhs) {
+                            vm.stack.push(val_num(val_as_num(lhs) % val_as_num(rhs)))
+                        } else {
+                            let out: Option<Slot> = ops_mod(mut vm, lhs, rhs)
+                            if out is .Some(r) {
+                                vm.stack.push(r)
+                            }
+                        }
+                    }
+                } else if op < 79u8 {
+                    if op == OP_POW {
+                        let rhs: Slot = vm_pop(mut vm)
+                        let lhs: Slot = vm_pop(mut vm)
+                        let out: Option<Slot> = ops_pow(mut vm, lhs, rhs)
+                        if out is .Some(r) {
+                            vm.stack.push(r)
+                        }
+                    } else if op == OP_BIT_AND {
+                        let rhs: Slot = vm_pop(mut vm)
+                        let lhs: Slot = vm_pop(mut vm)
+                        let out: Option<Slot> = ops_bitop(mut vm, op, lhs, rhs)
+                        if out is .Some(r) {
+                            vm.stack.push(r)
+                        }
+                    } else if op == OP_BIT_OR {
+                        let rhs: Slot = vm_pop(mut vm)
+                        let lhs: Slot = vm_pop(mut vm)
+                        let out: Option<Slot> = ops_bitop(mut vm, op, lhs, rhs)
+                        if out is .Some(r) {
+                            vm.stack.push(r)
+                        }
+                    } else if op == OP_BIT_XOR {
+                        let rhs: Slot = vm_pop(mut vm)
+                        let lhs: Slot = vm_pop(mut vm)
+                        let out: Option<Slot> = ops_bitop(mut vm, op, lhs, rhs)
+                        if out is .Some(r) {
+                            vm.stack.push(r)
+                        }
+                    } else if op == OP_SHL {
+                        let rhs: Slot = vm_pop(mut vm)
+                        let lhs: Slot = vm_pop(mut vm)
+                        let out: Option<Slot> = ops_bitop(mut vm, op, lhs, rhs)
+                        if out is .Some(r) {
+                            vm.stack.push(r)
+                        }
+                    } else if op == OP_SHR {
+                        let rhs: Slot = vm_pop(mut vm)
+                        let lhs: Slot = vm_pop(mut vm)
+                        let out: Option<Slot> = ops_bitop(mut vm, op, lhs, rhs)
+                        if out is .Some(r) {
+                            vm.stack.push(r)
+                        }
+                    } else if op == OP_USHR {
+                        let rhs: Slot = vm_pop(mut vm)
+                        let lhs: Slot = vm_pop(mut vm)
+                        let out: Option<Slot> = ops_bitop(mut vm, op, lhs, rhs)
+                        if out is .Some(r) {
+                            vm.stack.push(r)
+                        }
+                    }
+                } else if op < 87u8 {
+                    if op == OP_EQ {
+                        let rhs: Slot = vm_pop(mut vm)
+                        let lhs: Slot = vm_pop(mut vm)
+                        let out: Option<bool> = ops_loose_eq(mut vm, lhs, rhs)
+                        if out is .Some(r) {
+                            vm.stack.push(val_bool(r))
+                        }
+                    } else if op == OP_NE {
+                        let rhs: Slot = vm_pop(mut vm)
+                        let lhs: Slot = vm_pop(mut vm)
+                        let out: Option<bool> = ops_loose_eq(mut vm, lhs, rhs)
+                        if out is .Some(r) {
+                            vm.stack.push(val_bool(!r))
+                        }
+                    } else if op == OP_STRICT_EQ {
+                        let rhs: Slot = vm_pop(mut vm)
+                        let lhs: Slot = vm_pop(mut vm)
+                        vm.stack.push(val_bool(ops_strict_eq(vm, lhs, rhs)))
+                    } else if op == OP_STRICT_NE {
+                        let rhs: Slot = vm_pop(mut vm)
+                        let lhs: Slot = vm_pop(mut vm)
+                        vm.stack.push(val_bool(!ops_strict_eq(vm, lhs, rhs)))
+                    } else if op == OP_LT {
+                        let rhs: Slot = vm_pop(mut vm)
+                        let lhs: Slot = vm_pop(mut vm)
+                        if val_is_num(lhs) && val_is_num(rhs) {
+                            vm.stack.push(val_bool(val_as_num(lhs) < val_as_num(rhs)))
+                        } else {
+                            let out: Option<bool> = ops_lt(mut vm, lhs, rhs)
+                            if out is .Some(r) {
+                                vm.stack.push(val_bool(r))
+                            }
+                        }
+                    } else if op == OP_LE {
+                        let rhs: Slot = vm_pop(mut vm)
+                        let lhs: Slot = vm_pop(mut vm)
+                        if val_is_num(lhs) && val_is_num(rhs) {
+                            vm.stack.push(val_bool(val_as_num(lhs) <= val_as_num(rhs)))
+                        } else {
+                            let out: Option<bool> = ops_le(mut vm, lhs, rhs)
+                            if out is .Some(r) {
+                                vm.stack.push(val_bool(r))
+                            }
+                        }
+                    } else if op == OP_GT {
+                        let rhs: Slot = vm_pop(mut vm)
+                        let lhs: Slot = vm_pop(mut vm)
+                        if val_is_num(lhs) && val_is_num(rhs) {
+                            vm.stack.push(val_bool(val_as_num(lhs) > val_as_num(rhs)))
+                        } else {
+                            let out: Option<bool> = ops_lt(mut vm, rhs, lhs)
+                            if out is .Some(r) {
+                                vm.stack.push(val_bool(r))
+                            }
+                        }
+                    } else if op == OP_GE {
+                        let rhs: Slot = vm_pop(mut vm)
+                        let lhs: Slot = vm_pop(mut vm)
+                        if val_is_num(lhs) && val_is_num(rhs) {
+                            vm.stack.push(val_bool(val_as_num(lhs) >= val_as_num(rhs)))
+                        } else {
+                            let out: Option<bool> = ops_le(mut vm, rhs, lhs)
+                            if out is .Some(r) {
+                                vm.stack.push(val_bool(r))
+                            }
+                        }
+                    }
+                } else {
+                    if op == OP_NEG {
+                        let v: Slot = vm_pop(mut vm)
+                        if val_is_num(v) {
+                            vm.stack.push(val_num(-val_as_num(v)))
+                        } else if val_is_big(v) {
+                            let bi: u64 = val_as_id(v).to_u64()
+                            if bi < vm.heap.bigints.len() {
+                                let nb: BigIntVal = big_neg(vm.heap.bigints[bi].clone())
+                                let nid: u32 = heap_alloc_bigint(mut vm.heap, nb)
+                                vm.stack.push(val_big(nid))
+                            }
+                        } else {
+                            let num_slot: Option<Slot> = ops_to_numeric(mut vm, v)
+                            if num_slot is .Some(ns) {
+                                if val_is_big(ns) {
+                                    let bi: u64 = val_as_id(ns).to_u64()
+                                    let nb: BigIntVal = big_neg(vm.heap.bigints[bi].clone())
+                                    let nid: u32 = heap_alloc_bigint(mut vm.heap, nb)
+                                    vm.stack.push(val_big(nid))
+                                } else {
+                                    vm.stack.push(val_num(-val_as_num(ns)))
+                                }
+                            }
+                        }
+                    } else if op == OP_POS {
+                        let v: Slot = vm_pop(mut vm)
+                        let num: Option<f64> = ops_to_number(mut vm, v)
+                        if num is .Some(x) {
+                            vm.stack.push(val_num(x))
+                        }
+                    } else if op == OP_NOT {
+                        let v: Slot = vm_pop(mut vm)
+                        vm.stack.push(val_bool(!ops_truthy(vm, v)))
+                    } else if op == OP_BIT_NOT {
+                        let v: Slot = vm_pop(mut vm)
+                        if val_is_big(v) {
+                            let bi: u64 = val_as_id(v).to_u64()
+                            if bi < vm.heap.bigints.len() {
+                                let nb: BigIntVal = big_bitnot(vm.heap.bigints[bi].clone())
+                                let nid: u32 = heap_alloc_bigint(mut vm.heap, nb)
+                                vm.stack.push(val_big(nid))
+                            }
+                        } else {
+                            let num_slot: Option<Slot> = ops_to_numeric(mut vm, v)
+                            if num_slot is .Some(ns) {
+                                if val_is_big(ns) {
+                                    let bi: u64 = val_as_id(ns).to_u64()
+                                    let nb: BigIntVal = big_bitnot(vm.heap.bigints[bi].clone())
+                                    let nid: u32 = heap_alloc_bigint(mut vm.heap, nb)
+                                    vm.stack.push(val_big(nid))
+                                } else {
+                                    vm.stack.push(val_int(~val_to_int32(val_as_num(ns))))
+                                }
+                            }
+                        }
+                    } else if op == OP_TYPEOF {
+                        let v: Slot = vm_pop(mut vm)
+                        vm.stack.push(val_str(ops_typeof(mut vm, v)))
+                    } else if op == OP_INC {
+                        let v: Slot = vm_pop(mut vm)
+                        let out: Option<Slot> = ops_add(mut vm, v, val_int(1i32))
+                        if out is .Some(r) {
+                            vm.stack.push(r)
+                        }
+                    } else if op == OP_DEC {
+                        let v: Slot = vm_pop(mut vm)
+                        let out: Option<Slot> = ops_sub(mut vm, v, val_int(1i32))
+                        if out is .Some(r) {
+                            vm.stack.push(r)
+                        }
+                    } else if op == OP_TO_NUMERIC {
+                        let v: Slot = vm_pop(mut vm)
+                        let out: Option<Slot> = ops_to_numeric(mut vm, v)
+                        if out is .Some(r) {
+                            vm.stack.push(r)
+                        }
+                    } else if op == OP_CONCAT {
+                        let rhs: Slot = vm_pop(mut vm)
+                        let lhs: Slot = vm_pop(mut vm)
+                        let left: Option<u32> = ops_to_string(mut vm, lhs)
+                        if left is .Some(lid) {
+                            let right: Option<u32> = ops_to_string(mut vm, rhs)
+                            if right is .Some(rid) {
+                                let joined: u32 = str_concat(mut vm.strs, lid, rid)
+                                vm.stack.push(val_str(joined))
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if op < 117u8 {
+                if op < 105u8 {
+                    if op == OP_INC_LOCAL {
+                        let slot: u64 = base + a.to_u64()
+                        if slot < vm.stack.len() {
+                            let cur: Slot = vm.stack[slot]
+                            if val_is_num(cur) {
+                                vm.stack[slot] = val_num(val_as_num(cur) + 1.0f64)
+                            } else {
+                                let out: Option<Slot> = ops_add(mut vm, cur, val_int(1i32))
+                                if out is .Some(r) {
+                                    vm.stack[slot] = r
+                                }
+                            }
+                        }
+                    } else if op == OP_DEC_LOCAL {
+                        let slot: u64 = base + a.to_u64()
+                        if slot < vm.stack.len() {
+                            let cur: Slot = vm.stack[slot]
+                            if val_is_num(cur) {
+                                vm.stack[slot] = val_num(val_as_num(cur) - 1.0f64)
+                            } else {
+                                let out: Option<Slot> = ops_sub(mut vm, cur, val_int(1i32))
+                                if out is .Some(r) {
+                                    vm.stack[slot] = r
+                                }
+                            }
+                        }
+                    } else if op == OP_ADD_LOCAL_I {
+                        let slot: u64 = base + a.to_u64()
+                        if slot < vm.stack.len() {
+                            let cur: Slot = vm.stack[slot]
+                            let step: f64 = b.to_i32().to_f64()
+                            if val_is_num(cur) {
+                                vm.stack[slot] = val_num(val_as_num(cur) + step)
+                            } else {
+                                let out: Option<Slot> = ops_add(mut vm, cur, val_num(step))
+                                if out is .Some(r) {
+                                    vm.stack[slot] = r
+                                }
+                            }
+                        }
+                    } else if op == OP_SUB_LOCAL_I {
+                        let slot: u64 = base + a.to_u64()
+                        if slot < vm.stack.len() {
+                            let cur: Slot = vm.stack[slot]
+                            let step: f64 = b.to_i32().to_f64()
+                            if val_is_num(cur) {
+                                vm.stack[slot] = val_num(val_as_num(cur) - step)
+                            } else {
+                                let out: Option<Slot> = ops_sub(mut vm, cur, val_num(step))
+                                if out is .Some(r) {
+                                    vm.stack[slot] = r
+                                }
+                            }
+                        }
+                    } else if op == OP_FOR_LOOP_LT {
+                        let bound: Slot = vm_pop(mut vm)
+                        let slot: u64 = base + a.to_u64()
+                        let cur: Slot = SLOT_UNDEF
+                        if slot < vm.stack.len() {
+                            cur = vm.stack[slot]
+                        }
+                        let keep: bool = true
+                        if val_is_num(cur) && val_is_num(bound) {
+                            keep = val_as_num(cur) < val_as_num(bound)
+                        } else {
+                            let out: Option<bool> = ops_lt(mut vm, cur, bound)
+                            if out is .Some(r) {
+                                keep = r
+                            }
+                        }
+                        if !keep && !vm.has_exception {
+                            vm.frames[fi].pc = b
+                        }
+                    } else if op == OP_FOR_LOOP_LE {
+                        let bound: Slot = vm_pop(mut vm)
+                        let slot: u64 = base + a.to_u64()
+                        let cur: Slot = SLOT_UNDEF
+                        if slot < vm.stack.len() {
+                            cur = vm.stack[slot]
+                        }
+                        let keep: bool = true
+                        if val_is_num(cur) && val_is_num(bound) {
+                            keep = val_as_num(cur) <= val_as_num(bound)
+                        } else {
+                            let out: Option<bool> = ops_le(mut vm, cur, bound)
+                            if out is .Some(r) {
+                                keep = r
+                            }
+                        }
+                        if !keep && !vm.has_exception {
+                            vm.frames[fi].pc = b
+                        }
+                    } else if op == OP_ADD_I {
+                        let rhs: Slot = vm_pop(mut vm)
+                        let step: f64 = a.to_i32().to_f64()
+                        if val_is_num(rhs) {
+                            vm.stack.push(val_num(val_as_num(rhs) + step))
+                        } else {
+                            let out: Option<Slot> = ops_add(mut vm, rhs, val_num(step))
+                            if out is .Some(r) {
+                                vm.stack.push(r)
+                            }
+                        }
+                    } else if op == OP_MUL_I {
+                        let rhs: Slot = vm_pop(mut vm)
+                        let step: f64 = a.to_i32().to_f64()
+                        if val_is_num(rhs) {
+                            vm.stack.push(val_num(val_as_num(rhs) * step))
+                        } else {
+                            let out: Option<Slot> = ops_mul(mut vm, rhs, val_num(step))
+                            if out is .Some(r) {
+                                vm.stack.push(r)
+                            }
+                        }
+                    } else if op == OP_MOD_I {
+                        let rhs: Slot = vm_pop(mut vm)
+                        let step: f64 = a.to_i32().to_f64()
+                        if val_is_num(rhs) {
+                            vm.stack.push(val_num(val_as_num(rhs) % step))
+                        } else {
+                            let out: Option<Slot> = ops_mod(mut vm, rhs, val_num(step))
+                            if out is .Some(r) {
+                                vm.stack.push(r)
+                            }
+                        }
+                    }
+                } else {
+                    if op < 112u8 {
+                        if op == OP_JUMP {
+                            vm.frames[fi].pc = a
+                        } else if op == OP_JUMP_IF_FALSE {
+                            let cond: Slot = vm_pop(mut vm)
+                            if !ops_truthy(vm, cond) {
+                                vm.frames[fi].pc = a
+                            }
+                        } else if op == OP_JUMP_IF_TRUE {
+                            let cond: Slot = vm_pop(mut vm)
+                            if ops_truthy(vm, cond) {
+                                vm.frames[fi].pc = a
+                            }
+                        } else if op == OP_JUMP_IF_FALSE_KEEP {
+                            let cond: Slot = vm_peek(vm)
+                            if !ops_truthy(vm, cond) {
+                                vm.frames[fi].pc = a
+                            } else {
+                                let _ = vm_pop(mut vm)
+                            }
+                        } else if op == OP_JUMP_IF_TRUE_KEEP {
+                            let cond: Slot = vm_peek(vm)
+                            if ops_truthy(vm, cond) {
+                                vm.frames[fi].pc = a
+                            } else {
+                                let _ = vm_pop(mut vm)
+                            }
+                        } else if op == OP_JUMP_IF_NOT_NULLISH_KEEP {
+                            let cond: Slot = vm_peek(vm)
+                            if !val_is_nullish(cond) {
+                                // `comp_chain` lowers `?.` as "keep and jump", landing on the `OP_POP` that drops
+                                // the receiver an optional chain no longer needs; the member read that follows
+                                // wants that receiver. Land on the read itself when that is the shape.
+                                let tgt: u64 = a.to_u64()
+                                let cnt: u64 = vm.program.protos[at].code.len()
+                                if tgt < cnt && vm.program.protos[at].code[tgt].op == OP_POP && tgt + 1u64 < cnt {
+                                    let nxt: u8 = vm.program.protos[at].code[tgt + 1u64].op
+                                    if nxt == OP_GET_PROP || nxt == OP_GET_ELEM || nxt == OP_GET_METHOD || nxt == OP_GET_SUPER {
+                                        vm.frames[fi].pc = (tgt + 1u64).to_u32()
+                                    } else {
+                                        vm.frames[fi].pc = a
+                                    }
+                                } else {
+                                    vm.frames[fi].pc = a
+                                }
+                            } else {
+                                let _ = vm_pop(mut vm)
+                            }
+                        } else if op == OP_JUMP_IF_NOT_UNDEF {
+                            let cond: Slot = vm_peek(vm)
+                            if !val_is_undef(cond) {
+                                vm.frames[fi].pc = a
+                            } else {
+                                let _ = vm_pop(mut vm)
+                            }
+                        }
+                    } else {
+                        if op == OP_CALL {
+                            let args: Vec<Slot> = vm_take_args(mut vm, a.to_u64())
+                            let callee: Slot = vm_pop(mut vm)
+                            let this_val: Slot = vm_pop(mut vm)
+                            // A plain synchronous closure is entered by pushing its frame here and letting this
+                            // same loop run it: the call costs no host stack, so deep recursion stops at the
+                            // call-depth RangeError instead of the host's own stack limit.
+                            let ck: u8 = vm_fast_callee_kind(vm, callee)
+                            if ck == 1u8 {
+                                let _ = vm_push_closure_frame(mut vm, callee, this_val, args, FRAME_NORMAL, 0u32, false, SLOT_UNDEF)
+                            } else {
+                                let out: Option<Slot> = vm_call(mut vm, callee, this_val, args)
+                                if out is .Some(r) {
+                                    vm.stack.push(r)
+                                }
+                            }
+                        } else if op == OP_CALL_SPREAD {
+                            let args: Vec<Slot> = vm_take_args_array(mut vm)
+                            let callee: Slot = vm_pop(mut vm)
+                            let this_val: Slot = vm_pop(mut vm)
+                            let out: Option<Slot> = vm_call(mut vm, callee, this_val, args)
+                            if out is .Some(r) {
+                                vm.stack.push(r)
+                            }
+                        } else if op == OP_NEW {
+                            let args: Vec<Slot> = vm_take_args(mut vm, a.to_u64())
+                            let callee: Slot = vm_pop(mut vm)
+                            // A class constructor binds its own `this` (or leaves it uninitialised until
+                            // `super()`) and returns through `OP_CTOR_RETURN`, so its frame runs in this loop.
+                            if vm_fast_callee_kind_is_ctor(vm, callee) {
+                                let derived: bool = vm_fast_ctor_derived(vm, callee)
+                                let this_arg: Slot = if derived { SLOT_UNINIT } else { vm_new_instance(mut vm, callee) }
+                                if !vm.has_exception {
+                                    let _ = vm_push_closure_frame(mut vm, callee, this_arg, args, FRAME_NORMAL, 0u32, true, callee)
+                                }
+                            } else {
+                                let out: Option<Slot> = vm_construct(mut vm, callee, args)
+                                if out is .Some(r) {
+                                    vm.stack.push(r)
+                                }
+                            }
+                        } else if op == OP_NEW_SPREAD {
+                            let args: Vec<Slot> = vm_take_args_array(mut vm)
+                            let callee: Slot = vm_pop(mut vm)
+                            let out: Option<Slot> = vm_construct(mut vm, callee, args)
+                            if out is .Some(r) {
+                                vm.stack.push(r)
+                            }
+                        } else if op == OP_RETURN {
+                            let v: Slot = vm_pop(mut vm)
+                            vm_do_return(mut vm, v)
+                        }
+                    }
+                }
+            } else {
+                if op < 127u8 {
+                    if op == OP_GEN_START {
+                        let _ = vm_pop(mut vm)
+                        let _ = vm_pop(mut vm)
+                    } else if op == OP_AWAIT {
+                        let awaited: Slot = vm_pop(mut vm)
+                        vm_suspend_await(mut vm, awaited)
+                    } else if op == OP_YIELD {
+                        vm_op_yield(mut vm, fi)
+                    } else if op == OP_YIELD_STAR {
+                        vm_op_yield_star(mut vm, fi)
+                    } else if op == OP_GET_ITER {
+                        let iterable: Slot = vm_pop(mut vm)
+                        if a == 5u32 {
+                            let keys: Slot = iter_for_in_keys(mut vm, iterable)
+                            vm.stack.push(keys)
+                        } else if a == 4u32 {
+                            let out: Option<Slot> = iter_get_async(mut vm, iterable)
+                            if out is .Some(it) {
+                                vm.stack.push(it)
+                            }
+                        } else {
+                            let out: Option<Slot> = iter_get(mut vm, iterable)
+                            if out is .Some(it) {
+                                vm.stack.push(it)
+                            }
+                        }
+                    } else if op == OP_GET_ASYNC_ITER {
+                        let iterable: Slot = vm_pop(mut vm)
+                        let out: Option<Slot> = iter_get_async(mut vm, iterable)
+                        if out is .Some(it) {
+                            vm.stack.push(it)
+                        }
+                    } else if op == OP_ITER_NEXT {
+                        let slot: u64 = base + a.to_u64()
+                        let it: Slot = SLOT_UNDEF
+                        if slot < vm.stack.len() {
+                            it = vm.stack[slot]
+                        }
+                        let stepped: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
+                        if stepped is .Some(pair) {
+                            if pair.1 {
+                                vm.stack.push(SLOT_UNDEF)
+                            } else {
+                                vm.stack.push(pair.0)
+                            }
+                        }
+                    } else if op == OP_ITER_STEP {
+                        let slot: u64 = base + a.to_u64()
+                        let it: Slot = SLOT_UNDEF
+                        if slot < vm.stack.len() {
+                            it = vm.stack[slot]
+                        }
+                        let stepped: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
+                        let finished: bool = false
+                        if stepped is .Some(pair) {
+                            if pair.1 {
+                                finished = true
+                            } else {
+                                vm.stack.push(pair.0)
+                            }
+                        }
+                        if finished && vm.frames.len() > 0u64 {
+                            let cur: u64 = vm.frames.len() - 1u64
+                            vm.frames[cur].pc = b
+                        }
+                    } else if op == OP_ITER_REST {
+                        let slot: u64 = base + a.to_u64()
+                        let it: Slot = SLOT_UNDEF
+                        if slot < vm.stack.len() {
+                            it = vm.stack[slot]
+                        }
+                        let rest: Vec<Slot> = []
+                        let going: bool = true
+                        while going {
+                            let stepped: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
+                            if stepped is .Some(pair) {
+                                if pair.1 {
+                                    going = false
+                                } else {
+                                    rest.push(pair.0)
+                                }
+                            } else {
+                                going = false
+                            }
+                        }
+                        let arr: Slot = vm_args_array(mut vm, rest, 0u64)
+                        vm.stack.push(arr)
+                    } else if op == OP_ITER_CLOSE {
+                        let slot: u64 = base + a.to_u64()
+                        let it: Slot = SLOT_UNDEF
+                        if slot < vm.stack.len() {
+                            it = vm.stack[slot]
+                        }
+                        iter_close(mut vm, it)
+                    }
+                } else {
+                    if op == OP_FOR_IN {
+                        let slot: u64 = base + a.to_u64()
+                        let it: Slot = SLOT_UNDEF
+                        if slot < vm.stack.len() {
+                            it = vm.stack[slot]
+                        }
+                        let stepped: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
+                        let finished: bool = false
+                        if stepped is .Some(pair) {
+                            if pair.1 {
+                                finished = true
+                            } else {
+                                vm.stack.push(pair.0)
+                            }
+                        }
+                        if finished && vm.frames.len() > 0u64 {
+                            let cur: u64 = vm.frames.len() - 1u64
+                            vm.frames[cur].pc = b
+                        }
+                    } else if op == OP_PUSH_CATCH {
+                        let h: Handler = Handler {
+                            pc: a
+                            sp: vm.stack.len().to_u32()
+                            is_finally: false
+                            frame_idx: fi.to_u32()
+                        }
+                        vm.handlers.push(h)
+                    } else if op == OP_PUSH_FINALLY {
+                        let h: Handler = Handler {
+                            pc: a
+                            sp: vm.stack.len().to_u32()
+                            is_finally: true
+                            frame_idx: fi.to_u32()
+                        }
+                        vm.handlers.push(h)
+                    } else if op == OP_POP_TRY {
+                        let hbase: u64 = vm.frames[fi].hbase.to_u64()
+                        if vm.handlers.len() > hbase {
+                            let keep: u64 = vm.handlers.len() - 1u64
+                            vm.handlers.truncate(keep)
+                        }
+                    } else if op == OP_THROW {
+                        let v: Slot = vm_pop(mut vm)
+                        vm_throw(mut vm, v)
+                    } else if op == OP_THROW_CONST {
+                        let msg: str = str_get_utf8(vm.strs, a)
+                        if msg.contains("is not defined") {
+                            vm_throw_ref(mut vm, msg)
+                        } else {
+                            vm_throw_type(mut vm, msg)
+                        }
+                    } else if op == OP_THROW_REF {
+                        let msg: str = str_get_utf8(vm.strs, a)
+                        vm_throw_ref(mut vm, msg)
+                    } else if op == OP_THROW_TYPE {
+                        let msg: str = str_get_utf8(vm.strs, a)
+                        vm_throw_type(mut vm, msg)
+                    } else if op == OP_THROW_UNSUPPORTED {
+                        let msg: str = str_get_utf8(vm.strs, a)
+                        vm_throw_syntax(mut vm, msg)
+                    } else if op == OP_IMPORT {
+                        vm_op_import(mut vm, a)
+                    }
+                }
+            }
+        }
+        if vm.has_exception {
+            vm_unwind_to(mut vm, stop)
+        }
+        if vm.has_fatal {
+            return
+        }
+    }
+}
+// ---------------------------------------------------------------------------
+// Literal, class and module helpers used by the dispatch loop
+// ---------------------------------------------------------------------------
+
+/// Defines (or redefines) an own data property with the ordinary literal flags.
+fn vm_define_data_field(mut vm: Vm, obj: Slot, key_id: u32, is_sym: bool, value: Slot) {
+    if !val_is_obj(obj) {
+        return
+    }
+    let id: u32 = val_as_id(obj)
+    if !vm_obj_alive(vm, id) {
+        return
+    }
+    obj_define_prop(mut vm.heap, id, key_id, is_sym, value, PROP_ENUM | PROP_WRIT)
+}
+
+fn vm_define_data_key(mut vm: Vm, obj: Slot, key: PropKey, value: Slot) {
+    vm_define_data_field(mut vm, obj, key.key, key.is_sym, value)
+}
+
+/// Defines or extends an own accessor property at a string or symbol key.
+fn vm_define_accessor(mut vm: Vm, obj: Slot, key_id: u32, is_sym: bool, fn_slot: Slot, is_setter: bool) {
+    if !val_is_obj(obj) {
+        return
+    }
+    let id: u32 = val_as_id(obj)
+    if !vm_obj_alive(vm, id) {
+        return
+    }
+    let existing: Option<Prop> = obj_get_own(vm.heap, id, key_id, is_sym)
+    if existing is .Some(p) {
+        if (p.flags & PROP_ACCESSOR) != 0u8 {
+            let acc_id: u32 = val_as_id(p.val)
+            if acc_id.to_u64() < vm.heap.accessors.len() {
+                if is_setter {
+                    vm.heap.accessors[acc_id.to_u64()].set = fn_slot
+                } else {
+                    vm.heap.accessors[acc_id.to_u64()].get = fn_slot
+                }
+            }
+            return
+        }
+    }
+    let get_slot: Slot = SLOT_UNDEF
+    let set_slot: Slot = SLOT_UNDEF
+    if is_setter {
+        set_slot = fn_slot
+    } else {
+        get_slot = fn_slot
+    }
+    let acc: u32 = heap_alloc_accessor(mut vm.heap, get_slot, set_slot)
+    obj_define_prop(mut vm.heap, id, key_id, is_sym, Slot { raw: acc.to_u64() }, PROP_ENUM | PROP_ACCESSOR)
+}
+
+fn vm_define_accessor_key(mut vm: Vm, obj: Slot, key: PropKey, fn_slot: Slot, is_setter: bool) {
+    vm_define_accessor(mut vm, obj, key.key, key.is_sym, fn_slot, is_setter)
+}
+
+/// Records `holder` as a closure's home object when the closure is defined as its method
+/// (the object-literal `super` rule).
+fn vm_stack_note_home(mut vm: Vm, value: Slot, holder: Slot) {
+    if !val_is_obj(value) || !val_is_obj(holder) {
+        return
+    }
+    let fid: u32 = val_as_id(value)
+    if vm_obj_kind(vm, fid) != KIND_CLOSURE {
+        return
+    }
+    let payload: u64 = vm.heap.objs[fid.to_u64()].payload.to_u64()
+    if vm.heap.closures[payload].home_obj < 0i32 {
+        vm.heap.closures[payload].home_obj = val_as_id(holder).to_i32()
+    }
+}
+
+/// Records the class member's home object so `super.x` inside a method resolves on the class
+/// prototype (or the constructor itself for a static member).
+fn vm_note_method_home(mut vm: Vm, target: Slot, fn_slot: Slot, flags: u8) needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if !val_is_obj(target) || !val_is_obj(fn_slot) {
+        return
+    }
+    let fid: u32 = val_as_id(fn_slot)
+    if vm_obj_kind(vm, fid) != KIND_CLOSURE {
+        return
+    }
+    let payload: u64 = vm.heap.objs[fid.to_u64()].payload.to_u64()
+    if vm.heap.closures[payload].home_obj >= 0i32 {
+        return
+    }
+    let mut_home: i32 = -1i32
+    if (flags & METHOD_STATIC) != 0u8 {
+        mut_home = val_as_id(target).to_i32()
+    } else {
+        let got: Option<Slot> = ops_get_prop(mut vm, target, ATOM_PROTOTYPE, false)
+        if got is .Some(pt) {
+            if val_is_obj(pt) {
+                mut_home = val_as_id(pt).to_i32()
+            }
+        }
+    }
+    if mut_home >= 0i32 {
+        vm.heap.closures[payload].home_obj = mut_home
+    }
+}
+
+/// Runs a parent constructor over an already-created instance (`super(...)`).
+fn vm_call_ctor(mut vm: Vm, ctor: Slot, this_val: Slot, args: Vec<Slot>) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if !val_is_obj(ctor) {
+        return vm_construct(mut vm, ctor, args)
+    }
+    if vm_obj_kind(vm, val_as_id(ctor)) != KIND_CLOSURE {
+        return vm_construct(mut vm, ctor, args)
+    }
+    vm_invoke_closure(mut vm, ctor, this_val, args, true, ctor)
+}
+
+/// `yield*`: delegates to the iterator in `GenObj.delegate_iter`, re-entering this instruction on
+/// each resume; the finished iterator's value becomes the expression value.
+fn vm_op_yield_star(mut vm: Vm, fi: u64) needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    let gen_id: u32 = vm.frames[fi].aux_id
+    if !vm_obj_alive(vm, gen_id) {
+        vm_throw_type(mut vm, "'yield*' outside a generator")
+        return
+    }
+    let payload: u64 = vm.heap.objs[gen_id.to_u64()].payload.to_u64()
+    let resumed: bool = vm.heap.generators[payload].saved.yield_pc == VM_YIELD_MARK
+    let send: Slot = SLOT_UNDEF
+    let it: Slot = SLOT_UNDEF
+    if resumed {
+        vm.heap.generators[payload].saved.yield_pc = 0u32
+        let req_slot: Slot = vm_pop(mut vm)
+        let req: u32 = 0u32
+        if val_is_num(req_slot) {
+            req = val_as_num(req_slot).to_u32()
+        }
+        let arg: Slot = vm_pop(mut vm)
+        if req == 2u32 {
+            let deleg: Slot = vm.heap.generators[payload].delegate_iter
+            vm.heap.generators[payload].delegate_iter = SLOT_UNDEF
+            if val_is_obj(deleg) {
+                iter_close(mut vm, deleg)
+            }
+            vm_throw(mut vm, arg)
+            return
+        }
+        if req == 1u32 {
+            let deleg: Slot = vm.heap.generators[payload].delegate_iter
+            vm.heap.generators[payload].delegate_iter = SLOT_UNDEF
+            if val_is_obj(deleg) {
+                iter_close(mut vm, deleg)
+            }
+            vm.heap.generators[payload].state = GEN_COMPLETED
+            vm.program_result = arg
+            vm_pop_frame(mut vm)
+            return
+        }
+        send = arg
+        it = vm.heap.generators[payload].delegate_iter
+    } else {
+        let iterable: Slot = vm_pop(mut vm)
+        let opened: Option<Slot> = iter_get(mut vm, iterable)
+        if opened is .Some(found) {
+            it = found
+            vm.heap.generators[payload].delegate_iter = found
+        } else {
+            return
+        }
+    }
+    if !val_is_obj(it) {
+        vm_throw_type(mut vm, "'yield*' operand is not iterable")
+        return
+    }
+    let stepped: Option<(Slot, bool)> = iter_next(mut vm, it, send)
+    if stepped is .Some(pair) {
+        if pair.1 {
+            vm.heap.generators[payload].delegate_iter = SLOT_UNDEF
+            vm.stack.push(pair.0)
+        } else {
+            let back: u32 = vm.frames[fi].pc
+            if back > 0u32 {
+                vm.frames[fi].pc = back - 1u32
+            }
+            let saved: SavedFrame = vm_save_frame(vm, fi)
+            vm.heap.generators[payload].saved = saved
+            vm.heap.generators[payload].saved.yield_pc = VM_YIELD_MARK
+            vm.heap.generators[payload].state = GEN_SUSPENDED_YIELD
+            vm.program_result = pair.0
+            vm_pop_frame(mut vm)
+        }
+    }
+}
+
+/// `import`: a static import binds an (empty) namespace object; a dynamic one resolves a promise
+/// with it. Module linking is a host concern outside this VM.
+fn vm_op_import(mut vm: Vm, a: u32) needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if a == 0xffff_ffffu32 {
+        let _ = vm_pop(mut vm)
+        let pid: u32 = prom_new(mut vm)
+        if pid == VM_NO_PROMISE {
+            return
+        }
+        let proto: i32 = vm.protos.object_proto.to_i32()
+        let ns: u32 = heap_alloc_namespace(mut vm.heap, proto, 0u32)
+        prom_resolve(mut vm, pid, val_obj(ns))
+        vm.stack.push(val_obj(pid))
+        return
+    }
+    let proto: i32 = vm.protos.object_proto.to_i32()
+    let ns: u32 = heap_alloc_namespace(mut vm.heap, proto, 0u32)
+    vm.stack.push(val_obj(ns))
+}

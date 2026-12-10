@@ -1,0 +1,1362 @@
+/// Unit tests for the pure-Blood bounded-backtracking `-P` regex engine (`regex_pcre.blood`).
+namespace regex;
+
+priv fn pcre_refused(pat: str) -> bool {
+    try {
+        let _ = compile_pcre(pat)?;
+        false
+    } catch {
+        Refused { .. } => true
+    }
+}
+
+priv fn pcre_span_eq(got: Option<Span>, lo: u64, hi: u64) -> bool {
+    match got {
+        .Some(sp) => sp.lo == lo && sp.hi == hi,
+        .None => false,
+    }
+}
+
+priv fn pcre_repeat_str(ch: str, count: u64) -> str {
+    let s: str = "";
+    for _i: u64 in 0..count { s.push(ch) };
+    s
+}
+
+test "pcre needs_pcre detects lookarounds and backrefs without false positives" {
+    assert needs_pcre("(?=foo)bar");
+    assert needs_pcre("(?!foo)bar");
+    assert needs_pcre("(?<=foo)bar");
+    assert needs_pcre("(?<!foo)bar");
+    assert needs_pcre("(\\w+)\\s+\\1");
+    assert needs_pcre("(a)(b)\\2\\1");
+    assert needs_pcre("(a)(b)(c)(d)(e)(f)(g)(h)(i)\\9");
+    assert needs_pcre("(?<w>\\w+)\\k<w>");
+    assert needs_pcre("[a\\\\]\\1");
+
+    // Standard patterns, escapes, classes, comments, and named captures must stay on the fast path.
+    assert !needs_pcre("foo|bar+");
+    assert !needs_pcre("(?:foo)bar");
+    assert !needs_pcre("(?i)foo");
+    assert !needs_pcre("(?<name>foo)");
+    assert !needs_pcre("(?P<name>foo)");
+    assert !needs_pcre("\\(?=foo\\)");
+    assert !needs_pcre("\\\\1");
+    assert !needs_pcre("foo\\0bar");
+    assert !needs_pcre("[\\1(?=a)(?!b)(?<=c)(?<!d)]");
+    assert !needs_pcre("[]\\1(?=a)]");
+    assert !needs_pcre("[^]\\1(?=a)]");
+    assert !needs_pcre("[[:alpha:]\\1]");
+    assert !needs_pcre("(?#(?=comment\\)\\1)abc");
+    assert needs_pcre("(?#comment)\\1");
+}
+
+test "pcre positive lookahead basic and chained assertions" {
+    let m: PcreMatcher = compile_pcre("foo(?=bar)")?;
+    assert pcre_span_eq(m.find("foobar"), 0, 3);
+    assert pcre_span_eq(m.find("xxfoobaz foobar"), 9, 12);
+    assert !m.is_match("foobaz");
+
+    // Password-style chained lookaheads.
+    let pw: PcreMatcher = compile_pcre("^(?=.*[a-z])(?=.*[A-Z])(?=.*\\d).{8,}$")?;
+    assert pw.is_match("Abcdef12");
+    assert !pw.is_match("abcdef12");
+    assert !pw.is_match("ABCDEF12");
+    assert !pw.is_match("Abcdefgh");
+    assert !pw.is_match("Ab1");
+}
+
+test "pcre negative lookahead excludes multi-character suffixes without leaking captures" {
+    let m: PcreMatcher = compile_pcre("foo(?!bar)")?;
+    assert pcre_span_eq(m.find("foobaz"), 0, 3);
+    assert pcre_span_eq(m.find("foobar foobaz"), 7, 10);
+    assert pcre_span_eq(m.find("foo"), 0, 3);
+    assert !m.is_match("foobar");
+
+    // Capture inside a failing negative lookahead must remain unset.
+    let c: PcreMatcher = compile_pcre("(?!(ab)c)(a.)")?;
+    match c.captures_at("abd", 0) {
+        .Some(groups) => {
+            assert groups.len() == 3;
+            assert pcre_span_eq(groups[0], 0, 2);
+            assert groups[1] is .None;
+            assert pcre_span_eq(groups[2], 0, 2);
+        },
+        .None => assert false,
+    };
+}
+
+test "pcre positive lookbehind fixed-width including find_at context" {
+    let m: PcreMatcher = compile_pcre("(?<=foo)bar")?;
+    assert pcre_span_eq(m.find("foobar"), 3, 6);
+    assert pcre_span_eq(m.find("bar foobar"), 7, 10);
+    assert !m.is_match("bar");
+    assert !m.is_match("fobar");
+
+    // find_at starts at byte 3 while lookbehind still inspects bytes 0..3.
+    assert pcre_span_eq(m.find_at("foobar", 3), 3, 6);
+    assert m.find_at("foobar", 4) is .None;
+
+    let digits: PcreMatcher = compile_pcre("(?<=\\d\\d)[a-z]+")?;
+    assert pcre_span_eq(digits.find("x9a 42hello"), 6, 11);
+}
+
+test "pcre negative lookbehind fixed-width including start of text" {
+    let m: PcreMatcher = compile_pcre("(?<!foo)bar")?;
+    assert pcre_span_eq(m.find("bar"), 0, 3);
+    assert pcre_span_eq(m.find("foobar bazbar"), 10, 13);
+    assert !m.is_match("foobar");
+
+    let not_esc: PcreMatcher = compile_pcre("(?<!\\\\)\"")?;
+    assert pcre_span_eq(not_esc.find("\\\"hello\""), 7, 8);
+    assert pcre_span_eq(not_esc.find("\"hi\""), 0, 1);
+}
+
+test "pcre positive lookbehind bounded variable-width" {
+    let alt_lb: PcreMatcher = compile_pcre("(?<=foo|barbaz)X")?;
+    assert pcre_span_eq(alt_lb.find("fooX"), 3, 4);
+    assert pcre_span_eq(alt_lb.find("barbazX"), 6, 7);
+    assert !alt_lb.is_match("barX");
+    assert !alt_lb.is_match("X");
+
+    let opt_lb: PcreMatcher = compile_pcre("(?<=ab?c)Z")?;
+    assert pcre_span_eq(opt_lb.find("acZ"), 2, 3);
+    assert pcre_span_eq(opt_lb.find("abcZ"), 3, 4);
+    assert !opt_lb.is_match("abbcZ");
+
+    let opt_empty_lb: PcreMatcher = compile_pcre("(?<=foo|)bar")?;
+    assert pcre_span_eq(opt_empty_lb.find("bar"), 0, 3);
+    assert pcre_span_eq(opt_empty_lb.find("foobar"), 3, 6);
+
+    let rep_lb: PcreMatcher = compile_pcre("(?<=a{1,4})b")?;
+    assert pcre_span_eq(rep_lb.find("ab"), 1, 2);
+    assert pcre_span_eq(rep_lb.find("aaaab"), 4, 5);
+    assert !rep_lb.is_match("b");
+
+    // Capture inside bounded variable-width lookbehind takes longest available prefix.
+    let cap_lb: PcreMatcher = compile_pcre("(?<=(\\d{1,3}))x")?;
+    match cap_lb.captures_at("123x", 0) {
+        .Some(groups) => {
+            assert pcre_span_eq(groups[0], 3, 4);
+            assert pcre_span_eq(groups[1], 0, 3);
+        },
+        .None => assert false,
+    };
+}
+
+test "pcre negative lookbehind bounded variable-width" {
+    let m: PcreMatcher = compile_pcre("(?<!foo|barbaz)qux")?;
+    assert !m.is_match("fooqux");
+    assert !m.is_match("barbazqux");
+    assert pcre_span_eq(m.find("barqux"), 3, 6);
+    assert pcre_span_eq(m.find("qux"), 0, 3);
+
+    let m2: PcreMatcher = compile_pcre("(?<!a{1,3})b")?;
+    assert pcre_span_eq(m2.find("b"), 0, 1);
+    assert pcre_span_eq(m2.find("xb"), 1, 2);
+    assert !m2.is_match("ab");
+    assert !m2.is_match("aaab");
+}
+
+test "pcre unbounded lookbehind is refused cleanly" {
+    assert pcre_refused("(?<=a+)b");
+    assert pcre_refused("(?<!a*)b");
+    assert pcre_refused("(?<=a{1,})b");
+    assert pcre_refused("(?<=a{0,300})b");
+    assert pcre_refused("(\\w+)(?<=\\1)");
+}
+
+test "pcre backreference \\1 matches repeated words and delimited strings" {
+    let dup: PcreMatcher = compile_pcre("\\b(\\w+)\\s+\\1\\b")?;
+    assert pcre_span_eq(dup.find("the quick brown brown fox"), 10, 21);
+    assert !dup.is_match("the quick brown fox");
+
+    let tag: PcreMatcher = compile_pcre("<(\\w+)>.*?</\\1>")?;
+    assert pcre_span_eq(tag.find("<b>one</b><i>two</i>"), 0, 10);
+    assert !tag.is_match("<b>mismatch</i>");
+
+    let quoted: PcreMatcher = compile_pcre("(['\"]).*?\\1")?;
+    assert pcre_span_eq(quoted.find("say 'it\"s ok' now"), 4, 13);
+    assert pcre_span_eq(quoted.find("say \"it's ok\" now"), 4, 13);
+}
+
+test "pcre multiple backreferences \\1 and \\2 with palindrome and reorder" {
+    let m: PcreMatcher = compile_pcre("(\\w+)-(\\d+)-\\2-\\1")?;
+    assert pcre_span_eq(m.find("foo-42-42-foo"), 0, 13);
+    assert !m.is_match("foo-42-43-foo");
+    assert !m.is_match("foo-42-42-bar");
+
+    let pal: PcreMatcher = compile_pcre("(.)(.)\\2\\1")?;
+    assert pcre_span_eq(pal.find("xyzabba123"), 3, 7);
+    assert !pal.is_match("abcd");
+}
+
+test "pcre named captures and \\k<name> backreferences" {
+    let m1: PcreMatcher = compile_pcre("(?<tag>[a-z]+)=\\k<tag>")?;
+    assert pcre_span_eq(m1.find("x foo=foo y"), 2, 9);
+    assert !m1.is_match("foo=bar");
+
+    let m2: PcreMatcher = compile_pcre("(?P<a>\\d+):(?P<b>[a-z]+):\\k<b>:\\k<a>")?;
+    assert pcre_span_eq(m2.find("12:ab:ab:12"), 0, 11);
+    assert !m2.is_match("12:ab:cd:12");
+}
+
+test "pcre case-insensitive backreferences via PcreOptions and inline flags" {
+    let m: PcreMatcher = compile_pcre_with("\\b(\\w+)\\s+\\1\\b", PcreOptions { case_insensitive: true })?;
+    assert pcre_span_eq(m.find("Hello hElLo"), 0, 11);
+    assert !m.is_match("Hello world");
+
+    let inline_on: PcreMatcher = compile_pcre("(?i)(\\w+)-\\1")?;
+    assert inline_on.is_match("AbC-aBc");
+
+    // Backref flag follows the flag state where `\1` appears, not where `(...)` was defined.
+    let scoped_off: PcreMatcher = compile_pcre("(?i)(foo)-(?-i:\\1)")?;
+    assert scoped_off.is_match("FOO-FOO");
+    assert !scoped_off.is_match("FOO-foo");
+
+    let ascii_only: PcreMatcher = compile_pcre("(?i-u)(abc)-\\1")?;
+    assert ascii_only.is_match("AbC-aBc");
+}
+
+test "pcre unicode case-insensitive backreferences including cross-width folds" {
+    let m: PcreMatcher = compile_pcre_with("(\\w+)=\\1", PcreOptions { case_insensitive: true })?;
+    // Latin accented é (U+00E9) vs É (U+00C9).
+    assert m.is_match("café=CAFÉ");
+    assert !m.is_match("café=cafe");
+    // Kelvin sign U+212A (3 UTF-8 bytes) folds to ASCII 'k' (1 UTF-8 byte).
+    assert m.is_match("k=\u{212A}");
+    assert m.is_match("\u{212A}=K");
+    // Long s U+017F (2 UTF-8 bytes) folds to ASCII 's'/'S'.
+    assert m.is_match("S=\u{017F}");
+    assert m.is_match("\u{017F}=s");
+}
+
+test "pcre unmatched optional capture backreference vs empty capture" {
+    let opt_group: PcreMatcher = compile_pcre("^(a)?\\1$")?;
+    assert opt_group.is_match("aa");
+    assert !opt_group.is_match("");
+    assert !opt_group.is_match("a");
+
+    let empty_cap: PcreMatcher = compile_pcre("^(a?)\\1$")?;
+    assert empty_cap.is_match("");
+    assert empty_cap.is_match("aa");
+    assert !empty_cap.is_match("a");
+}
+
+test "pcre invalid backreferences are refused cleanly" {
+    assert pcre_refused("\\1");
+    assert pcre_refused("(a)\\2");
+    assert pcre_refused("(?<a>x)\\k<b>");
+    assert pcre_refused("\\k<>");
+}
+
+test "pcre backreferences combined with lookahead and bounded lookbehind" {
+    // Capture inside positive lookahead used later via `\1`.
+    let la: PcreMatcher = compile_pcre("(?=(\\w+))\\w+\\s+\\1")?;
+    assert pcre_span_eq(la.find("cat cat"), 0, 7);
+    assert !la.is_match("cat dog");
+
+    // Bounded-width group referenced inside lookbehind.
+    let lb: PcreMatcher = compile_pcre("([a-z]{2})(?<=\\1)!")?;
+    assert pcre_span_eq(lb.find("ab!"), 0, 3);
+}
+
+test "pcre greedy vs lazy vs possessive quantifiers" {
+    let greedy: PcreMatcher = compile_pcre("a.*b")?;
+    assert pcre_span_eq(greedy.find("axbxb"), 0, 5);
+
+    let lazy: PcreMatcher = compile_pcre("a.*?b")?;
+    assert pcre_span_eq(lazy.find("axbxb"), 0, 3);
+
+    let lazy_plus: PcreMatcher = compile_pcre("a+?b")?;
+    assert pcre_span_eq(lazy_plus.find("aaab"), 0, 4);
+
+    let lazy_opt: PcreMatcher = compile_pcre("ab??")?;
+    assert pcre_span_eq(lazy_opt.find("ab"), 0, 1);
+
+    let lazy_rng: PcreMatcher = compile_pcre("a{1,4}?")?;
+    assert pcre_span_eq(lazy_rng.find("aaaa"), 0, 1);
+
+    let greedy_rng: PcreMatcher = compile_pcre("a{1,4}")?;
+    assert pcre_span_eq(greedy_rng.find("aaaa"), 0, 4);
+
+    let swap: PcreMatcher = compile_pcre("(?U)a.*b")?;
+    assert pcre_span_eq(swap.find("axbxb"), 0, 3);
+
+    // Possessive quantifiers commit and refuse to give back characters.
+    let poss: PcreMatcher = compile_pcre("a++a")?;
+    assert !poss.is_match("aaa");
+    let poss_group: PcreMatcher = compile_pcre("(?:ab)++ab")?;
+    assert !poss_group.is_match("abab");
+    let poss_ok: PcreMatcher = compile_pcre("a++b")?;
+    assert pcre_span_eq(poss_ok.find("aaab"), 0, 4);
+}
+
+test "pcre multiline ^ and $ versus \\A \\z \\Z anchors" {
+    let ml: PcreMatcher = compile_pcre_with("^bar$", PcreOptions { multi_line: true })?;
+    assert pcre_span_eq(ml.find("foo\nbar\nbaz"), 4, 7);
+    assert !ml.is_match("foo\nxbar\nbaz");
+
+    let single: PcreMatcher = compile_pcre("^bar$")?;
+    assert !single.is_match("foo\nbar\nbaz");
+    assert single.is_match("bar");
+
+    let inline_ml: PcreMatcher = compile_pcre("(?m)^\\w+(?=$)")?;
+    assert pcre_span_eq(inline_ml.find("\nhello\nworld"), 1, 6);
+
+    // `\A` and `\z` stay pinned to whole-buffer bounds even in multiline mode.
+    let az: PcreMatcher = compile_pcre_with("\\Abar\\z", PcreOptions { multi_line: true })?;
+    assert !az.is_match("foo\nbar\nbaz");
+    assert az.is_match("bar");
+
+    let opt_nl: PcreMatcher = compile_pcre("bar\\Z")?;
+    assert opt_nl.is_match("bar");
+    assert opt_nl.is_match("bar\n");
+    assert !opt_nl.is_match("bar\n\n");
+}
+
+test "pcre dot-all flag via PcreOptions and inline (?s)" {
+    let no_s: PcreMatcher = compile_pcre("a.b")?;
+    assert !no_s.is_match("a\nb");
+
+    let opt_s: PcreMatcher = compile_pcre_with("a.b", PcreOptions { dot_all: true })?;
+    assert pcre_span_eq(opt_s.find("a\nb"), 0, 3);
+
+    let inline_s: PcreMatcher = compile_pcre("(?s)a.*?b")?;
+    assert pcre_span_eq(inline_s.find("a\n\nb\nb"), 0, 4);
+}
+
+test "pcre word boundaries \\b and \\B including inside lookarounds" {
+    let wb: PcreMatcher = compile_pcre("\\bcat\\b")?;
+    assert pcre_span_eq(wb.find("concatenate cat!"), 12, 15);
+    assert !wb.is_match("concatenate");
+
+    let nwb: PcreMatcher = compile_pcre("\\Bcat\\B")?;
+    assert pcre_span_eq(nwb.find("cat scatter"), 5, 8);
+    assert !nwb.is_match("cat");
+
+    let lb_wb: PcreMatcher = compile_pcre("(?<=\\bfoo)bar")?;
+    assert pcre_span_eq(lb_wb.find("xfoobar foobar"), 11, 14);
+}
+
+test "pcre character classes POSIX Unicode properties and nested set ops" {
+    let nested: PcreMatcher = compile_pcre("[a-z&&[^aeiou]]+(?=!)")?;
+    assert pcre_span_eq(nested.find("aeiou bcdfg!"), 6, 11);
+
+    let posix: PcreMatcher = compile_pcre("(?<=[[:alpha:]])[[:digit:]]+")?;
+    assert pcre_span_eq(posix.find("123 a456"), 5, 8);
+
+    let ucd: PcreMatcher = compile_pcre("(?<=\\p{Lu})\\p{Ll}+")?;
+    assert pcre_span_eq(ucd.find("abc Hello"), 5, 9);
+}
+
+test "pcre UTF-8 multi-byte scalars across lookahead lookbehind backrefs and find_at" {
+    // 2-byte é, 3-byte 中, 4-byte 😀.
+    let m: PcreMatcher = compile_pcre("(?<=é)(.)(?=😀)")?;
+    let hay: str = "é中😀";
+    // é = bytes 0..2, 中 = bytes 2..5, 😀 = bytes 5..9.
+    assert pcre_span_eq(m.find(hay), 2, 5);
+
+    // Variable-width lookbehind over multi-byte scalars.
+    let vlb: PcreMatcher = compile_pcre("(?<=é|é中)😀")?;
+    assert pcre_span_eq(vlb.find(hay), 5, 9);
+
+    // Multi-byte backreference.
+    let br: PcreMatcher = compile_pcre("(😀|中)-\\1")?;
+    assert pcre_span_eq(br.find("😀-😀"), 0, 9);
+    assert !br.is_match("😀-中");
+
+    // find_at starting in the middle of a multi-byte scalar aligns forward cleanly.
+    let dot: PcreMatcher = compile_pcre(".")?;
+    assert pcre_span_eq(dot.find_at(hay, 1), 2, 5);
+}
+
+test "pcre invalid UTF-8 bytes in raw byte haystack are skipped safely" {
+    let m: PcreMatcher = compile_pcre("(?<=ok)123")?;
+    let raw: Vec<u8> = Vec.new();
+    raw.push(0xffu8);
+    raw.push(0x80u8);
+    raw.push('o');
+    raw.push('k');
+    raw.push('1');
+    raw.push('2');
+    raw.push('3');
+    raw.push(0xc0u8);
+    assert pcre_span_eq(m.find(raw.slice(0, raw.len())), 4, 7);
+
+    // Lookbehind across an ill-formed UTF-8 byte must not match.
+    let m2: PcreMatcher = compile_pcre("(?<=.)x")?;
+    let bad: Vec<u8> = Vec.new();
+    bad.push(0xffu8);
+    bad.push('x');
+    assert !m2.is_match(bad.slice(0, bad.len()));
+}
+
+test "pcre nested lookarounds across all four directions" {
+    // Lookbehind inside lookbehind.
+    let lb_lb: PcreMatcher = compile_pcre("(?<=(?<=a)b)c")?;
+    assert pcre_span_eq(lb_lb.find("xbc abc"), 6, 7);
+    assert !lb_lb.is_match("xbc");
+
+    // Lookahead inside lookbehind.
+    let la_lb: PcreMatcher = compile_pcre("(?<=a(?=b))b")?;
+    assert pcre_span_eq(la_lb.find("ab"), 1, 2);
+    assert !la_lb.is_match("ac");
+
+    // Lookbehind inside lookahead.
+    let lb_la: PcreMatcher = compile_pcre("(?=(?<=f)oo)oo")?;
+    assert pcre_span_eq(lb_la.find("boo foo"), 5, 7);
+    assert !lb_la.is_match("boo");
+
+    // Lookahead inside lookahead.
+    let la_la: PcreMatcher = compile_pcre("(?=.{3}(?=d))abc")?;
+    assert pcre_span_eq(la_la.find("abcd"), 0, 3);
+    assert !la_la.is_match("abce");
+}
+
+test "pcre empty matches and zero-width repetition loops terminate cleanly" {
+    let empty: PcreMatcher = compile_pcre("")?;
+    assert pcre_span_eq(empty.find(""), 0, 0);
+    assert pcre_span_eq(empty.find("abc"), 0, 0);
+
+    // Zero-width lookahead and lookbehind matches, including at EOF.
+    let zla: PcreMatcher = compile_pcre("(?=foo)")?;
+    assert pcre_span_eq(zla.find("xxfoo"), 2, 2);
+
+    let zlb: PcreMatcher = compile_pcre("(?<=foo)")?;
+    assert pcre_span_eq(zlb.find("foo"), 3, 3);
+
+    // Nullable repeat bodies must break empty-match loops without hanging.
+    let r1: PcreMatcher = compile_pcre("(a*)*b")?;
+    assert pcre_span_eq(r1.find("aab"), 0, 3);
+    assert !r1.is_match("aaaa");
+
+    let r2: PcreMatcher = compile_pcre("(a*)+")?;
+    assert pcre_span_eq(r2.find("b"), 0, 0);
+    assert pcre_span_eq(r2.find("aa"), 0, 2);
+
+    let r3: PcreMatcher = compile_pcre("(|a)*")?;
+    assert pcre_span_eq(r3.find("ab"), 0, 1);
+
+    let r4: PcreMatcher = compile_pcre("(?=a)*b")?;
+    assert pcre_span_eq(r4.find("b"), 0, 1);
+}
+
+test "pcre captures_at restores failed branches and supports stepping" {
+    let m: PcreMatcher = compile_pcre("((a)c)?(a)(b)")?;
+    match m.captures_at("zzab", 0) {
+        .Some(groups) => {
+            assert groups.len() == 5;
+            assert pcre_span_eq(groups[0], 2, 4);
+            assert groups[1] is .None;
+            assert groups[2] is .None;
+            assert pcre_span_eq(groups[3], 2, 3);
+            assert pcre_span_eq(groups[4], 3, 4);
+        },
+        .None => assert false,
+    };
+
+    let m2: PcreMatcher = compile_pcre("(\\w+)=(\\d+)")?;
+    let hay: str = "a=1 b=22";
+    match m2.captures_at(hay, 0) {
+        .Some(g1) => {
+            assert pcre_span_eq(g1[0], 0, 3);
+            assert pcre_span_eq(g1[1], 0, 1);
+            assert pcre_span_eq(g1[2], 2, 3);
+        },
+        .None => assert false,
+    };
+    match m2.captures_at(hay, 3) {
+        .Some(g2) => {
+            assert pcre_span_eq(g2[0], 4, 8);
+            assert pcre_span_eq(g2[1], 4, 5);
+            assert pcre_span_eq(g2[2], 6, 8);
+        },
+        .None => assert false,
+    };
+    assert m2.captures_at(hay, hay.len + 1) is .None;
+}
+
+test "pcre inline flags scoping free-spacing and comments" {
+    let scoped: PcreMatcher = compile_pcre("(?i:foo)bar")?;
+    assert scoped.is_match("FOObar");
+    assert !scoped.is_match("FOOBAR");
+
+    let ext: PcreMatcher = compile_pcre("(?x) (?<= fn \\s ) # prefix\n \\w+ (?= \\( )")?;
+    assert pcre_span_eq(ext.find("fn hello(x)"), 3, 8);
+
+    let comment: PcreMatcher = compile_pcre("foo(?#ignore this)bar")?;
+    assert pcre_span_eq(comment.find("foobar"), 0, 6);
+}
+
+test "pcre real-world rg -P patterns" {
+    // Method call name between `.` and `(`.
+    let method: PcreMatcher = compile_pcre("(?<=\\.)[a-z_]+(?=\\()")?;
+    assert pcre_span_eq(method.find("vec.push_back(x)"), 4, 13);
+
+    // Self-assignment detector `x = x`.
+    let self_assign: PcreMatcher = compile_pcre("\\b([a-zA-Z_]\\w*)\\s*=\\s*\\1\\b")?;
+    assert pcre_span_eq(self_assign.find("let a = b; count = count;"), 11, 24);
+    assert !self_assign.is_match("let a = b;");
+
+    // Function name not prefixed with `test_`.
+    let non_test: PcreMatcher = compile_pcre("(?<=fn )(?!test_)[a-z_]+")?;
+    assert pcre_span_eq(non_test.find("fn test_foo() fn real_bar()"), 17, 25);
+}
+
+test "pcre maximum AST nesting depth of 64 is enforced" {
+    let deep65: str = "";
+    for _i: u64 in 0..65 { deep65.push("(") };
+    deep65.push("a");
+    for _i: u64 in 0..65 { deep65.push(")") };
+    assert pcre_refused(deep65);
+
+    // 32 nested non-capturing groups stays well under 64 and matches.
+    let ok32: str = "";
+    for _i: u64 in 0..32 { ok32.push("(?:") };
+    ok32.push("a");
+    for _i: u64 in 0..32 { ok32.push(")") };
+    let m: PcreMatcher = compile_pcre(ok32)?;
+    assert pcre_span_eq(m.find("xa"), 1, 2);
+}
+
+test "pcre malformed syntax is refused cleanly" {
+    assert pcre_refused("(abc");
+    assert pcre_refused("abc)");
+    assert pcre_refused("[abc");
+    assert pcre_refused("*abc");
+    assert pcre_refused("+abc");
+    assert pcre_refused("?abc");
+    assert pcre_refused("a**");
+    assert pcre_refused("a{3,1}");
+    assert pcre_refused("(?q)abc");
+    assert pcre_refused("(?#unclosed");
+}
+
+test "pcre ReDoS catastrophic backtracking hits step budget cleanly without hanging" {
+    let evil: str = pcre_repeat_str("a", 35);
+    let evil_c: str = evil.clone();
+    evil_c.push("!");
+
+    let m1: PcreMatcher = compile_pcre("(a+)+b")?;
+    assert !m1.is_match(evil_c);
+
+    let m2: PcreMatcher = compile_pcre("(a|aa)+b")?;
+    assert !m2.is_match(evil_c);
+
+    let m3: PcreMatcher = compile_pcre("(?=(a+)+b)a")?;
+    assert !m3.is_match(evil_c);
+
+    // Critical safety: budget exhaustion inside negative lookahead must NOT yield a false positive!
+    let m4: PcreMatcher = compile_pcre("(?!(a+)+b)a")?;
+    assert !m4.is_match(evil_c);
+}
+
+test "pcre lead-byte skip preserves semantics with lookarounds and backrefs" {
+    let m1: PcreMatcher = compile_pcre("foo(?=bar)")?;
+    assert pcre_span_eq(m1.find("zzzzzz foobaz zzz foobar"), 18, 21);
+
+    let m2: PcreMatcher = compile_pcre("tag=(\\w+):\\1")?;
+    assert pcre_span_eq(m2.find("xx tag=a:b yy tag=ok:ok"), 14, 23);
+
+    // Anchored pattern with leading literal must never match after byte 0.
+    let m3: PcreMatcher = compile_pcre("^foo(?=bar)")?;
+    assert pcre_span_eq(m3.find("foobar"), 0, 3);
+    assert !m3.is_match("xfoobar");
+}
+test "pcre pass2: capture_names/capture_index, (?P=name), \\k'name', (?>...), \\K, and CRLF mode" {
+    // Named capture map exposure (`capture_names` + `capture_index`).
+    let mn: PcreMatcher = compile_pcre("<(?<tag>[a-z]+)>(.*)</\\k<tag>>")?;
+    let names: [str] = mn.capture_names();
+    assert names.len == 2 && names[0] == "tag" && names[1] == "";
+    assert mn.capture_index("tag") is .Some(1u32);
+    assert mn.capture_index("missing") is .None;
+    assert mn.capture_index("") is .None;
+
+    // `(?P=name)` Python backref (including trailing quantifier) and `\k'name'` / `\k{name}`.
+    let py: PcreMatcher = compile_pcre("(?P<w>\\w+) (?P=w)+")?;
+    assert pcre_span_eq(py.find("foo foofoo"), 0, 10);
+    assert !py.is_match("foo bar");
+
+    let sq: PcreMatcher = compile_pcre("(?<w>\\w+) \\k'w'")?;
+    assert pcre_span_eq(sq.find("bar bar"), 0, 7);
+    assert !sq.is_match("bar baz");
+
+    let br: PcreMatcher = compile_pcre("(?<w>\\w+) \\k{w}")?;
+    assert pcre_span_eq(br.find("ok ok"), 0, 5);
+
+    // Atomic groups `(?>...)` commit and never backtrack internally.
+    let at_fail: PcreMatcher = compile_pcre("(?>a+)ab")?;
+    assert !at_fail.is_match("aaab");
+    let at_ok: PcreMatcher = compile_pcre("(?>a+)b")?;
+    assert pcre_span_eq(at_ok.find("aaab"), 0, 4);
+    let at_alt: PcreMatcher = compile_pcre("(?>a|ab)c")?;
+    assert !at_alt.is_match("abc");
+    let at_outer: PcreMatcher = compile_pcre("(?>a|b)x|(?>a)y")?;
+    assert pcre_span_eq(at_outer.find("ay"), 0, 2);
+
+    // `\K` resets match start while preserving backtracking undo on failed branches.
+    let k1: PcreMatcher = compile_pcre("abc\\Kdef")?;
+    assert pcre_span_eq(k1.find("abcdef"), 3, 6);
+    let k_bt: PcreMatcher = compile_pcre("a\\Kb|ac")?;
+    assert pcre_span_eq(k_bt.find("ac"), 0, 2);
+    let k_zero: PcreMatcher = compile_pcre("abc\\K")?;
+    assert pcre_span_eq(k_zero.find("abcdef"), 3, 3);
+
+    // Multiline CRLF mode (`^`, `$`, and `.` excluding `\r` unless `dot_all`).
+    let crlf_m: PcreMatcher = compile_pcre_with("^foo$", PcreOptions { multi_line: true, crlf: true })?;
+    assert pcre_span_eq(crlf_m.find("foo\r\nbar\r\n"), 0, 3);
+    let crlf_two: PcreMatcher = compile_pcre_with("^foo$\\r?\\n^bar$", PcreOptions { multi_line: true, crlf: true })?;
+    assert pcre_span_eq(crlf_two.find("foo\r\nbar\r\n"), 0, 8);
+    let crlf_dot: PcreMatcher = compile_pcre_with("foo.", PcreOptions { multi_line: true, crlf: true })?;
+    assert !crlf_dot.is_match("foo\r\nbar\r\n");
+    let crlf_dotall: PcreMatcher = compile_pcre_with("foo..bar", PcreOptions { multi_line: true, dot_all: true, crlf: true })?;
+    assert pcre_span_eq(crlf_dotall.find("foo\r\nbar\r\n"), 0, 8);
+}
+
+test "pcre audit #12: atomic capture commit on loop re-entry, empty-repeat DoS, allows_whole_buf, and needs_pcre" {
+    // A12-P0-1: re-entering an already-matched capture group in a loop must not trap or corrupt `\1`.
+    let m_loop1: PcreMatcher = compile_pcre("(?:(a\\1?)|b)+")?;
+    assert pcre_span_eq(m_loop1.find("aba"), 0, 3);
+    assert pcre_span_eq(m_loop1.find("abaa"), 0, 4);
+
+    let m_loop2: PcreMatcher = compile_pcre("^(a(?:\\1|b))+$")?;
+    assert !m_loop2.is_match("aba");
+    assert m_loop2.is_match("abab");
+    assert m_loop2.is_match("abaab");
+
+    // A12-P1-1: nested empty bounded repeats must refuse immediately before lowering.
+    assert pcre_refused("((((?:){1024}){1024}){1024}){1024}");
+    assert pcre_refused("((?:){500}){500}");
+
+    // A12-P1-3: `Parsed.allows_whole_buf` rejects `Part.Not`, anchors, and word boundaries.
+    assert !parse_unicode("[0-9](?!\\s)")?.allows_whole_buf();
+    assert !parse_unicode("foo$")?.allows_whole_buf();
+    assert !parse_unicode("^foo")?.allows_whole_buf();
+    assert !parse_unicode("\\bfoo\\b")?.allows_whole_buf();
+    assert parse_unicode("[0-9]+")?.allows_whole_buf();
+    assert parse_unicode("[$][0-9]+")?.allows_whole_buf();
+
+    // A12-P2-3: nested `[...]`, `(?x)` `#` comments, `\Z`, `(?:ab)++`, `(?>...)`, `(?P=...)`, `\k'...'`, `\K`.
+    assert !needs_pcre("[[a-z]--[\\1]]");
+    assert !needs_pcre("(?x) foo # \\1 (?=bar)\n bar");
+    assert !needs_pcre("a++");
+    assert needs_pcre("foo\\Z");
+    assert needs_pcre("(?:ab)++");
+    assert needs_pcre("(a){1,3}+");
+    assert needs_pcre("(?>a+)b");
+    assert needs_pcre("(?P<w>\\w+) (?P=w)");
+    assert needs_pcre("(?<w>\\w+) \\k'w'");
+    assert needs_pcre("abc\\Kdef");
+}
+
+test "pcre prefilter soundness 01: -i Unicode long-s and Kelvin sign in lookbehind and literals" {
+    // `ſ` (U+017F) folds with `s`/`S`; `K` (U+212A) folds with `k`/`K`.
+    let m1: PcreMatcher = compile_pcre_with("(?<=struct )pcre[a-z]+", PcreOptions { case_insensitive: true })?;
+    assert pcre_span_eq(m1.find("ſtruct PcrePlan"), 8, 16);
+    assert pcre_span_eq(m1.find("STRUCT pcreFoo"), 7, 14);
+    assert !m1.is_match("truct pcreFoo");
+
+    // Pattern whose only literal bytes are `s` and `k` under `-i` must never drop `ſ`/`K`.
+    let m2: PcreMatcher = compile_pcre_with("(?<=s)k", PcreOptions { case_insensitive: true })?;
+    assert pcre_span_eq(m2.find("ſK"), 2, 5);
+    assert pcre_span_eq(m2.find("sK"), 1, 4);
+    assert pcre_span_eq(m2.find("ſk"), 2, 3);
+    assert pcre_span_eq(m2.find("SK"), 1, 2);
+
+    let m3: PcreMatcher = compile_pcre_with("(?<=k)s", PcreOptions { case_insensitive: true })?;
+    assert pcre_span_eq(m3.find("Kſ"), 3, 5);
+    assert pcre_span_eq(m3.find("KS"), 3, 4);
+
+    // Inline `(?i)` with standalone `s` / `k` must still match `ſ` / `K`.
+    let m4: PcreMatcher = compile_pcre("(?i)sk")?;
+    assert pcre_span_eq(m4.find("xxſKyy"), 2, 7);
+    assert pcre_span_eq(m4.find("xxSKyy"), 2, 4);
+}
+
+test "pcre prefilter soundness 02: negative lookarounds never poison required literals" {
+    let m1: PcreMatcher = compile_pcre("(?<!mut )\\bfn [a-z_]+_new\\b")?;
+    assert pcre_span_eq(m1.find("fn foo_new()"), 0, 10);
+    assert !m1.is_match("mut fn foo_new()");
+
+    // Only literal is inside negative lookahead -> must still match haystacks lacking it!
+    let m2: PcreMatcher = compile_pcre("^(?!forb)[a-z]{4}")?;
+    assert pcre_span_eq(m2.find("test"), 0, 4);
+    assert !m2.is_match("forb");
+
+    // Positive lookahead nested inside negative lookahead must NEVER be extracted.
+    let m3: PcreMatcher = compile_pcre("(?!x(?=NEEDLE))[a-z]+")?;
+    assert pcre_span_eq(m3.find("hello"), 0, 5);
+
+    // Negative lookbehind with literal must NEVER require that literal.
+    let m4: PcreMatcher = compile_pcre("(?<!PREFIX_)[0-9]+")?;
+    assert pcre_span_eq(m4.find("42"), 0, 2);
+}
+
+test "pcre prefilter soundness 03: \\K match-start reset across find_at and multiple matches" {
+    let m1: PcreMatcher = compile_pcre("pub fn \\K[a-z_]+_at\\b")?;
+    let line: str = "pub fn find_at() pub fn match_at()";
+    assert pcre_span_eq(m1.find_at(line, 0), 7, 14);
+    assert pcre_span_eq(m1.find_at(line, 14), 24, 32);
+    assert m1.find_at(line, 32) is .None;
+
+    // Lookbehind + `\K` combination.
+    let m2: PcreMatcher = compile_pcre("(?<=pub )fn \\K[a-z]+")?;
+    assert pcre_span_eq(m2.find("pub fn alpha"), 7, 12);
+    assert !m2.is_match("fn alpha");
+
+    // Zero-width match after `\K` at end of line.
+    let m3: PcreMatcher = compile_pcre("foo\\K$")?;
+    assert pcre_span_eq(m3.find("foo"), 3, 3);
+}
+
+test "pcre prefilter soundness 04: alternations with and without empty branches" {
+    // Alternation where every branch has a literal (`AltLits` path).
+    let m1: PcreMatcher = compile_pcre("(?:priv fn |pub fn )(?=[a-z_]+_init\\b)")?;
+    assert pcre_span_eq(m1.find("  priv fn table_init()"), 2, 10);
+    assert pcre_span_eq(m1.find("  pub fn cache_init()"), 2, 9);
+    assert !m1.is_match("  fn cache_init()");
+
+    // Alternation with an empty branch must NEVER skip lines without the other branch's literal.
+    let m2: PcreMatcher = compile_pcre("(?:REQUIRED_LIT|)(?=a)")?;
+    assert pcre_span_eq(m2.find("a"), 0, 0);
+    assert pcre_span_eq(m2.find("REQUIRED_LITa"), 0, 12);
+
+    // Alternation with one wildcard branch must NEVER require the other branch's literal.
+    let m3: PcreMatcher = compile_pcre("alpha(?=1)|[0-9]+(?=x)")?;
+    assert pcre_span_eq(m3.find("99x"), 0, 2);
+    assert pcre_span_eq(m3.find("alpha1"), 0, 5);
+}
+
+test "pcre prefilter soundness 05: optional quantifiers never contribute required literals" {
+    let m1: PcreMatcher = compile_pcre("(?:prefix_)?(?=[0-9])[0-9]+")?;
+    assert pcre_span_eq(m1.find("123"), 0, 3);
+    assert pcre_span_eq(m1.find("prefix_123"), 0, 10);
+
+    let m2: PcreMatcher = compile_pcre("(?:xyz)*[a-z]+(?=!)")?;
+    assert pcre_span_eq(m2.find("ok!"), 0, 2);
+
+    let m3: PcreMatcher = compile_pcre("(?:abc){0,3}(?<=^)[0-9]+")?;
+    assert pcre_span_eq(m3.find("7"), 0, 1);
+
+    // `min >= 2` repeats ARE sound.
+    let m4: PcreMatcher = compile_pcre("a{3}(?=b)")?;
+    assert pcre_span_eq(m4.find("xxaaab"), 2, 5);
+    assert !m4.is_match("xxaab");
+}
+
+test "pcre prefilter soundness 06: positive lookbehind find_at with lookbehind bytes before at" {
+    let m1: PcreMatcher = compile_pcre("(?<=fn )[a-z_]+(?=\\()")?;
+    let line: str = "fn alpha() fn beta()";
+    // `at = 3` sits right AFTER `"fn "` at `0..3` — must still find `alpha` at `3..8`!
+    assert pcre_span_eq(m1.find_at(line, 3), 3, 8);
+    assert pcre_span_eq(m1.find_at(line, 8), 14, 18);
+    assert m1.find_at(line, 18) is .None;
+
+    // Lookbehind ending at EOF (`pos == hay.len`).
+    let m2: PcreMatcher = compile_pcre("(?<=fn )$")?;
+    assert pcre_span_eq(m2.find("fn "), 3, 3);
+    assert pcre_span_eq(m2.find_at("fn ", 3), 3, 3);
+
+    // Variable-width positive lookbehind with trailing literal (`(?<=a?fn )`).
+    let m3: PcreMatcher = compile_pcre("(?<=a?fn )[a-z]+")?;
+    assert pcre_span_eq(m3.find("fn x"), 3, 4);
+    assert pcre_span_eq(m3.find("afn y"), 4, 5);
+    assert pcre_span_eq(m3.find_at("fn x", 3), 3, 4);
+}
+
+test "pcre prefilter soundness 07: positive lookahead intersection and pos_masks" {
+    let m1: PcreMatcher = compile_pcre("(?=[A-Z][a-z]+[A-Z])[A-Za-z]{20,}")?;
+    assert !m1.is_match("ShortCamelCase");
+    assert !m1.is_match("ALLUPPERCASEIDENTIFIERS");
+    assert !m1.is_match("alllowercaseidentifiers");
+    assert pcre_span_eq(m1.find("x = VeryLongCamelCaseName;"), 4, 25);
+
+    // Multiple short CamelCase tokens before a real match on the same line.
+    let line: str = "let Vec = Option(SuperLongCamelCaseIdent);";
+    assert pcre_span_eq(m1.find(line), 17, 40);
+
+    // Zero-width positive lookahead.
+    let m2: PcreMatcher = compile_pcre("(?=NEEDLE)")?;
+    assert pcre_span_eq(m2.find("abcNEEDLEdef"), 3, 3);
+    assert !m2.is_match("abcneed");
+}
+
+test "pcre prefilter soundness 08: backrefs with Unicode word-start and cross-width -i fold" {
+    // Word-start AVX2 scanner must handle pure ASCII AND Unicode non-ASCII words cleanly.
+    let m1: PcreMatcher = compile_pcre("\\b(\\w+)\\s+\\1\\b")?;
+    assert pcre_span_eq(m1.find("the the"), 0, 7);
+    assert pcre_span_eq(m1.find("a b c foo   foo d"), 6, 15);
+    assert pcre_span_eq(m1.find("αβ αβ"), 0, 9);
+    assert pcre_span_eq(m1.find("café café"), 0, 11);
+    assert !m1.is_match("foobar foo");
+
+    // Cross-width Unicode case-insensitive backreference: `'ſ'` (2B) matches `'s'` (1B) -> total 3B!
+    // Ensures `min_bytes` never overestimates backref width under `icase && unicode`.
+    let m2: PcreMatcher = compile_pcre_with("([ſ])\\1", PcreOptions { case_insensitive: true })?;
+    assert pcre_span_eq(m2.find("ſs"), 0, 3);
+    assert pcre_span_eq(m2.find("sſ"), 0, 3);
+
+    // Kelvin sign `'K'` (3B) <-> `'k'` (1B) -> total 2B for `"kk"`!
+    let m3: PcreMatcher = compile_pcre_with("([K])\\1", PcreOptions { case_insensitive: true })?;
+    assert pcre_span_eq(m3.find("kk"), 0, 2);
+    assert pcre_span_eq(m3.find("Kk"), 0, 4);
+}
+
+test "pcre prefilter soundness 09: auto-possessification never breaks backtracking" {
+    // Non-disjoint follow MUST backtrack.
+    let m1: PcreMatcher = compile_pcre("a+a")?;
+    assert pcre_span_eq(m1.find("aaa"), 0, 3);
+
+    // Lookbehind trailing `a{1,5}` MUST backtrack to `target_pos` (never overshoot into `hay[target_pos..]`).
+    let m2: PcreMatcher = compile_pcre("(?<=a{1,5})a")?;
+    assert pcre_span_eq(m2.find("aaaa"), 1, 2);
+
+    // Negative lookahead after `a+` MUST backtrack (`a+` takes `a` then `a`, avoiding `ab` at 2).
+    let m3: PcreMatcher = compile_pcre("a+(?!ab)a")?;
+    assert pcre_span_eq(m3.find("aaab"), 0, 2);
+    let m3b: PcreMatcher = compile_pcre("a+(?!ab)aab")?;
+    assert pcre_span_eq(m3b.find("aaab"), 0, 4);
+
+    // Non-disjoint backref (`(\w+)\w+\1`) MUST backtrack group 1.
+    let m4: PcreMatcher = compile_pcre("(\\w+)\\w+\\1")?;
+    assert pcre_span_eq(m4.find("abXab"), 0, 5);
+    assert pcre_span_eq(m4.find("aaaaa"), 0, 5);
+
+    // Case-insensitive backref where group 1 is case-sensitive `(a)` and `\1` is `(?i:\1)`:
+    // `(?i:\1)` can match `'A'`, so `A+` before `(?i:\1)` is NOT disjoint and MUST backtrack!
+    let m5: PcreMatcher = compile_pcre("(a)A+(?i:\\1)")?;
+    assert pcre_span_eq(m5.find("aAA"), 0, 3);
+}
+
+test "pcre prefilter soundness 10: mixed inline flags (?i:...) and (?-i:...)" {
+    let m1: PcreMatcher = compile_pcre("foo(?i:bar)(?-i:Baz)(?=!)")?;
+    assert pcre_span_eq(m1.find("xxfooBARBaz!yy"), 2, 11);
+    assert !m1.is_match("xxFOObarBaz!yy");
+    assert !m1.is_match("xxfoobarbaz!yy");
+
+    // ASCII-only `(?-u)(?i)s` does NOT match `ſ`, only `s`/`S`.
+    let m2: PcreMatcher = compile_pcre("(?-u)(?i)(?<=struct )s+")?;
+    assert pcre_span_eq(m2.find("STRUCT Sss"), 7, 10);
+    assert !m2.is_match("ſtruct sss");
+}
+
+test "pcre prefilter soundness 11: exact multi-byte UTF-8 literals in lookbehind and body" {
+    let m1: PcreMatcher = compile_pcre("(?<=→ )[a-z]+")?;
+    assert pcre_span_eq(m1.find("x → ok"), 6, 8);
+    assert !m1.is_match("x -> ok");
+
+    let m2: PcreMatcher = compile_pcre("αβγ(?=[0-9])")?;
+    assert pcre_span_eq(m2.find("zzαβγ7"), 2, 8);
+    assert !m2.is_match("zzαβγx");
+}
+
+test "pcre prefilter soundness 12: anchored patterns and StartSkip line-start filtering" {
+    let m1: PcreMatcher = compile_pcre("^fn (?=[a-z_]+\\()")?;
+    assert pcre_span_eq(m1.find("fn ok()"), 0, 3);
+    assert !m1.is_match("  fn ok()");
+    assert m1.find_at("fn ok()", 1) is .None;
+
+    let m2: PcreMatcher = compile_pcre("^[A-Z][a-z]+(?=\\()")?;
+    assert pcre_span_eq(m2.find("Foo()"), 0, 3);
+    assert !m2.is_match("  Foo()");
+}
+
+test "pcre prefilter soundness 13: PcreScratch reuse across match, no-match, and budget exceeded" {
+    let m_cap: PcreMatcher = compile_pcre("\\b(\\w+)\\s+\\1\\b")?;
+    let sc: PcreScratch = m_cap.scratch();
+    assert m_cap.find_at_scratch("alpha beta gamma", 0, mut sc) is .None;
+    assert pcre_span_eq(m_cap.find_at_scratch("x dup dup y", 0, mut sc), 2, 9);
+    assert m_cap.find_at_scratch("no repeat here", 0, mut sc) is .None;
+    assert pcre_span_eq(m_cap.find_at_scratch("one two two", 0, mut sc), 4, 11);
+
+    // Budget-exceeded search must leave scratch clean for the next matching search!
+    let evil: PcreMatcher = compile_pcre("(a+)+b")?;
+    let sc2: PcreScratch = evil.scratch();
+    assert evil.find_at_scratch("aaaaaaaaaaaaaaaaaaaaaaaaaaaaX", 0, mut sc2) is .None;
+    assert pcre_span_eq(evil.find_at_scratch("aaab", 0, mut sc2), 0, 4);
+}
+
+test "pcre prefilter soundness 14: whole-buffer candidate scanner API parity across modes" {
+    let data: str = "first line\nfn alpha()\n  pub fn beta_new()\nstruct PcrePlan\n  ſtruct PcreWide\n";
+    let m_lb: PcreMatcher = compile_pcre("(?<=fn )[a-z_]+(?=\\()")?;
+    assert m_lb.has_buf_prefilter(false);
+    let sc1: PcreScratch = m_lb.scratch();
+    let p1: u64 = m_lb.find_buf_candidate(data, 0, false, mut sc1);
+    assert p1 == 11;
+
+    let m_ic: PcreMatcher = compile_pcre_with("(?<=struct )pcre[a-z]+", PcreOptions { case_insensitive: true })?;
+    assert m_ic.has_buf_prefilter(false);
+    let sc2: PcreScratch = m_ic.scratch();
+    let p2: u64 = m_ic.find_buf_candidate(data, 0, false, mut sc2);
+    assert p2 < data.len;
+    // Must also hit the `ſtruct PcreWide` line!
+    let p3: u64 = m_ic.find_buf_candidate(data, 58, false, mut sc2);
+    assert p3 < data.len;
+}
+
+test "pcre prefilter soundness 15: CRLF mode with lookbehind, literal, and $ anchor" {
+    let m1: PcreMatcher = compile_pcre("(?<=fn )[a-z]+$")?;
+    assert m1.has_buf_prefilter(true);
+    assert pcre_span_eq(m1.find("fn ok"), 3, 5);
+
+    let m2: PcreMatcher = compile_pcre_with("(?<=fn )[a-z]+$", PcreOptions { multi_line: true, crlf: true })?;
+    assert pcre_span_eq(m2.find("fn alpha\r\nfn beta\r\n"), 3, 8);
+    assert pcre_span_eq(m2.find_at("fn alpha\r\nfn beta\r\n", 8), 13, 17);
+}
+
+test "pcre pass3 P3-P0-1: \\K rejected inside all lookarounds and nested lookaround groups" {
+    assert (try { let _ = compile_pcre("ab(?=cd\\K)c")?; false } catch { Refused { .. } => true });
+    assert (try { let _ = compile_pcre("(?=a\\K)")?; false } catch { Refused { .. } => true });
+    assert (try { let _ = compile_pcre("(?!a\\K)b")?; false } catch { Refused { .. } => true });
+    assert (try { let _ = compile_pcre("(?<=a\\K)b")?; false } catch { Refused { .. } => true });
+    assert (try { let _ = compile_pcre("(?<!a\\K)b")?; false } catch { Refused { .. } => true });
+    assert (try { let _ = compile_pcre("ab(?=(?:cd|(ef\\K)))c")?; false } catch { Refused { .. } => true });
+
+    // Non-lookaround \K inside plain/capture/atomic groups and followed by lookarounds still works.
+    let m_ok: PcreMatcher = compile_pcre("(ab\\K)c(?=d)")?;
+    assert m_ok.has_reset_start();
+    assert pcre_span_eq(m_ok.find("abcd"), 2, 3);
+}
+
+test "pcre pass3 P3-P0-2: pcre_collect_reqs flushes clamped exact repeats {17..1024}" {
+    let m17: PcreMatcher = compile_pcre("x_{17}y(?=z)")?;
+    assert pcre_span_eq(m17.find("x_________________yz"), 0, 19);
+    assert !m17.is_match("x________________yz");
+
+    let m20: PcreMatcher = compile_pcre("x_{20}y(?=z)")?;
+    assert pcre_span_eq(m20.find("x____________________yz"), 0, 22);
+    assert !m20.is_match("x___________________yz");
+}
+
+test "pcre pass3 P3-P0-3: auto-possessification ignores zero-width PosAhead inside Backref group" {
+    let m1: PcreMatcher = compile_pcre("((?=[0-9]))0[a-z]+\\1[a-z]")?;
+    assert pcre_span_eq(m1.find("0abc"), 0, 4);
+
+    let m2: PcreMatcher = compile_pcre("((?=[0-9])[a-z]*)0[a-z]+\\1[a-z]")?;
+    assert pcre_span_eq(m2.find("0abc"), 0, 4);
+
+    let m3: PcreMatcher = compile_pcre("(((?=[0-9])))0[a-z]+\\1[a-z]")?;
+    assert pcre_span_eq(m3.find("0abc"), 0, 4);
+}
+
+test "pcre pass3 P3-P0-4: pcre_min_span separates consumed vs needed bytes for wrapped PosAhead and Backref" {
+    let m1: PcreMatcher = compile_pcre("((?=foobar))foobar")?;
+    assert pcre_span_eq(m1.find("foobar"), 0, 6);
+    assert pcre_span_eq(m1.find("xxxxxxxxxxfoobar"), 10, 16);
+
+    let m2: PcreMatcher = compile_pcre("(?>(?=foobar))foobar")?;
+    assert pcre_span_eq(m2.find("foobar"), 0, 6);
+
+    let m3: PcreMatcher = compile_pcre("(?:(?=foobar)^)foobar")?;
+    assert pcre_span_eq(m3.find("foobar"), 0, 6);
+
+    let m4: PcreMatcher = compile_pcre("(?:(?=foobar)|(?=barbaz))foobar")?;
+    assert pcre_span_eq(m4.find("foobar"), 0, 6);
+
+    let m5: PcreMatcher = compile_pcre("(?=foobar){3}foobar")?;
+    assert pcre_span_eq(m5.find("foobar"), 0, 6);
+
+    let m6: PcreMatcher = compile_pcre("((?=foobar))foobar\\1")?;
+    assert pcre_span_eq(m6.find("foobar"), 0, 6);
+}
+
+test "pcre pass3 P3-P0-5: pcre_extract_pos_masks_walk stops after unconsumed wrapped PosAhead masks" {
+    let m1: PcreMatcher = compile_pcre("((?=ab))ab_+")?;
+    assert pcre_span_eq(m1.find("ab________"), 0, 10);
+
+    let m2: PcreMatcher = compile_pcre("(?>(?=ab))ab_+")?;
+    assert pcre_span_eq(m2.find("ab________"), 0, 10);
+
+    let m3: PcreMatcher = compile_pcre("(?:(?=ab)^)ab_+")?;
+    assert pcre_span_eq(m3.find("ab________"), 0, 10);
+
+    let m4: PcreMatcher = compile_pcre("((?=ab)a)b_+")?;
+    assert pcre_span_eq(m4.find("ab________"), 0, 10);
+
+    let m5: PcreMatcher = compile_pcre("(?:(?=abc)ab)c_+")?;
+    assert pcre_span_eq(m5.find("abc_______"), 0, 10);
+}
+
+test "pcre pass3 P3-P2-1: PcreScratch alt_hits auto-invalidates on new buffer and from == 0" {
+    let m: PcreMatcher = compile_pcre("(?:alpha|beta)[0-9]+")?;
+    assert m.has_buf_prefilter(false);
+    let sc: PcreScratch = m.scratch();
+
+    let buf1: str = "                    beta1()\n";
+    let h1: u64 = m.find_buf_candidate(buf1, 0, false, mut sc);
+    assert h1 == 20;
+    let h1_eof: u64 = m.find_buf_candidate(buf1, 24, false, mut sc);
+    assert h1_eof == buf1.len;
+    // Re-scanning the exact same buffer from `from == 0` must invalidate cached EOF misses!
+    let h1_again: u64 = m.find_buf_candidate(buf1, 0, false, mut sc);
+    assert h1_again == 20;
+
+    // Reusing sc on a new buffer of identical length with alpha earlier must NOT return stale offset 20!
+    let buf2: str = "  alpha2()                 \n";
+    let h2: u64 = m.find_buf_candidate(buf2, 0, false, mut sc);
+    assert h2 == 2;
+
+    // Even starting at non-zero `from` on a third buffer must invalidate stale cached hits/misses!
+    let buf3: str = "zzzzzbeta3()               \n";
+    let h3: u64 = m.find_buf_candidate(buf3, 4, false, mut sc);
+    assert h3 == 5;
+}
+
+test "pcre pass4 P4-P0-2: variable-width lookbehind evaluates top-level branches left-to-right" {
+    let m1: PcreMatcher = compile_pcre("(?<=(bc)|(abc))d\\1")?;
+    assert pcre_span_eq(m1.find("abcdbc"), 3, 6);
+    assert !m1.is_match("abcdabc");
+
+    let m2: PcreMatcher = compile_pcre("(?<=(bc)|(abc))d")?;
+    match m2.captures_at("abcd", 0) {
+        .Some(caps) => {
+            assert caps.len() == 3;
+            assert pcre_span_eq(caps[0], 3, 4);
+            assert pcre_span_eq(caps[1], 1, 3);
+            assert caps[2] is .None;
+        },
+        .None => assert false,
+    };
+
+    let m3: PcreMatcher = compile_pcre("(?<=(?i)(bc)|(abc))D")?;
+    match m3.captures_at("ABCD", 0) {
+        .Some(caps) => {
+            assert pcre_span_eq(caps[0], 3, 4);
+            assert pcre_span_eq(caps[1], 1, 3);
+            assert caps[2] is .None;
+        },
+        .None => assert false,
+    };
+
+    let m4: PcreMatcher = compile_pcre("(?<=(b{1,2})|(ab))d")?;
+    match m4.captures_at("abd", 0) {
+        .Some(caps) => {
+            assert pcre_span_eq(caps[1], 1, 2);
+            assert caps[2] is .None;
+        },
+        .None => assert false,
+    };
+    match m4.captures_at("abbd", 0) {
+        .Some(caps) => {
+            assert pcre_span_eq(caps[1], 1, 3);
+            assert caps[2] is .None;
+        },
+        .None => assert false,
+    };
+
+    // Non-top-level alternation inside `(?:...)` evaluates longest-first per libpcre2.
+    let m5: PcreMatcher = compile_pcre("(?<=(?:(bc)|(abc)))d")?;
+    match m5.captures_at("abcd", 0) {
+        .Some(caps) => {
+            assert caps[1] is .None;
+            assert pcre_span_eq(caps[2], 0, 3);
+        },
+        .None => assert false,
+    };
+
+    // Multi-byte UTF-8 scalar stepping and negative variable-width lookbehind.
+    let m6: PcreMatcher = compile_pcre("(?<=(é)|(aé))d\\1")?;
+    assert pcre_span_eq(m6.find("aédé"), 3, 6);
+
+    let m7: PcreMatcher = compile_pcre("(?<!(bc)|(abc))d")?;
+    assert !m7.is_match("abcd");
+    assert pcre_span_eq(m7.find("axcd"), 3, 4);
+}
+
+test "pcre pass4 P4-P1-2: Parsed.allows_line_mode and PcreMatcher.allows_line_mode" {
+    assert parse_unicode("(?m)hit")?.allows_line_mode(false);
+    assert parse_unicode("(?m)hit")?.allows_line_mode(true);
+    assert parse_unicode("(?mi)\\bfoo|bar\\b")?.allows_line_mode(false);
+    assert !parse_unicode("(?m)^hit")?.allows_line_mode(false);
+    assert !parse_unicode("(?m)hit$")?.allows_line_mode(false);
+    assert !parse_unicode("\\Ahit")?.allows_line_mode(false);
+    assert !parse_unicode("hit\\z")?.allows_line_mode(false);
+    assert !parse_unicode("(?m)foo\\nbar")?.allows_line_mode(false);
+    assert !parse_unicode("(?ms)a.b")?.allows_line_mode(false);
+    assert !parse_unicode("(?m)[^a]+")?.allows_line_mode(false);
+    assert parse_unicode("(?m)foo\\rbar")?.allows_line_mode(false);
+    assert !parse_unicode("(?m)foo\\rbar")?.allows_line_mode(true);
+
+    let pm_dot_crlf: PcreMatcher = compile_pcre_with(".+", PcreOptions { multi_line: true, crlf: true })?;
+    assert pm_dot_crlf.allows_line_mode(true);
+    let pm_dot_s: PcreMatcher = compile_pcre_with(".+", PcreOptions { multi_line: true, dot_all: true, crlf: true })?;
+    assert !pm_dot_s.allows_line_mode(true);
+    let pm_cr: PcreMatcher = compile_pcre_with("[^\\n]+", PcreOptions { multi_line: true, crlf: true })?;
+    assert !pm_cr.allows_line_mode(true);
+}
+
+
+test "pcre Wave 1 prefilter joins contiguous PosAhead literal and scans across 256B SIMD blocks" {
+    let m: PcreMatcher = compile_pcre("RARE_ALPHA(?= RARE_BETA)")?;
+    let hay: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1200);
+    for _i: u64 in 0..15 {
+        hay.push_str("padding_0123456789_RARE_ALPHA_NOT_BETA_0123456789\n");
+    };
+    let hit_lo: u64 = hay.len() + 6;
+    hay.push_str("alert RARE_ALPHA RARE_BETA done\n");
+    let view: [u8] = hay.view_of();
+    let cpos: u64 = m.find_buf_candidate_fast(view, 0, false);
+    assert cpos < view.len && cpos <= hit_lo;
+    assert pcre_span_eq(m.find(view), hit_lo, hit_lo + 10);
+
+    // Miss block exercises 256B/128B/32B SIMD loops cleanly with zero false positives.
+    let miss: std.bytes.Bytes = std.bytes.Bytes.with_capacity(900);
+    for _j: u64 in 0..18 {
+        miss.push_str("padding_0123456789_RARE_ALPHA_OTHER_0123456789abc\n");
+    };
+    let mv: [u8] = miss.view_of();
+    assert m.find_buf_candidate_fast(mv, 0, false) == mv.len;
+    assert !m.is_match(miss.view_of());
+}
+
+test "pcre w1b: UCP POSIX classes, \\Q..\\E, \\h/\\v/\\R/\\X/\\G, (?|...), Emoji vs \\p{Letter}, and {a} fallback" {
+    // 1. PCRE2 UCP POSIX classes match Unicode scalars under default (?u) and fall back to ASCII under (?-u).
+    let u_alpha: PcreMatcher = compile_pcre("[[:alpha:]]+")?;
+    assert pcre_span_eq(u_alpha.find("123 café_7"), 4, 9);
+    let u_upper: PcreMatcher = compile_pcre("[[:upper:]]+")?;
+    assert pcre_span_eq(u_upper.find("é ÉΩ a"), 3, 7);
+    let u_digit: PcreMatcher = compile_pcre("[[:digit:]]+")?;
+    assert pcre_span_eq(u_digit.find("ab ٠١٢ cd"), 3, 9);
+    let a_alpha: PcreMatcher = compile_pcre("(?-u)[[:alpha:]]+")?;
+    assert pcre_span_eq(a_alpha.find("é abc"), 3, 6);
+
+    // 2. `\Q...\E` outside and inside `[...]`, with trailing quantifier binding only to final scalar.
+    let q1: PcreMatcher = compile_pcre("\\Qa+b*(c)?\\E")?;
+    assert q1.is_match("xx a+b*(c)? yy");
+    let q2: PcreMatcher = compile_pcre("\\Qab\\E+")?;
+    assert pcre_span_eq(q2.find("abbb"), 0, 4);
+    assert !q2.is_match("a");
+    let q3: PcreMatcher = compile_pcre("[\\Qa-c]\\E]+")?;
+    assert pcre_span_eq(q3.find("x-]ca y"), 1, 5);
+    assert !q3.is_match("b");
+
+    // 3. `\h`/`\H`, `\v`/`\V`, `\R`, `\X`, `\G`.
+    let mh: PcreMatcher = compile_pcre("\\h+")?;
+    assert mh.is_match("\t \u{00a0}\u{3000}");
+    assert !mh.is_match("\n");
+    let mv2: PcreMatcher = compile_pcre("\\v+")?;
+    assert mv2.is_match("\n\x0b\x0c\r\u{0085}\u{2028}");
+    assert !mv2.is_match(" \t");
+    let mr: PcreMatcher = compile_pcre("\\R")?;
+    assert pcre_span_eq(mr.find("\r\n"), 0, 2);
+    assert pcre_span_eq(mr.find("\n"), 0, 1);
+    let mx: PcreMatcher = compile_pcre("^\\X$")?;
+    assert mx.is_match("e\u{0301}");
+    assert mx.is_match("\r\n");
+    assert mx.is_match("👨‍👩‍👧");
+    assert !mx.is_match("ab");
+    let mg: PcreMatcher = compile_pcre("\\G\\w")?;
+    assert pcre_span_eq(mg.find_at("ab cd", 0), 0, 1);
+    assert pcre_span_eq(mg.find_at("ab cd", 1), 1, 2);
+    assert mg.find_at("ab cd", 2) is Option.None;
+
+    // 4. `(?|...)` branch-reset group shares capture numbering across alternatives.
+    let mbr: PcreMatcher = compile_pcre("(?|(a)|(b)(c))-\\1")?;
+    assert mbr.is_match("a-a");
+    assert mbr.is_match("bc-b");
+    assert !mbr.is_match("bc-c");
+
+    // 5. `\p{Emoji}` works in PCRE2 while `\p{Letter}` is refused; `\<`/`\>` and invalid `{...}` are literals.
+    assert compile_pcre("\\p{Emoji}")?.is_match("😀");
+    let letter_refused: bool = (try compile_pcre("\\p{Letter}")).is_err();
+    assert letter_refused;
+    let m_ltgt: PcreMatcher = compile_pcre("\\<foo\\>")?;
+    assert m_ltgt.is_match("<foo>");
+    assert !m_ltgt.is_match(" foo ");
+    assert compile_pcre("{a}")?.is_match("{a}");
+    assert compile_pcre("a{,2}")?.is_match("aa");
+}
+
+test "pcre linear VM, need_captures elision, RepBytes backtracking, inline lookarounds, and count_all" {
+    // 1. `need_captures: false` compiles linear superinstructions while reporting group 0 and None for elided groups.
+    let m_lin: PcreMatcher = compile_pcre_with(
+        "(alpha)\\n  (detail)+: (?=beta)",
+        PcreOptions { need_captures: false },
+    )?;
+    assert !m_lin.allows_line_mode(false);
+    let hay_ml: [u8] = "alpha\n  detaildetail: beta\nalpha\n  detail: gamma\nalpha\n  detail: beta\n";
+    assert m_lin.is_match(hay_ml);
+    assert m_lin.has_multiline_match(hay_ml, true);
+    assert pcre_span_eq(m_lin.find(hay_ml), 0, 22);
+    assert m_lin.count_all(hay_ml, true) == 2;
+    match m_lin.captures_at(hay_ml, 0) {
+        .Some(caps) => {
+            assert caps.len() == 3;
+            assert pcre_span_eq(caps[0], 0, 22);
+            assert caps[1] is .None;
+            assert caps[2] is .None;
+        },
+        .None => { assert false; },
+    };
+
+    // 2. `need_captures: false` retains groups referenced by backreferences (named + branch-reset) and validates names.
+    let m_bref: PcreMatcher = compile_pcre_with(
+        "(?<k>[a-z]+)=(unused|[0-9]+):\\k<k>",
+        PcreOptions { need_captures: false },
+    )?;
+    assert pcre_span_eq(m_bref.find("xx foo=42:foo yy"), 3, 13);
+    assert !m_bref.is_match("xx foo=42:bar yy");
+    let m_br_nc: PcreMatcher = compile_pcre_with(
+        "(?|(ab)|(cd)(ef))-\\1",
+        PcreOptions { need_captures: false },
+    )?;
+    assert m_br_nc.is_match("ab-ab");
+    assert m_br_nc.is_match("cdef-cd");
+    assert !m_br_nc.is_match("cdef-ef");
+    assert (try compile_pcre_with("(?<dup>a)(?<dup>b)", PcreOptions { need_captures: false })).is_err();
+    assert (try compile_pcre_with("(a)\\2", PcreOptions { need_captures: false })).is_err();
+
+    // 3. `RepBytes` handles both disjoint auto-possessified follow and overlapping backtracking (ASCII + UTF-8).
+    let m_rb1: PcreMatcher = compile_pcre("(?:ab)+ab")?;
+    assert pcre_span_eq(m_rb1.find("ababab!"), 0, 6);
+    assert !m_rb1.is_match("ab!");
+    let m_rb2: PcreMatcher = compile_pcre("(?:aba)+ba")?;
+    assert pcre_span_eq(m_rb2.find("abaababa"), 0, 8);
+    let m_rb3: PcreMatcher = compile_pcre("(?:é)+é")?;
+    assert pcre_span_eq(m_rb3.find("ééé"), 0, 6);
+    assert !m_rb3.is_match("é");
+    let m_fixed_rep: PcreMatcher = compile_pcre("(?:xyz){3}")?;
+    assert pcre_span_eq(m_fixed_rep.find("--xyzxyzxyz--"), 2, 11);
+
+    // 4. Inline `LookAheadLit`, `LookBehindLit`, `LookAheadSet`, and empty lookarounds.
+    let m_la: PcreMatcher = compile_pcre_with("foo(?=bar)", PcreOptions { need_captures: false })?;
+    assert pcre_span_eq(m_la.find("foobaz foobar"), 7, 10);
+    let m_nla: PcreMatcher = compile_pcre_with("foo(?!bar)", PcreOptions { need_captures: false })?;
+    assert pcre_span_eq(m_nla.find("foobar foobaz"), 7, 10);
+    let m_lb: PcreMatcher = compile_pcre_with("(?<=pre_)hit", PcreOptions { need_captures: false })?;
+    assert pcre_span_eq(m_lb.find(" bad_hit pre_hit"), 13, 16);
+    let m_nlb: PcreMatcher = compile_pcre_with("(?<!bad_)hit", PcreOptions { need_captures: false })?;
+    assert pcre_span_eq(m_nlb.find("bad_hit ok_hit"), 11, 14);
+    let m_las: PcreMatcher = compile_pcre_with("fn (?=\\w+)", PcreOptions { need_captures: false })?;
+    assert pcre_span_eq(m_las.find("fn () fn main"), 6, 9);
+    let m_nlas: PcreMatcher = compile_pcre_with("id(?!\\d+)", PcreOptions { need_captures: false })?;
+    assert pcre_span_eq(m_nlas.find("id42 id_ok"), 5, 7);
+    assert compile_pcre("ok(?=)")?.is_match("ok");
+    assert !compile_pcre("ok(?!)")?.is_match("ok");
+
+    // 5. `count_all` handles zero-width assertions, trailing-NL EOF suppression, and `\K`.
+    let m_bol: PcreMatcher = compile_pcre_with("^", PcreOptions { multi_line: true, need_captures: false })?;
+    assert m_bol.count_all("a\nb\n", true) == 2;
+    assert m_bol.count_all("a\nb\n", false) == 3;
+    assert !m_bol.has_multiline_match("\n", false) == false;
+    let m_k: PcreMatcher = compile_pcre_with("ab\\Kcd", PcreOptions { need_captures: false })?;
+    assert m_k.count_all("abcd xx abcd", true) == 2;
+}
+
+
+test "v0.1.1 Fix 2, 5, 8, 9: PCRE2 UCP word and bound, <=65535 bounds, branch-reset named aliases, and P0 step budget" {
+    // Fix 2: PCRE2 UCP `\w` = `L | Mn | N | Pc` (excludes `Mc` spacing mark U+09CB in Bengali `কোন`).
+    assert pcre_only_semantics("\\w+");
+    assert pcre_only_semantics("\\bfoo\\b");
+    assert pcre_only_semantics("a++a");
+    assert pcre_only_semantics("x{2}");
+    let mw: PcreMatcher = compile_pcre("\\w+")?;
+    let beng: [u8] = "কোন";
+    // `ক` = 0..3, `ো` (Mc, U+09CB) = 3..6, `ন` = 6..9.
+    assert pcre_span_eq(mw.find_at(beng, 0), 0, 3);
+    assert pcre_span_eq(mw.find_at(beng, 3), 6, 9);
+    assert mw.count_all(beng, false) == 2;
+    let m_posw: PcreMatcher = compile_pcre("[[:word:]]+")?;
+    assert m_posw.count_all(beng, false) == 2;
+    let m_bw: PcreMatcher = compile_pcre("(?<!\\w)\\w+(?!\\w)")?;
+    assert pcre_span_eq(m_bw.find_at(beng, 0), 0, 3);
+    assert pcre_span_eq(m_bw.find_at(beng, 3), 6, 9);
+
+    // Fix 5: bounds > 1024 up to 65535, lazy RepSetLazy, `(x{1000}){1000}`, and chained `{m,n}` refusal.
+    let m_10k: PcreMatcher = compile_pcre("x{10000}")?;
+    let xs10k: Vec<u8> = Vec.filled(10000, 'x');
+    assert pcre_span_eq(m_10k.find(xs10k.view_of()), 0, 10000);
+    assert !m_10k.is_match(xs10k.view_of()[0..9999]);
+    let m_10k_lazy: PcreMatcher = compile_pcre("x{1500,10000}?")?;
+    assert pcre_span_eq(m_10k_lazy.find(xs10k.view_of()), 0, 1500);
+    let m_10k_lazy_end: PcreMatcher = compile_pcre("^x{1500,10000}?$")?;
+    assert pcre_span_eq(m_10k_lazy_end.find(xs10k.view_of()), 0, 10000);
+    let _ = compile_pcre("x{65535}")?;
+    assert pcre_refused("x{65536}");
+    assert pcre_refused("x{2}{3}");
+    assert pcre_refused("x{1000}{1000}");
+    assert pcre_refused("x+{2}");
+    let m_grp_1m: PcreMatcher = compile_pcre_with("(x{1000}){1000}", PcreOptions { need_captures: false })?;
+    assert !m_grp_1m.is_match("x");
+
+    // Fix 8 (A16-P2-2): distinct capture names sharing a branch-reset slot `(?|(?<a>x)|(?<b>y))`.
+    let mbr_names: PcreMatcher = compile_pcre("(?|(?<a>x)|(?<b>y))")?;
+    assert mbr_names.capture_index("a") == Option.Some(1u32);
+    assert mbr_names.capture_index("b") == Option.Some(1u32);
+    let mbr_k: PcreMatcher = compile_pcre("(?|(?<a>x)|(?<b>y))-\\k<b>-(?P=a)")?;
+    assert mbr_k.is_match("x-x-x");
+    assert mbr_k.is_match("y-y-y");
+    assert !mbr_k.is_match("x-y-x");
+    let _ = compile_pcre("(?|(?<a>x)|(?<a>y))")?;
+    assert pcre_refused("(?|(?<a>x)|(?<b>y))(?<b>z)");
+    assert pcre_refused("(?|(?<a>x)|(?<b>y))(?<a>z)");
+
+    // Fix 9 (CRITICAL P0): >2.2 MB linear & backtracking searches never silently miss, and ReDoS raises MatchLimitExceeded!
+    let hay_abc: Vec<u8> = Vec.with_capacity(2_200_001);
+    for _i: u64 in 0..1_100_000 {
+        hay_abc.push('a');
+        hay_abc.push('b');
+    };
+    hay_abc.push('c');
+    let m_atom_lin: PcreMatcher = compile_pcre_with("(?>ab)+c", PcreOptions { need_captures: false })?;
+    assert m_atom_lin.try_is_match(hay_abc.view_of())?;
+    assert pcre_span_eq(m_atom_lin.try_find(hay_abc.view_of())?, 0, 2_200_001);
+    let m_atom_bt: PcreMatcher = compile_pcre("(?>ab|cd)+c")?;
+    assert m_atom_bt.try_is_match(hay_abc.view_of())?;
+    assert pcre_span_eq(m_atom_bt.try_find(hay_abc.view_of())?, 0, 2_200_001);
+
+    let hay_ax: Vec<u8> = Vec.filled(1_000_001, 'A');
+    hay_ax[1_000_000] = 'x';
+    let m_la_1m: PcreMatcher = compile_pcre("[AB](?=x)")?;
+    assert m_la_1m.try_is_match(hay_ax.view_of())?;
+    assert pcre_span_eq(m_la_1m.try_find(hay_ax.view_of())?, 999_999, 1_000_000);
+
+    // Non-linear backref scan over >1.2 MB resets `steps` per candidate start `pos`!
+    let hay_bref: Vec<u8> = Vec.with_capacity(1_200_002);
+    for _i: u64 in 0..300_000 {
+        hay_bref.push('A');
+        hay_bref.push('B');
+        hay_bref.push('C');
+        hay_bref.push('D');
+    };
+    hay_bref.push('A');
+    hay_bref.push('A');
+    let m_bref_1m: PcreMatcher = compile_pcre("([AB])\\1")?;
+    assert pcre_span_eq(m_bref_1m.try_find(hay_bref.view_of())?, 1_200_000, 1_200_002);
+
+    // Catastrophic backtracking at one candidate start `pos` raises `MatchLimitExceeded` explicitly.
+    let redos: Vec<u8> = Vec.filled(42, 'a');
+    redos[40] = '!';
+    redos[41] = 'b';
+    let m_evil: PcreMatcher = compile_pcre("(a+)+b")?;
+    let hit_limit: bool = false;
+    try {
+        let _ = m_evil.try_is_match(redos.view_of())?;
+    } catch {
+        MatchLimitExceeded {} => { hit_limit = true; },
+    };
+    assert hit_limit;
+}
+test "pcre bare \\p{Greek} uses Script_Extensions while \\p{Script=Greek} keeps Script" {
+    let bare: PcreMatcher = compile_pcre("\\p{Greek}+")?;
+    let explicit: PcreMatcher = compile_pcre("\\p{Script=Greek}+")?;
+    let scx: PcreMatcher = compile_pcre("\\p{scx=Greek}+")?;
+    // U+0342 COMBINING GREEK PERISPOMENI is Inherited by Script, Greek by Script_Extensions.
+    assert bare.is_match("\u{0342}");
+    assert scx.is_match("\u{0342}");
+    assert !explicit.is_match("\u{0342}");
+    // U+03B1 GREEK SMALL LETTER ALPHA is Greek by both properties.
+    assert bare.is_match("\u{03B1}") && explicit.is_match("\u{03B1}") && scx.is_match("\u{03B1}");
+    // U+3001 IDEOGRAPHIC COMMA is Common by Script, Han by Script_Extensions.
+    let han_bare: PcreMatcher = compile_pcre("\\p{Han}+")?;
+    let han_explicit: PcreMatcher = compile_pcre("\\p{Script=Han}+")?;
+    assert han_bare.is_match("\u{3001}") && !han_explicit.is_match("\u{3001}");
+    // Common/Inherited list no extensions, so they stay equal to Script (matching PCRE2).
+    let inherited: PcreMatcher = compile_pcre("\\p{Inherited}+")?;
+    assert inherited.is_match("\u{0342}");
+    // Mixed CJK/emoji/Greek text: only the extension-aware set reaches the combining mark.
+    let mixed: PcreMatcher = compile_pcre("\\p{Greek}+")?;
+    assert mixed.is_match("漢 \u{1F600} \u{0342} α");
+    assert !explicit.is_match("漢 \u{1F600} \u{0342}");
+}

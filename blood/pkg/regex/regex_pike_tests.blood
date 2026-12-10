@@ -1,0 +1,754 @@
+/// Tests for the linear-time `O(m * n)` PikeVM backend, capture API, template expansion,
+/// `Matcher` routing (lazy / multiline / mixed-anchor), and Unicode 16.0.0 `\p{...}` script wiring.
+namespace regex;
+
+priv fn pk_refused(pat: str) -> bool {
+    try { let _ = matcher_unicode(pat)?; false } catch { Refused { .. } => true }
+}
+
+priv fn pk_spans_fmt(xs: buf<Span>) -> str {
+    let out: str = "";
+    for i: u64 in 0..xs.len() {
+        if i > 0 { out.push(",") };
+        let sp: Span = xs.get(i);
+        out.push("${sp.lo}-${sp.hi}");
+    };
+    out
+}
+
+priv fn pk_push_str(mut b: buf<u8>, s: str) {
+    let at: u64 = b.len();
+    for _i: u64 in 0..s.len { b.push(0u8) };
+    b.copy_from_str(at, s, 0, s.len);
+}
+
+priv fn pk_span_eq(a: Option<Span>, b: Option<Span>) -> bool {
+    match a {
+        Option.None {} => b is Option.None,
+        Option.Some { value: sa } => match b {
+            Option.Some { value: sb } => sa.lo == sb.lo && sa.hi == sb.hi,
+            Option.None {} => false,
+        },
+    }
+}
+
+priv fn pk_spans_eq(a: buf<Span>, b: buf<Span>) -> bool {
+    if a.len() != b.len() { return false };
+    for i: u64 in 0..a.len() {
+        let sa: Span = a.get(i);
+        let sb: Span = b.get(i);
+        if sa.lo != sb.lo || sa.hi != sb.hi { return false };
+    };
+    true
+}
+
+test "pike: numbered and named captures on flat-DFA Matcher" {
+    let m: Matcher = matcher_unicode("(?P<y>\\d{4})-(?<m>\\d{2})-(?<d>\\d{2})")?;
+    // Simple capture patterns stay on the flat byte DFA for is_match/find!
+    assert m.has_flat_dfa();
+    let names: [str] = m.capture_names();
+    assert names.len == 3 && names[0] == "y" && names[1] == "m" && names[2] == "d";
+    assert m.capture_index("y") is Option.Some { value: 1 };
+    assert m.capture_index("m") is Option.Some { value: 2 };
+    assert m.capture_index("d") is Option.Some { value: 3 };
+    assert m.capture_index("missing") is Option.None;
+    assert m.capture_index("") is Option.None;
+
+    let hay: str = "dates: 2026-12-07 and 1999-01-31!";
+    match m.captures(hay) {
+        Option.Some { value: c } => {
+            assert c.len() == 4;
+            assert c.get(0) is Option.Some { value: Span { lo: 7, hi: 17 } };
+            assert c.group(0) is Option.Some { value: (7, 17) };
+            assert c.name("y") is Option.Some { value: Span { lo: 7, hi: 11 } };
+            assert c.named("m") is Option.Some { value: (12, 14) };
+            assert c.name("d") is Option.Some { value: Span { lo: 15, hi: 17 } };
+            assert c.name("nope") is Option.None;
+            assert c.get(4) is Option.None;
+            assert c.text(hay, 0) is Option.Some { value: "2026-12-07" };
+            assert c.text(hay, 1) is Option.Some { value: "2026" };
+            assert c.text(hay, 2) is Option.Some { value: "12" };
+            assert c.text(hay, 3) is Option.Some { value: "07" };
+            assert c.text(hay, 4) is Option.None;
+        },
+        Option.None {} => assert false,
+    };
+
+    // captures_at skips first match.
+    match m.captures_at(hay, 17) {
+        Option.Some { value: c2 } => {
+            assert c2.text(hay, 0) is Option.Some { value: "1999-01-31" };
+            assert c2.text(hay, 1) is Option.Some { value: "1999" };
+        },
+        Option.None {} => assert false,
+    };
+    assert m.captures_at(hay, hay.len + 1) is Option.None;
+
+    // captures_iter collects every non-overlapping match in order.
+    let all: std.Vec<Captures> = m.captures_iter(hay);
+    assert all.len() == 2;
+    assert all[0].text(hay, 0) is Option.Some { value: "2026-12-07" };
+    assert all[1].text(hay, 0) is Option.Some { value: "1999-01-31" };
+    assert all[1].text(hay, 3) is Option.Some { value: "31" };
+}
+
+test "pike: optional unmatched, nested, failed branch, repeated last-win, and leftmost-first captures" {
+    // Optional unmatched group yields None.
+    let m_opt: Matcher = matcher_unicode("(a)?(b)")?;
+    match m_opt.captures("b") {
+        Option.Some { value: c } => {
+            assert c.len() == 3;
+            assert c.get(0) is Option.Some { value: Span { lo: 0, hi: 1 } };
+            assert c.get(1) is Option.None;
+            assert c.text("b", 1) is Option.None;
+            assert c.text("b", 2) is Option.Some { value: "b" };
+        },
+        Option.None {} => assert false,
+    };
+
+    // Nested captures preserve open-paren order, including unnamed slots.
+    let m_nest: Matcher = matcher_unicode("(?<outer>(a)(?<inner>b))")?;
+    let nn: [str] = m_nest.capture_names();
+    assert nn.len == 3 && nn[0] == "outer" && nn[1] == "" && nn[2] == "inner";
+    match m_nest.captures("zzabqq") {
+        Option.Some { value: c } => {
+            assert c.text("zzabqq", 1) is Option.Some { value: "ab" };
+            assert c.text("zzabqq", 2) is Option.Some { value: "a" };
+            assert c.text("zzabqq", 3) is Option.Some { value: "b" };
+            assert c.name("outer") is Option.Some { value: Span { lo: 2, hi: 4 } };
+            assert c.name("inner") is Option.Some { value: Span { lo: 3, hi: 4 } };
+        },
+        Option.None {} => assert false,
+    };
+
+    // A partially matched optional branch must not leak inner capture slots when it fails.
+    let m_fail: Matcher = matcher_unicode("((a)c)?ab")?;
+    match m_fail.captures("ab") {
+        Option.Some { value: c } => {
+            assert c.get(0) is Option.Some { value: Span { lo: 0, hi: 2 } };
+            assert c.get(1) is Option.None;
+            assert c.get(2) is Option.None;
+        },
+        Option.None {} => assert false,
+    };
+
+    // Repeated capture keeps the last iteration's span.
+    let m_rep: Matcher = matcher_unicode("(a|b)+")?;
+    match m_rep.captures("aabba") {
+        Option.Some { value: c } => {
+            assert c.get(0) is Option.Some { value: Span { lo: 0, hi: 5 } };
+            assert c.get(1) is Option.Some { value: Span { lo: 4, hi: 5 } };
+        },
+        Option.None {} => assert false,
+    };
+
+    // Capture inside alternation inside repeat retains most recent match (Perl/Rust regex).
+    let m_keep: Matcher = matcher_unicode("(?:(a)|b)+")?;
+    match m_keep.captures("ab") {
+        Option.Some { value: c } => {
+            assert c.get(0) is Option.Some { value: Span { lo: 0, hi: 2 } };
+            assert c.get(1) is Option.Some { value: Span { lo: 0, hi: 1 } };
+        },
+        Option.None {} => assert false,
+    };
+
+    // Classic leftmost-first priority: (a|ab)(c|bc) on "abc" -> ("a", "bc").
+    let m_pri: Matcher = matcher_unicode("(a|ab)(c|bc)")?;
+    match m_pri.captures("abc") {
+        Option.Some { value: c } => {
+            assert c.text("abc", 1) is Option.Some { value: "a" };
+            assert c.text("abc", 2) is Option.Some { value: "bc" };
+        },
+        Option.None {} => assert false,
+    };
+
+    // Standalone Pike leftmost-first alternation: a|ab -> 0..1, ab|a -> 0..2.
+    let p1: Pike = pike_unicode("a|ab")?;
+    let w1: PikeWork = p1.work();
+    assert find_first_bytes(p1, mut w1, "ab", 0) is Option.Some { value: Span { lo: 0, hi: 1 } };
+    let p2: Pike = pike_unicode("ab|a")?;
+    let w2: PikeWork = p2.work();
+    assert find_first_bytes(p2, mut w2, "ab", 0) is Option.Some { value: Span { lo: 0, hi: 2 } };
+    // Empty capture group on empty input.
+    match matcher_unicode("()")?.captures("") {
+        Option.Some { value: c } => {
+            assert c.get(0) is Option.Some { value: Span { lo: 0, hi: 0 } };
+            assert c.get(1) is Option.Some { value: Span { lo: 0, hi: 0 } };
+        },
+        Option.None {} => assert false,
+    };
+}
+
+test "pike: lazy quantifiers, (?U) swap-greed, whole-string matches, and UTF-8 empty advance" {
+    let m_star: Matcher = matcher_unicode("a*?")?;
+    assert !m_star.has_flat_dfa();
+    assert is_match(m_star, "aaa");
+    assert find(m_star, "aaa") is Option.Some { value: Span { lo: 0, hi: 0 } };
+    // Whole-string matches() must still accept "aaa" even though find() is lazy!
+    assert m_star.matches("") && m_star.matches("aaa") && !m_star.matches("aab");
+
+    let m_q: Matcher = matcher_unicode("\".*?\"")?;
+    let qhay: str = "\"a\" \"b\" \"\"";
+    assert pk_spans_fmt(find_all(m_q, qhay)) == "0-3,4-7,8-10";
+    assert find_at(m_q, qhay, 3) is Option.Some { value: Span { lo: 4, hi: 7 } };
+
+    // (?U) flips default greediness; ? flips it back to greedy!
+    let m_u: Matcher = matcher_unicode("(?U)a+")?;
+    let m_ug: Matcher = matcher_unicode("(?U)a+?")?;
+    assert !m_u.has_flat_dfa() && m_ug.has_flat_dfa();
+    assert find(m_u, "aaaa") is Option.Some { value: Span { lo: 0, hi: 1 } };
+    assert pk_spans_fmt(find_all(m_u, "aaa")) == "0-1,1-2,2-3";
+    assert find(m_ug, "aaaa") is Option.Some { value: Span { lo: 0, hi: 4 } };
+
+    // Bounded lazy repeat {2,5}?.
+    let m_rng: Matcher = matcher_unicode("a{2,5}?")?;
+    assert find(m_rng, "aaaaa") is Option.Some { value: Span { lo: 0, hi: 2 } };
+    assert pk_spans_fmt(find_all(m_rng, "aaaaa")) == "0-2,2-4";
+    assert m_rng.matches("aa") && m_rng.matches("aaaaa") && !m_rng.matches("a") && !m_rng.matches("aaaaaa");
+    let m_rng_b: Matcher = matcher_unicode("a{2,5}?b")?;
+    assert find(m_rng_b, "aaaab") is Option.Some { value: Span { lo: 0, hi: 5 } };
+    assert find(m_rng_b, "aaaaaab") is Option.Some { value: Span { lo: 1, hi: 7 } };
+
+    // Lazy optional ??.
+    let m_opt: Matcher = matcher_unicode("a??b")?;
+    assert find(m_opt, "ab") is Option.Some { value: Span { lo: 0, hi: 2 } };
+    assert find(matcher_unicode("a??")?, "a") is Option.Some { value: Span { lo: 0, hi: 0 } };
+
+    // Lazy capture extraction.
+    let m_tag: Matcher = matcher_unicode("<(?<tag>[^>]+?)>(?<body>.*?)</[^>]+?>")?;
+    let html: str = "<b>hi</b><i>ok</i>";
+    let hits: std.Vec<Captures> = m_tag.captures_iter(html);
+    assert hits.len() == 2;
+    assert hits[0].name("tag") is Option.Some { value: Span { lo: 1, hi: 2 } };
+    assert hits[0].text(html, 2) is Option.Some { value: "hi" };
+    assert hits[1].text(html, 1) is Option.Some { value: "i" };
+    assert hits[1].text(html, 2) is Option.Some { value: "ok" };
+
+    // Empty-match advance steps full multi-byte UTF-8 scalars (never mid-scalar).
+    // "é" (2B) + "漢" (3B) + "😀" (4B) = 9 bytes -> boundaries 0, 2, 5, 9.
+    assert pk_spans_fmt(find_all(m_star, "é漢😀")) == "0-0,2-2,5-5,9-9";
+    let empty_caps: std.Vec<Captures> = m_star.captures_iter("é漢😀");
+    assert empty_caps.len() == 4;
+    assert empty_caps[1].get(0) is Option.Some { value: Span { lo: 2, hi: 2 } };
+    assert empty_caps[2].get(0) is Option.Some { value: Span { lo: 5, hi: 5 } };
+    assert empty_caps[3].get(0) is Option.Some { value: Span { lo: 9, hi: 9 } };
+}
+
+test "pike: (?m) multiline anchors, mixed ^foo|bar, and \\A/\\z inside (?m)" {
+    let ml: Matcher = matcher_unicode("(?m)^foo$")?;
+    assert !ml.has_flat_dfa();
+    let txt: str = "foo\nbar\nfoobar\nfoo\nfoo";
+    assert is_match(ml, txt);
+    assert pk_spans_fmt(find_all(ml, txt)) == "0-3,15-18,19-22";
+    assert find_at(ml, txt, 1) is Option.Some { value: Span { lo: 15, hi: 18 } };
+    assert ml.matches("foo") && !ml.matches("foo\nfoo");
+
+    // Empty lines under (?m)^$.
+    let ml_empty: Matcher = matcher_unicode("(?m)^$")?;
+    assert pk_spans_fmt(find_all(ml_empty, "a\n\nb")) == "2-2";
+    assert pk_spans_fmt(find_all(ml_empty, "")) == "0-0";
+
+    // \A and \z remain whole-text anchors even inside (?m).
+    let m_a: Matcher = matcher_unicode("(?m)\\Afoo$")?;
+    assert pk_spans_fmt(find_all(m_a, "foo\nfoo")) == "0-3";
+    assert find(m_a, "x\nfoo") is Option.None;
+    let m_z: Matcher = matcher_unicode("(?m)^foo\\z")?;
+    assert pk_spans_fmt(find_all(m_z, "foo\nfoo")) == "4-7";
+    assert find(m_z, "foo\nx") is Option.None;
+
+    // Mid-pattern multiline anchor.
+    let m_mid: Matcher = matcher_unicode("(?m)a\\n^b")?;
+    assert find(m_mid, "xa\nby") is Option.Some { value: Span { lo: 1, hi: 4 } };
+
+    // Mixed anchor: ^foo|bar, foo|^bar, (^foo|bar)baz.
+    let mx1: Matcher = matcher_unicode("^foo|bar")?;
+    assert !mx1.has_flat_dfa();
+    assert pk_spans_fmt(find_all(mx1, "foo bar foo bar")) == "0-3,4-7,12-15";
+    assert find(mx1, "xfoo") is Option.None;
+    assert !is_match(mx1, "xfoo") && is_match(mx1, "xbar");
+    assert find_at(mx1, "foobar", 1) is Option.Some { value: Span { lo: 3, hi: 6 } };
+    assert mx1.matches("foo") && mx1.matches("bar") && !mx1.matches("xbar");
+
+    let mx2: Matcher = matcher_unicode("foo|^bar")?;
+    assert pk_spans_fmt(find_all(mx2, "bar foo bar")) == "0-3,4-7";
+
+    let mx3: Matcher = matcher_unicode("(^foo|bar)baz")?;
+    assert find(mx3, "foobaz") is Option.Some { value: Span { lo: 0, hi: 6 } };
+    assert find(mx3, "xfoobaz") is Option.None;
+    assert find(mx3, "xbarbaz") is Option.Some { value: Span { lo: 1, hi: 7 } };
+
+    // Whole-word compile_word routes cleanly through PikeVM for lazy & multiline patterns.
+    let mw: Matcher = compile_word("a+?")?;
+    assert find(mw, "baaa a") is Option.Some { value: Span { lo: 5, hi: 6 } };
+    assert find(mw, "aa") is Option.Some { value: Span { lo: 0, hi: 2 } };
+
+    // Anchored lazy pattern respects byte-0 pin on find_at/captures_at.
+    let mal: Matcher = matcher_unicode("^a+?")?;
+    assert find(mal, "aaa") is Option.Some { value: Span { lo: 0, hi: 1 } };
+    assert find_at(mal, "aaa", 1) is Option.None;
+    assert mal.captures_at("aaa", 1) is Option.None;
+}
+
+test "pike: Unicode 16.0.0 \\p{...} and \\P{...} scripts, binary props, inner negation, and smart-case" {
+    assert whole_uni("\\p{Greek}+", "ΑλφαΩμέγα") && !whole_uni("\\p{Greek}", "A");
+    assert whole_uni("\\p{Han}+", "日本語漢字") && !whole_uni("\\p{Han}", "あ");
+    assert whole_uni("\\p{Hiragana}+", "ひらがな") && !whole_uni("\\p{Hiragana}", "カタカナ");
+    assert whole_uni("\\p{Katakana}+", "カタカナ") && !whole_uni("\\p{Katakana}", "ひらがな");
+    assert whole_uni("\\p{Cyrillic}+", "Привет") && !whole_uni("\\p{Cyrillic}", "Hello");
+    assert whole_uni("\\p{Arabic}+", "مرحبا") && !whole_uni("\\p{Arabic}", "a");
+    assert whole_uni("\\p{Hebrew}+", "שלום") && !whole_uni("\\p{Hebrew}", "a");
+    assert whole_uni("\\p{Devanagari}+", "नमस्ते") && !whole_uni("\\p{Devanagari}", "a");
+    assert whole_uni("\\p{Thai}+", "สวัสดี") && !whole_uni("\\p{Thai}", "a");
+    assert whole_uni("\\p{Latin}+", "CaféRésumé") && !whole_uni("\\p{Latin}", "α");
+    assert whole_uni("\\p{sc=Greek}+", "βγ") && whole_uni("\\p{Script=Latin}+", "abc");
+    assert whole_uni("\\p{sc=Hiragana}+", "あいう") && whole_uni("\\p{Script=Cyrillic}+", "мир");
+
+    // Binary & UTS #18 properties, standalone and inside [...].
+    assert whole_uni("\\p{ASCII}+", "abc123!~") && !whole_uni("\\p{ASCII}", "é");
+    assert whole_uni("\\P{ASCII}+", "éα漢😀") && !whole_uni("\\P{ASCII}", "z");
+    assert whole_uni("\\p{Uppercase}+", "ABCÉΩЖ") && !whole_uni("\\p{Uppercase}", "a");
+    assert whole_uni("\\p{Lowercase}+", "abcéωж") && !whole_uni("\\p{Lowercase}", "A");
+    assert whole_uni("\\p{Alphabetic}+", "abcÉα漢あ") && !whole_uni("\\p{Alphabetic}", "5");
+    assert whole_uni("\\p{White_Space}+", " \t\n\u{00a0}\u{3000}");
+    assert whole_uni("\\p{Hex_Digit}+", "09afAF\u{ff10}\u{ff26}") && !whole_uni("\\p{Hex_Digit}", "g");
+    assert whole_uni("\\p{Assigned}", "漢") && !whole_uni("\\p{Assigned}", "\u{0378}");
+    assert whole_uni("[\\p{Greek}\\p{Han}]+", "α漢β字") && !whole_uni("[\\p{Greek}\\p{Han}]", "a");
+    assert whole_uni("[\\P{ASCII}_]+", "é_漢") && !whole_uni("[\\P{ASCII}_]", "a");
+
+    // Inner negation: \p{^...}, \P{^...}, \p{sc!=...}.
+    assert whole_uni("\\p{^ASCII}", "é") && !whole_uni("\\p{^ASCII}", "a");
+    assert whole_uni("\\P{^ASCII}", "a") && !whole_uni("\\P{^ASCII}", "é");
+    assert whole_uni("\\p{sc!=Greek}", "a") && !whole_uni("\\p{sc!=Greek}", "α");
+
+    // Smart-case has_upper_literal for Uppercase / Upper (LM3 normalized), cleared under (?i).
+    assert analyze("\\p{Uppercase}")?.has_upper_literal;
+    assert analyze("\\p{Upper}")?.has_upper_literal;
+    assert analyze("\\p{UPPER_CASE}")?.has_upper_literal;
+    assert analyze("[\\p{Uppercase}]")?.has_upper_literal;
+    assert !analyze("(?i)\\p{Uppercase}")?.has_upper_literal;
+    assert !analyze("(?i)\\p{Upper}")?.has_upper_literal;
+    assert !analyze("\\p{Lowercase}")?.has_upper_literal;
+    assert !analyze("\\p{Greek}")?.has_upper_literal;
+
+    assert matcher_unicode("\\p{Emoji}")?.matches("😀");
+    assert !matcher_unicode("\\p{Emoji}")?.matches("a");
+    assert matcher_unicode("\\p{Extended_Pictographic}")?.matches("🚀");
+    assert matcher_unicode("\\p{Letter}+")?.matches("café");
+
+    // Unknown or invalid properties stay cleanly refused.
+    assert pk_refused("\\p{NotAProperty}");
+    assert pk_refused("\\p{sc=ASCII}");
+    assert pk_refused("\\p{^}");
+    assert pk_refused("\\p{sc!=}");
+    assert pk_refused("\\p{!=Greek}");
+    assert pk_refused("(?-u)\\p{Greek}");
+}
+
+test "pike: replacement template expand_template and validate_template" {
+    let p: Pike = pike_unicode("(?<y>\\d{4})-(\\d{2})(?:-(?<d>\\d{2}))?")?;
+    let w: PikeWork = p.work();
+    let hay: str = "2026-12-07";
+    let cap: Captures = match captures(p, mut w, hay) {
+        Option.Some { value } => value,
+        Option.None {} => { assert false; return () },
+    };
+    assert expand_template("$$$$|$$0|$${0}|$$y|$${y}|$$2|$${2}x|$$d|$$2foo|$$99", hay, cap).to_str()?
+        == "$$|2026-12-07|2026-12-07|2026|2026|12|12x|07||";
+    // Unclosed ${ stays literal in expand_template (rg -r).
+    assert expand_template("a$${unclosed $$y", hay, cap).to_str()? == "a$${unclosed 2026";
+    assert expand_template("end$$", hay, cap).to_str()? == "end$$";
+    assert expand_template("$$ $$y", hay, cap).to_str()? == "$$ 2026";
+
+    // Unmatched optional group expands to "".
+    let cap2: Captures = match captures(p, mut w, "2026-12") {
+        Option.Some { value } => value,
+        Option.None {} => { assert false; return () },
+    };
+    let acc: std.bytes.Bytes = std.bytes.Bytes.new();
+    acc.push_str("v=");
+    expand_template_into("$$y/$$2/[$$d]", "2026-12", cap2, mut acc);
+    assert acc.to_str()? == "v=2026/12/[]";
+
+    // validate_template checks bounds, names, unclosed ${, empty ${}.
+    let m: Matcher = matcher_unicode("(?<y>\\d{4})-(\\d{2})")?;
+    let names: [str] = m.capture_names();
+    validate_template("$$$$ $$0 $${0} $$1 $$2 $${y} $${2}foo $$!", names, 2)?;
+    assert try { validate_template("$${unclosed", names, 2)?; false } catch { Refused { .. } => true };
+    assert try { validate_template("$${}", names, 2)?; false } catch { Refused { .. } => true };
+    assert try { validate_template("$$3", names, 2)?; false } catch { Refused { .. } => true };
+    assert try { validate_template("$${unknown}", names, 2)?; false } catch { Refused { .. } => true };
+    assert try { validate_template("$$1foo", names, 2)?; false } catch { Refused { .. } => true };
+    assert try { validate_template("$${9999999999999999999999999}", names, 2)?; false } catch { Refused { .. } => true };
+}
+test "pike: invalid UTF-8 bytes, warm PikeWork reuse, and mixed Unicode/ASCII \\b" {
+    let p: Pike = pike_unicode("\\bfoo\\b")?;
+    let w: PikeWork = p.work();
+    let bad: buf<u8> = std.buf.one<u8>(0xffu8);
+    pk_push_str(mut bad, "foo");
+    bad.push(0xfeu8);
+    pk_push_str(mut bad, "afoo");
+    bad.push(0x80u8);
+    pk_push_str(mut bad, "foo");
+    assert pk_spans_fmt(find_all_first_bytes(p, mut w, bad.view_of())) == "1-4,10-13";
+    // Same PikeWork reused directly on a different match.
+    assert find_first_bytes(p, mut w, "bar foo baz", 0) is Option.Some { value: Span { lo: 4, hi: 7 } };
+
+    // Lazy pattern on raw invalid UTF-8 bytes skips bad byte without matching it.
+    let ml: Matcher = matcher_unicode(".+?")?;
+    let b2: buf<u8> = std.buf.one<u8>(0xffu8);
+    pk_push_str(mut b2, "é");
+    b2.push(0xc3u8); // truncated 2-byte UTF-8 sequence
+    pk_push_str(mut b2, "z");
+    assert pk_spans_fmt(find_all_bytes(ml, b2.view_of())) == "1-3,4-5";
+
+    // Standalone Pike supports mixed Unicode and ASCII word boundaries in one pattern!
+    let pmix: Pike = pike_unicode("\\bcaf(?-u:\\b)")?;
+    let wm: PikeWork = pmix.work();
+    assert find_first_bytes(pmix, mut wm, "café", 0) is Option.Some { value: Span { lo: 0, hi: 3 } };
+    assert find_first_bytes(pmix, mut wm, "écafé", 0) is Option.None;
+
+    // Standalone ASCII pike().
+    let pa: Pike = pike("([a-z]+)=([0-9]+)", ascii())?;
+    let wa: PikeWork = pa.work();
+    let all_a: buf<Captures> = captures_all_bytes(pa, mut wa, "x=1 y=22");
+    assert all_a.len() == 2;
+    assert all_a.get(0).group(1) is Option.Some { value: (0, 1) };
+    assert all_a.get(1).group(2) is Option.Some { value: (6, 8) };
+}
+
+test "pike: differential parity against flat DFA across 55 patterns and diverse haystacks" {
+    let pats: [str; 55] = [
+        "foo", "abc", "", "a", "z",
+        "a*", "a+", "a?", "a{3}", "a{2,4}",
+        "a{0}", "a{0,3}", "a{2,}", "^foo", "foo$",
+        "^foo$", "^$", "\\Afoo\\z", "foo|bar", "cat|dog|bird",
+        "fn [a-z_]+\\(", "[0-9]{4}-[0-9]{2}-[0-9]{2}", "\\w+@\\w+\\.\\w+",
+        "\\d+", "\\D+", "\\s+", "\\S+", "\\w+", "\\W+",
+        "(?-u)\\w+", "(?-u)\\d+", "(?-u)\\s+", "(?i)hello", "(?i)café",
+        "(?i)σ+", "(?i)status", "(?s)a.b", "a.b", "[^a-z]+",
+        "[[:digit:]]+", "[[:upper:]]+", "[[:^space:]]+", "[]a]+", "[^]a]+",
+        "\\bfoo\\b", "\\Bbar", "foo\\b", "(?-u)\\bcaf\\b", "\\b\\w+\\b",
+        "a++b", "\\d{1,3}+", "a(?!b)", "\\s+(?!\\S)",
+        "\\p{Greek}+", "\\p{Han}+",
+    ];
+    let hays: [str; 10] = [
+        "",
+        "foo",
+        "xfooy bar baz foobar foo",
+        "aaa aaaaa ab aab aaab",
+        "fn main(x) { 2026-12-07 a@b.c }",
+        "a\nb  \t\nhello HELLO café CAFÉ",
+        "Σσς ſtatUS ٠١٢٣ 日本語漢字 ΑβΓδ",
+        "catdog dog cat bird ]a]b]c",
+        "123456 99 foo_bar _foo_ bar",
+        "   trailing  \u{00a0}  end",
+    ];
+    for pi: u64 in 0..55 {
+        let pat: str = pats[pi];
+        let m: Matcher = matcher_unicode(pat)?;
+        let p: Pike = pike_unicode(pat)?;
+        let w: PikeWork = p.work();
+        for hi: u64 in 0..10 {
+            let s: str = hays[hi];
+            let dfa_one: Option<Span> = find(m, s);
+            let pk_one: Option<Span> = find_first_bytes(p, mut w, s, 0);
+            assert pk_span_eq(dfa_one, pk_one);
+            let dfa_all: buf<Span> = find_all(m, s);
+            let pk_all: buf<Span> = find_all_first_bytes(p, mut w, s);
+            assert pk_spans_eq(dfa_all, pk_all);
+            assert m.matches(s) == pike_matches_bytes(p.prog, p.alphabet, mut w, s);
+        };
+    };
+}
+
+test "pike: ReDoS linear-time proof on pathological patterns" {
+    // Classic Cox pathological regex: a?^28 a^28 on a^28 (2^28 backtracking steps if naive!).
+    let pat: str = "";
+    let hay: str = "";
+    for _i: u64 in 0..28 { pat.push("a?") };
+    for _i: u64 in 0..28 { pat.push("a"); hay.push("a") };
+    let p: Pike = pike_unicode(pat)?;
+    let w: PikeWork = p.work();
+    assert find_first_bytes(p, mut w, hay, 0) is Option.Some { value: Span { lo: 0, hi: 28 } };
+    // Also verify lazy variant through Matcher (routes directly to PikeVM).
+    let lpat: str = "";
+    for _i: u64 in 0..28 { lpat.push("a??") };
+    for _i: u64 in 0..28 { lpat.push("a") };
+    let ml: Matcher = matcher_unicode(lpat)?;
+    assert !ml.has_flat_dfa();
+    assert find(ml, hay) is Option.Some { value: Span { lo: 0, hi: 28 } };
+    // Non-matching suffix a^27 + b must also finish in O(m * n).
+    let miss: str = "";
+    for _i: u64 in 0..27 { miss.push("a") };
+    miss.push("b");
+    assert find_first_bytes(p, mut w, miss, 0) is Option.None;
+    assert find(ml, miss) is Option.None;
+
+    // Nested nullable loops (a*)*b and (()|a)*b on a^64 (zero infinite loop, zero blowup).
+    let a64: str = "";
+    for _i: u64 in 0..64 { a64.push("a") };
+    let pn1: Pike = pike_unicode("(a*)*b")?;
+    let wn1: PikeWork = pn1.work();
+    assert find_first_bytes(pn1, mut wn1, a64, 0) is Option.None;
+    let pn2: Pike = pike_unicode("(()|a)*b")?;
+    let wn2: PikeWork = pn2.work();
+    assert find_first_bytes(pn2, mut wn2, a64, 0) is Option.None;
+
+    // Exponential-DFA pattern (a|b)*a(a|b){20} compiles & runs linearly in standalone Pike!
+    let pe: Pike = pike_unicode("(a|b)*a(a|b){20}")?;
+    let we: PikeWork = pe.work();
+    let ab: str = "bbbbabbbbbbbbbbbbbbbbbbbbb";
+    assert find_first_bytes(pe, mut we, ab, 0) is Option.Some { value: Span { lo: 0, hi: 25 } };
+    ab.push("b");
+    assert find_first_bytes(pe, mut we, ab, 0) is Option.Some { value: Span { lo: 0, hi: 25 } };
+}
+
+test "pike: inline & spill Captures, DFA-prefiltered leftmost-first, zero-alloc warm reuse, and template edges" {
+    // 1. Leftmost-first vs leftmost-longest preserved under DFA-prefiltered Matcher.captures / captures_iter.
+    let ma: Matcher = matcher_unicode("(a|ab)")?;
+    assert ma.captures("xxab") is Option.Some { value: ca } && ca.get(0) is Option.Some { value: Span { lo: 2, hi: 3 } };
+    let it: std.Vec<Captures> = ma.captures_iter("ab ab");
+    assert it.len() == 2 && it[0].get(0) is Option.Some { value: Span { lo: 0, hi: 1 } } && it[1].get(0) is Option.Some { value: Span { lo: 3, hi: 4 } };
+
+    // 2. Spill past CAP_INLINE_SLOTS (> 5 explicit capture groups = 16 slots).
+    let m7: Matcher = matcher_unicode("(a)(b)(c)(d)(e)(f)(g)")?;
+    assert m7.captures("zzabcdefg") is Option.Some { value: c7 }
+        && c7.len() == 8
+        && c7.get(0) is Option.Some { value: Span { lo: 2, hi: 9 } }
+        && c7.get(7) is Option.Some { value: Span { lo: 8, hi: 9 } };
+
+    // 3. Warm PikeWork + inline unnamed Captures performs zero heap allocations per match.
+    let p: Pike = pike_unicode("([0-9]{4})-([0-9]{2})-([0-9]{2})")?;
+    let w: PikeWork = p.work();
+    let hay: str = "prefix padding text 2026-12-08 suffix text 2027-01-02 tail";
+    let _ = captures_bytes(p, mut w, hay, 0);
+    let before: u64 = std.perf.heap_allocs();
+    for _r: u64 in 0..20 {
+        let hit: Option<Captures> = captures_bytes(p, mut w, hay, 0);
+        assert hit is Option.Some { value: c } && c.get(2) is Option.Some { value: Span { lo: 25, hi: 27 } };
+    };
+    assert std.perf.heap_allocs() == before;
+
+    // 4. expand_template_into: single-digit, multi-digit $10, $1_ident, long >=64B literal, trailing $.
+    let m10: Matcher = matcher_unicode("(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)")?;
+    if m10.captures("abcdefghij") is Option.Some { value: c10 } {
+        let long_tpl: str = "";
+        for _k: u64 in 0..8 { long_tpl.push("0123456789"); };
+        long_tpl.push(":$$1/$$10/$$1_x/$$$$/$$");
+        let out: std.bytes.Bytes = std.bytes.Bytes.new();
+        expand_template_into(long_tpl, "abcdefghij", c10, mut out);
+        let want: str = "";
+        for _k: u64 in 0..8 { want.push("0123456789"); };
+        want.push(":a/j//$$/$$");
+        assert out.to_str()? == want;
+    } else { assert false };
+}
+
+test "pike: regression — Captures.get overflow guard and ill-formed UTF-8 Ahead parity" {
+    // Huge capture indices (> u64.MAX / 2) return None instead of trapping on idx * 2 overflow.
+    let ma: Matcher = matcher_unicode("(a)")?;
+    if ma.captures("a") is Option.Some { value: cap } {
+        assert cap.get(1u64 << 63) is Option.None;
+        assert cap.get(std.u64.MAX) is Option.None;
+        assert cap.get(std.u64.MAX / 2) is Option.None;
+        assert expand_template("$$9223372036854775808", "a", cap).to_str()? == "";
+        assert expand_template("$${18446744073709551615}", "a", cap).to_str()? == "";
+        assert expand_template("x$$9223372036854775808-y$$1", "a", cap).to_str()? == "x-ya";
+    } else { assert false };
+
+    let empty_names: [str] = ma.capture_names();
+    assert try { validate_template("$$9223372036854775808", empty_names, 1)?; false } catch { Refused { .. } => true };
+
+    // Exact DFA vs PikeVM parity before ill-formed UTF-8 across possessive, (?!X), and \b/\B.
+    let z_bad: buf<u8> = std.buf.one<u8>(122u8); z_bad.push(0xffu8);
+    let a_bad: buf<u8> = std.buf.one<u8>(97u8); a_bad.push(0xffu8);
+    let k_bad: buf<u8> = std.buf.one<u8>(107u8); k_bad.push(0xfeu8);
+    let bad_only: buf<u8> = std.buf.one<u8>(0xffu8);
+    let bad_b: buf<u8> = std.buf.one<u8>(0xffu8); bad_b.push(33u8);
+
+    // Possessive repeats accept before ill-formed UTF-8 (matching z+ / K*).
+    let m_zpp: Matcher = matcher_unicode("z++")?;
+    let p_zpp: Pike = pike_unicode("z++")?;
+    let w_zpp: PikeWork = p_zpp.work();
+    assert find_bytes(m_zpp, z_bad.view_of()) is Option.Some { value: Span { lo: 0, hi: 1 } };
+    assert find_first_bytes(p_zpp, mut w_zpp, z_bad.view_of(), 0) is Option.Some { value: Span { lo: 0, hi: 1 } };
+
+    let m_zwb: Matcher = matcher_unicode("z++q*+\\b")?;
+    let p_zwb: Pike = pike_unicode("z++q*+\\b")?;
+    let w_zwb: PikeWork = p_zwb.work();
+    assert find_bytes(m_zwb, z_bad.view_of()) is Option.Some { value: Span { lo: 0, hi: 1 } };
+    assert find_first_bytes(p_zwb, mut w_zwb, z_bad.view_of(), 0) is Option.Some { value: Span { lo: 0, hi: 1 } };
+
+    let m_kw: Matcher = compile_word("K*+")?;
+    let w_kw: PikeWork = pike_work_for(m_kw.prog);
+    assert find_bytes(m_kw, bad_only.view_of()) is Option.None;
+    assert pike_find_first_bytes(m_kw.prog, m_kw.alphabet, mut w_kw, bad_only.view_of(), 0) is Option.None;
+
+    // Non-empty (?!X) stays false before ill-formed UTF-8 even with \b or covering union a(?!b)|a(?!c).
+    let m_union: Matcher = matcher_unicode("a(?!b)|a(?!c)")?;
+    let p_union: Pike = pike_unicode("a(?!b)|a(?!c)")?;
+    let w_union: PikeWork = p_union.work();
+    assert !is_match_bytes(m_union, a_bad.view_of());
+    assert find_bytes(m_union, a_bad.view_of()) is Option.None;
+    assert find_first_bytes(p_union, mut w_union, a_bad.view_of(), 0) is Option.None;
+
+    let m_la_wb: Matcher = matcher_unicode("(?!\\w)\\b")?;
+    let p_la_wb: Pike = pike_unicode("(?!\\w)\\b")?;
+    let w_la_wb: PikeWork = p_la_wb.work();
+    assert !is_match_bytes(m_la_wb, k_bad.view_of());
+    assert find_bytes(m_la_wb, k_bad.view_of()) is Option.None;
+    assert find_first_bytes(p_la_wb, mut w_la_wb, k_bad.view_of(), 0) is Option.None;
+
+    let m_cw_la: Matcher = compile_word("(?!a)")?;
+    let w_cw_la: PikeWork = pike_work_for(m_cw_la.prog);
+    assert find_bytes(m_cw_la, bad_b.view_of()) is Option.Some { value: Span { lo: 2, hi: 2 } };
+    assert pike_find_first_bytes(m_cw_la.prog, m_cw_la.alphabet, mut w_cw_la, bad_b.view_of(), 0) is Option.Some { value: Span { lo: 2, hi: 2 } };
+
+    // Empty (?!X) (impossible class) accepts before ill-formed UTF-8 in both engines.
+    let m_emp_la: Matcher = matcher_unicode("a(?![^\\x00-\\U0010FFFF])")?;
+    let p_emp_la: Pike = pike_unicode("a(?![^\\x00-\\U0010FFFF])")?;
+    let w_emp_la: PikeWork = p_emp_la.work();
+    assert find_bytes(m_emp_la, a_bad.view_of()) is Option.Some { value: Span { lo: 0, hi: 1 } };
+    assert find_first_bytes(p_emp_la, mut w_emp_la, a_bad.view_of(), 0) is Option.Some { value: Span { lo: 0, hi: 1 } };
+}
+
+test "pike: adjacent empty matches suppressed across find_all, captures_all, and captures_iter" {
+    let pa: Pike = pike_unicode("a*")?;
+    let wa: PikeWork = pa.work();
+    assert pk_spans_fmt(find_all_first_bytes(pa, mut wa, "aba")) == "0-1,2-3";
+    assert pk_spans_fmt(find_all_first_bytes(pa, mut wa, "abba")) == "0-1,2-2,3-4";
+    assert pk_spans_fmt(find_all_first_bytes(pa, mut wa, "ba")) == "0-0,1-2";
+    assert pk_spans_fmt(find_all_first_bytes(pa, mut wa, "b")) == "0-0,1-1";
+    assert pk_spans_fmt(find_all_first_bytes(pa, mut wa, "")) == "0-0";
+    let ca: buf<Captures> = captures_all_bytes(pa, mut wa, "aba");
+    assert ca.len() == 2
+        && ca.get(0).get(0) is Option.Some { value: Span { lo: 0, hi: 1 } }
+        && ca.get(1).get(0) is Option.Some { value: Span { lo: 2, hi: 3 } };
+
+    // Leftmost-first a*|b on "aba": [1,1] from a* is adjacent to [0,1], suppressed -> 0-1,2-3.
+    let pab: Pike = pike_unicode("a*|b")?;
+    let wab: PikeWork = pab.work();
+    assert pk_spans_fmt(find_all_first_bytes(pab, mut wab, "aba")) == "0-1,2-3";
+    let pba: Pike = pike_unicode("b|a*")?;
+    let wba: PikeWork = pba.work();
+    assert pk_spans_fmt(find_all_first_bytes(pba, mut wba, "aba")) == "0-1,1-2,2-3";
+
+    // DFA-prefiltered Matcher.captures_iter suppresses empty match even when DFA saw longest `b`.
+    let mab: Matcher = matcher_unicode("(a*|b)")?;
+    let it_ab: std.Vec<Captures> = mab.captures_iter("aba");
+    assert it_ab.len() == 2
+        && it_ab[0].get(0) is Option.Some { value: Span { lo: 0, hi: 1 } }
+        && it_ab[1].get(0) is Option.Some { value: Span { lo: 2, hi: 3 } };
+
+    // Pike-routed Matcher.captures_iter (lazy quantifier) keeps distinct empty matches.
+    let mlz: Matcher = matcher_unicode("(a*?)")?;
+    let it_lz: std.Vec<Captures> = mlz.captures_iter("ab");
+    assert it_lz.len() == 3;
+    // Leftmost-first captures on non-empty lazy/multiline pattern with adjacent empty tail.
+    let mml: Matcher = matcher_unicode("(?m)(a*)")?;
+    let it_ml: std.Vec<Captures> = mml.captures_iter("aba");
+    assert it_ml.len() == 2
+        && it_ml[0].get(0) is Option.Some { value: Span { lo: 0, hi: 1 } }
+        && it_ml[1].get(0) is Option.Some { value: Span { lo: 2, hi: 3 } };
+}
+
+test "mid-UTF-8 search offset aligns to next scalar boundary across DFA and PikeVM" {
+    let m_wb: Matcher = matcher_unicode("\\b\\w+\\b")?;
+    let p_wb: Pike = pike_unicode("\\b\\w+\\b")?;
+    let w_wb: PikeWork = p_wb.work();
+    assert find_at(m_wb, "ſervice", 1) is Option.None;
+    assert find_first_bytes(p_wb, mut w_wb, "ſervice", 1) is Option.None;
+    assert m_wb.captures_at("ſervice", 1) is Option.None;
+    assert captures_bytes(p_wb, mut w_wb, "ſervice", 1) is Option.None;
+    assert find_at(m_wb, "ſaaaaa foo", 1) is Option.Some { value: Span { lo: 8, hi: 11 } };
+    assert find_first_bytes(p_wb, mut w_wb, "ſaaaaa foo", 1) is Option.Some { value: Span { lo: 8, hi: 11 } };
+
+    let m_lazy: Matcher = matcher_unicode("\\b\\w+?\\b")?;
+    assert find_at(m_lazy, "ſervice", 1) is Option.None;
+
+    let m_nwb: Matcher = matcher_unicode("\\B\\w+")?;
+    let p_nwb: Pike = pike_unicode("\\B\\w+")?;
+    let w_nwb: PikeWork = p_nwb.work();
+    assert find_at(m_nwb, "ſervice", 1) is Option.Some { value: Span { lo: 2, hi: 8 } };
+    assert find_first_bytes(p_nwb, mut w_nwb, "ſervice", 1) is Option.Some { value: Span { lo: 2, hi: 8 } };
+
+    let m_b: Matcher = matcher_unicode("\\B")?;
+    let p_b: Pike = pike_unicode("\\B")?;
+    let w_b: PikeWork = p_b.work();
+    assert find_at(m_b, "ſervice", 1) is Option.Some { value: Span { lo: 2, hi: 2 } };
+    assert find_first_bytes(p_b, mut w_b, "ſervice", 1) is Option.Some { value: Span { lo: 2, hi: 2 } };
+
+    let m_4: Matcher = matcher_unicode("\\b\\w+\\b")?;
+    assert find_at(m_4, "😀abc", 3) is Option.Some { value: Span { lo: 4, hi: 7 } };
+    assert find_first_bytes(p_wb, mut w_wb, "😀abc", 3) is Option.Some { value: Span { lo: 4, hi: 7 } };
+
+    // Stray ill-formed continuation bytes remain untouched.
+    let stray: std.bytes.Bytes = std.bytes.Bytes.new();
+    stray.push_byte(0x80u8);
+    stray.push_str("foo");
+    {
+        assert find_first_bytes(p_wb, mut w_wb, stray.view_of(), 0) is Option.Some { value: Span { lo: 1, hi: 4 } };
+    }
+}
+
+
+test "runtime matcher falls back to linear-time Pike past 1024 DFA states while preserving const bounds" {
+    // Const-bounded `matcher_unicode` still refuses > 1024 DFA states.
+    let pat_blow: str = "[01]*1[01]{11}";
+    assert (try matcher_unicode(pat_blow)).is_err();
+
+    // Runtime entry points fall back to `Pike` (`uses_pike() == true`) without refusal.
+    let parsed_blow: Parsed = parse_runtime(pat_blow)?;
+    let m_blow: Matcher = compile_matcher_runtime(parsed_blow)?;
+    assert m_blow.uses_pike();
+    assert is_match_bytes(m_blow, "000100000000000");
+    assert !is_match_bytes(m_blow, "000000000000000");
+    assert find_at(m_blow, "xx 101010101010 yy", 0) is Option.Some { value: Span { lo: 3, hi: 15 } };
+
+    let mw_blow: Matcher = compile_word_runtime(pat_blow)?;
+    assert mw_blow.uses_pike();
+    assert is_match_bytes(mw_blow, "xx 100000000000 yy");
+    assert !is_match_bytes(mw_blow, "xx_100000000000_yy");
+
+    // `parse_runtime` lifts 4096-byte and 64-capture ceilings while still refusing non-default syntax.
+    let big_pat: str = std.text.with_capacity(5200);
+    for i: u64 in 0..70 {
+        if i > 0 { big_pat.push("|") };
+        big_pat.push("(tok_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789)");
+    };
+    assert big_pat.len > 4096;
+    assert (try parse_unicode(big_pat)).is_err();
+    let parsed_big: Parsed = parse_runtime(big_pat)?;
+    let m_big: Matcher = compile_matcher_runtime(parsed_big)?;
+    assert is_match_bytes(m_big, "prefix tok_0123456789abcdef_0123456789abcdef_0123456789abcdef_0123456789 suffix");
+
+    let bad_look: str = big_pat.clone();
+    bad_look.push("(?=x)");
+    assert (try parse_runtime(bad_look)).is_err();
+    assert (try analyze_runtime("(a)\\1")).is_err();
+}
+
+test "w1b: unescaped } and ] as literals, invalid {...} refused, and \\< \\> word-boundary escapes" {
+    let m_brace: Matcher = matcher_unicode("}")?;
+    assert find(m_brace, "fn f() { ok }") is Option.Some { value: Span { lo: 12, hi: 13 } };
+    let m_brack: Matcher = matcher_unicode("]")?;
+    assert find(m_brack, "a[0] = 1") is Option.Some { value: Span { lo: 3, hi: 4 } };
+    assert matcher_unicode("}+]+")?.matches("}}]]");
+
+    assert pk_refused("{a}");
+    assert pk_refused("{}");
+    assert pk_refused("x{y}z");
+    assert pk_refused("a{,2}");
+
+    let m_ws: Matcher = matcher_unicode("\\<foo")?;
+    assert find(m_ws, "xfoo foo_bar") is Option.Some { value: Span { lo: 5, hi: 8 } };
+    let m_we: Matcher = matcher_unicode("foo\\>")?;
+    assert find(m_we, "foo_bar xfoo!") is Option.Some { value: Span { lo: 9, hi: 12 } };
+    let m_wb: Matcher = matcher_unicode("\\<café\\>")?;
+    assert find(m_wb, "xcafé café!") is Option.Some { value: Span { lo: 7, hi: 12 } };
+    let p_wb: Pike = pike_unicode("\\<(\\w+)\\>")?;
+    let pw: PikeWork = p_wb.work();
+    assert captures(p_wb, mut pw, "  hello_1  ") is Option.Some { value: _ };
+    assert pk_refused("[\\<]");
+    assert pk_refused("[\\>]");
+}

@@ -1,0 +1,645 @@
+/// Exhaustive unit, boundary, UTF-8, case-folding, and differential tests for `Teddy`
+/// (`SlimTeddy` 2..8 buckets + `FatTeddy` 9..64 buckets) and its wiring into `Matcher` and `Pike`.
+namespace regex;
+
+/// Simple linear-scan reference oracle for multi-literal search (`LeftmostFirst` or `LeftmostLongest`).
+priv fn oracle_eq_bytes(hay: [u8], at: u64, needle: [u8], fold: bool) -> bool {
+    if at > hay.len || hay.len - at < needle.len { return false };
+    for k: u64 in 0..needle.len {
+        let a: u8 = if fold { std.text.ascii_lower(hay[at + k]) } else { hay[at + k] };
+        let b: u8 = if fold { std.text.ascii_lower(needle[k]) } else { needle[k] };
+        if a != b { return false };
+    };
+    true
+}
+
+priv fn oracle_find_strs(needles: [str], hay: [u8], from: u64, fold: bool, longest: bool) -> Option<MultiMatch> {
+    if from >= hay.len { return Option.None {} };
+    for at: u64 in from..hay.len {
+        if !longest {
+            for pi: u64 in 0..needles.len {
+                let nb: [u8] = needles[pi];
+                if nb.len > 0 && oracle_eq_bytes(hay, at, nb, fold) {
+                    return Option.Some { value: MultiMatch { pattern: pi, lo: at, hi: at + nb.len } };
+                };
+            };
+        } else {
+            let found: bool = false;
+            let best_p: u64 = 0;
+            let best_len: u64 = 0;
+            for pi: u64 in 0..needles.len {
+                let nb: [u8] = needles[pi];
+                if nb.len > 0 && (!found || nb.len > best_len) && oracle_eq_bytes(hay, at, nb, fold) {
+                    found = true;
+                    best_p = pi;
+                    best_len = nb.len;
+                };
+            };
+            if found {
+                return Option.Some { value: MultiMatch { pattern: best_p, lo: at, hi: at + best_len } };
+            };
+        };
+    };
+    Option.None {}
+}
+
+priv fn same_mm(a: Option<MultiMatch>, b: Option<MultiMatch>) -> bool {
+    match a {
+        Option.None {} => b is Option.None,
+        Option.Some { value: x } => match b {
+            Option.None {} => false,
+            Option.Some { value: y } => x.pattern == y.pattern && x.lo == y.lo && x.hi == y.hi,
+        },
+    }
+}
+
+priv fn same_spans(a: buf<Span>, b: buf<Span>) -> bool {
+    if a.len() != b.len() { return false };
+    for i: u64 in 0..a.len() {
+        let sa: Span = a.get(i);
+        let sb: Span = b.get(i);
+        if sa.lo != sb.lo || sa.hi != sb.hi { return false };
+    };
+    true
+}
+
+priv fn td_rng(s_in: u64) -> u64 {
+    let s: u64 = s_in;
+    s = s ^ (s << 13);
+    s = s ^ (s >> 7);
+    s = s ^ (s << 17);
+    s
+}
+
+priv fn must_teddy(move o: Option<Teddy>) -> Teddy needs { std.test.Asserts } {
+    match move o {
+        Option.Some { value: t } => t,
+        Option.None {} => {
+            assert false;
+            Teddy {
+                tbl: TeddyTables {
+                    c0: 0, c1: 0, c2: 0, c3: 0,
+                    two_byte: false, has_c2: false, inline_c2: false, has_c3: false,
+                    lo0a: [0u8; 32], hi0a: [0u8; 32], lo1a: [0u8; 32], hi1a: [0u8; 32],
+                    lo2a: [0u8; 32], hi2a: [0u8; 32], lo0b: [0u8; 32], hi0b: [0u8; 32],
+                    lo1b: [0u8; 32], hi1b: [0u8; 32], lo2b: [0u8; 32], hi2b: [0u8; 32],
+                    lo3a: [0u8; 32], hi3a: [0u8; 32], lo3b: [0u8; 32], hi3b: [0u8; 32],
+                },
+                fat: false, fold: false, count: 0, min_len: 1,
+                blob: std.buf.new<u8>(), off: std.buf.new<u32>(), len: std.buf.new<u32>(),
+                first_off: [0u32; 257], first_idx: std.buf.new<u32>(), first_mask: [0u8; 256],
+            }
+        },
+    }
+}
+
+priv fn must_mm(o: Option<MultiMatch>) -> MultiMatch needs { std.test.Asserts } {
+    match o {
+        Option.Some { value: m } => m,
+        Option.None {} => { assert false; MultiMatch { pattern: 0, lo: 0, hi: 0 } },
+    }
+}
+
+priv fn must_span(o: Option<Span>) -> Span needs { std.test.Asserts } {
+    match o {
+        Option.Some { value: s } => s,
+        Option.None {} => { assert false; Span { lo: 0, hi: 0 } },
+    }
+}
+
+priv fn must_cap(move o: Option<Captures>) -> Captures needs { std.test.Asserts } {
+    match move o {
+        Option.Some { value: c } => c,
+        Option.None {} => { assert false; Captures.span(0, 0) },
+    }
+}
+
+priv fn make_n_needles(n: u64, prefix: str, suffix: str) -> std.Vec<str> {
+    let out: std.Vec<str> = std.Vec.new();
+    let hex: str = "0123456789abcdef";
+    for i: u64 in 0..n {
+        let s: str = ""; s.push(prefix);
+        s.push(std.text.from_scalar(hex.byte((i >> 4) & 15).to_u32()));
+        s.push(std.text.from_scalar(hex.byte(i & 15).to_u32()));
+        s.push(suffix);
+        out.push(move s);
+    };
+    out
+}
+
+priv fn join_alt(needles: [str]) -> str {
+    let out: str = "";
+    for i: u64 in 0..needles.len {
+        if i > 0 { out.push("|") };
+        out.push(needles[i]);
+    };
+    out
+}
+
+test "teddy: constructor bounds (0, 1, 2..64, 65, empty) and Slim vs Fat selection" {
+    let empty_list: [str] = [];
+    assert Teddy.from_strs(empty_list, false) is Option.None;
+    assert Teddy.from_strs(["only_one"], false) is Option.None;
+    assert Teddy.from_strs(["foo", ""], false) is Option.None;
+    assert Teddy.from_strs(["", "bar"], false) is Option.None;
+
+    let td2: Teddy = must_teddy(move Teddy.from_strs(["aa", "bb"], false));
+    assert td2.len() == 2 && td2.min_len() == 2 && !td2.is_fat() && !td2.is_folded();
+
+    // multi_literal alias constructor
+    let ml: Teddy = must_teddy(move multi_literal(["error", "warning", "fatal"], true));
+    assert ml.len() == 3 && ml.min_len() == 5 && !ml.is_fat() && ml.is_folded();
+
+    // 8 literals -> SlimTeddy; 9 literals -> FatTeddy; 64 literals -> FatTeddy; 65 -> None.
+    let n8: std.Vec<str> = make_n_needles(8, "k_", "_x");
+    let td8: Teddy = must_teddy(move Teddy.from_strs(n8.view_of(), false));
+    assert td8.len() == 8 && !td8.is_fat();
+
+    let n9: std.Vec<str> = make_n_needles(9, "k_", "_x");
+    let td9: Teddy = must_teddy(move Teddy.from_strs(n9.view_of(), false));
+    assert td9.len() == 9 && td9.is_fat();
+
+    let n64: std.Vec<str> = make_n_needles(64, "tok_", "_end");
+    let td64: Teddy = must_teddy(move Teddy.from_strs(n64.view_of(), false));
+    assert td64.len() == 64 && td64.is_fat() && td64.min_len() == 10;
+
+    let n65: std.Vec<str> = make_n_needles(65, "tok_", "_end");
+    assert Teddy.from_strs(n65.view_of(), false) is Option.None;
+
+    // Regex fallback for 65 literals (still compiles/matches via DFA/slow path, just without Teddy).
+    let m65: Matcher = matcher_unicode(join_alt(n65.view_of()))?;
+    assert !m65.has_teddy();
+    assert find(m65, "xxx tok_3f_end yyy") is Option.Some { value: Span { lo: 4, hi: 14 } };
+}
+
+test "teddy: 1-byte, 2-byte, 3-byte, and long literals across every haystack length 0..135" {
+    // 1-byte Slim (2 literals)
+    let slim1: [str] = ["#", "@"];
+    let t_slim1: Teddy = must_teddy(move Teddy.from_strs(slim1, false));
+    assert !t_slim1.is_fat() && t_slim1.min_len() == 1;
+
+    // 2-byte Slim (4 literals)
+    let slim2: [str] = ["ab", "cd", "ef", "gh"];
+    let t_slim2: Teddy = must_teddy(move Teddy.from_strs(slim2, false));
+    assert !t_slim2.is_fat() && t_slim2.min_len() == 2;
+
+    // 3-byte + long Slim (8 literals, mixed lengths 3..16)
+    let slim_long: [str] = ["err", "warn", "fatal", "panic", "timeout", "refused", "corrupted_block", "deadlock_detected"];
+    let t_slim_long: Teddy = must_teddy(move Teddy.from_strs(slim_long, false));
+    assert !t_slim_long.is_fat() && t_slim_long.min_len() == 3;
+
+    // 1-byte Fat (12 literals)
+    let fat1: [str] = ["!", "@", "#", "$", "%", "^", "&", "*", "?", "~", "+", "="];
+    let t_fat1: Teddy = must_teddy(move Teddy.from_strs(fat1, false));
+    assert t_fat1.is_fat() && t_fat1.min_len() == 1;
+
+    // 2-byte Fat (12 literals, mixed lengths 2..12)
+    let fat2: [str] = ["er", "wa", "fa", "pa", "ti", "re", "co", "ov", "de", "ab", "in", "missing_key"];
+    let t_fat2: Teddy = must_teddy(move Teddy.from_strs(fat2, false));
+    assert t_fat2.is_fat() && t_fat2.min_len() == 2;
+
+    // 32-literal Fat (inline_c2 + has_c3, min_len >= 4)
+    let v32: std.Vec<str> = make_n_needles(32, "key_", "_val");
+    let fat32: [str] = v32.view_of();
+    let t_fat32: Teddy = must_teddy(move Teddy.from_strs(fat32, false));
+    assert t_fat32.is_fat() && t_fat32.min_len() == 10;
+
+    // 64-literal Fat (max capacity, 3-byte needles)
+    let v64: std.Vec<str> = make_n_needles(64, "z", "");
+    let fat64: [str] = v64.view_of();
+    let t_fat64: Teddy = must_teddy(move Teddy.from_strs(fat64, false));
+    assert t_fat64.is_fat() && t_fat64.min_len() == 3;
+
+    // Empty haystack
+    let empty: [u8] = "";
+    assert !t_slim1.is_match(empty) && t_slim1.find(empty) is Option.None;
+    assert !t_slim2.is_match(empty) && t_slim2.find(empty) is Option.None;
+    assert !t_slim_long.is_match(empty) && t_fat1.find(empty) is Option.None;
+    assert !t_fat2.is_match(empty) && t_fat32.find(empty) is Option.None && t_fat64.find(empty) is Option.None;
+
+    // Sweep every haystack length 1..=135 with match placed at start, middle, and exact end-of-buffer.
+    for hlen: u64 in 1..136 {
+        let base: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hlen);
+        for _i: u64 in 0..hlen { base.push_byte('.' ) };
+        let bview: [u8] = base.view_of();
+        assert !t_slim1.is_match(bview);
+        assert !t_slim2.is_match(bview);
+        assert !t_slim_long.is_match(bview);
+        assert !t_fat1.is_match(bview);
+        assert !t_fat2.is_match(bview);
+        assert !t_fat32.is_match(bview);
+        assert !t_fat64.is_match(bview);
+
+        // Exact end-of-buffer placement for each scanner
+        let targets: [str] = ["@", "gh", "deadlock_detected", "=", "missing_key", "key_1f_val", "z3f"];
+        for ti: u64 in 0..targets.len {
+            let needle: [u8] = targets[ti];
+            if needle.len > hlen { continue };
+            let pos: u64 = hlen - needle.len;
+            let buf_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hlen);
+            for _j: u64 in 0..pos { buf_b.push_byte('_') };
+            for k: u64 in 0..needle.len { buf_b.push_byte(needle[k]) };
+            let dv: [u8] = buf_b.view_of();
+            if ti == 0 {
+                assert same_mm(t_slim1.find(dv), oracle_find_strs(slim1, dv, 0, false, false));
+            } else if ti == 1 {
+                assert same_mm(t_slim2.find(dv), oracle_find_strs(slim2, dv, 0, false, false));
+            } else if ti == 2 {
+                assert same_mm(t_slim_long.find(dv), oracle_find_strs(slim_long, dv, 0, false, false));
+            } else if ti == 3 {
+                assert same_mm(t_fat1.find(dv), oracle_find_strs(fat1, dv, 0, false, false));
+            } else if ti == 4 {
+                assert same_mm(t_fat2.find(dv), oracle_find_strs(fat2, dv, 0, false, false));
+            } else if ti == 5 {
+                assert same_mm(t_fat32.find(dv), oracle_find_strs(fat32, dv, 0, false, false));
+            } else {
+                assert same_mm(t_fat64.find(dv), oracle_find_strs(fat64, dv, 0, false, false));
+            };
+        };
+    };
+}
+
+test "teddy: overlapping needles, leftmost-first vs leftmost-longest, and find_at / find_all" {
+    let needles1: [str] = ["a", "ab", "abc", "bc"];
+    let t1: Teddy = must_teddy(move Teddy.from_strs(needles1, false));
+    let hay1: [u8] = "xxabcyy";
+    // Leftmost-first picks pattern 0 ("a", 2..3); leftmost-longest picks pattern 2 ("abc", 2..5).
+    assert t1.find(hay1) is Option.Some { value: MultiMatch { pattern: 0, lo: 2, hi: 3 } };
+    assert t1.find_longest_at(hay1, 0) is Option.Some { value: MultiMatch { pattern: 2, lo: 2, hi: 5 } };
+    assert t1.find_with_kind(hay1, 0, MatchKind.LeftmostFirst) is Option.Some { value: MultiMatch { pattern: 0, lo: 2, hi: 3 } };
+    assert t1.find_with_kind(hay1, 0, MatchKind.LeftmostLongest) is Option.Some { value: MultiMatch { pattern: 2, lo: 2, hi: 5 } };
+
+    // find_all (leftmost-first): "a" (2..3), then "bc" (3..5)
+    let all_lf: std.Vec<MultiMatch> = t1.find_all(hay1);
+    assert all_lf.len() == 2;
+    assert all_lf[0].pattern == 0 && all_lf[0].lo == 2 && all_lf[0].hi == 3;
+    assert all_lf[1].pattern == 3 && all_lf[1].lo == 3 && all_lf[1].hi == 5;
+
+    // find_all_longest: "abc" (2..5)
+    let all_ll: std.Vec<MultiMatch> = t1.find_all_longest(hay1);
+    assert all_ll.len() == 1;
+    assert all_ll[0].pattern == 2 && all_ll[0].lo == 2 && all_ll[0].hi == 5;
+
+    // Reversed order ("abc" before "a"): leftmost-first picks pattern 0 ("abc", 2..5) too.
+    let needles2: [str] = ["abc", "ab", "a"];
+    let t2: Teddy = must_teddy(move Teddy.from_strs(needles2, false));
+    assert t2.find(hay1) is Option.Some { value: MultiMatch { pattern: 0, lo: 2, hi: 5 } };
+    assert t2.find_longest_at(hay1, 0) is Option.Some { value: MultiMatch { pattern: 0, lo: 2, hi: 5 } };
+
+    // Verify Matcher (leftmost-longest) vs Pike (leftmost-first) parity on overlapping alternations!
+    let m_ov: Matcher = matcher_unicode("foo|foobar|bar")?;
+    let p_ov: Pike = pike_unicode("foo|foobar|bar")?;
+    assert m_ov.has_teddy() && m_ov.teddy_is_full();
+    let w: PikeWork = p_ov.work();
+    assert find(m_ov, "xxfoobarzz") is Option.Some { value: Span { lo: 2, hi: 8 } };
+    assert find_first_bytes(p_ov, mut w, "xxfoobarzz", 0) is Option.Some { value: Span { lo: 2, hi: 5 } };
+    let ma: buf<Span> = find_all(m_ov, "foobar foo bar");
+    assert ma.len() == 3 && ma.get(0).lo == 0 && ma.get(0).hi == 6;
+    let pa: buf<Span> = find_all_first_bytes(p_ov, mut w, "foobar foo bar");
+    assert pa.len() == 4 && pa.get(0).lo == 0 && pa.get(0).hi == 3 && pa.get(1).lo == 3 && pa.get(1).hi == 6;
+
+    // Captures on overlapping alternation still return leftmost-first via pike_captures_exact_at!
+    let m_cap: Matcher = matcher_unicode("(a|ab)")?;
+    assert m_cap.has_teddy() && m_cap.teddy_is_full();
+    assert find(m_cap, "zzab") is Option.Some { value: Span { lo: 2, hi: 4 } };
+    let c0: Captures = must_cap(move m_cap.captures("zzab"));
+    assert c0.get(0) is Option.Some { value: Span { lo: 2, hi: 3 } };
+    assert c0.get(1) is Option.Some { value: Span { lo: 2, hi: 3 } };
+}
+
+test "teddy: UTF-8 multi-byte scalars and raw high-bit bytes (0x00, 0x80..0xFF)" {
+    // Multi-byte UTF-8 alternation through regex Matcher + Pike
+    let pat_utf8: str = "café|naïve|über|日本語|🚀🔥|Ωmega|Привет|مرحبا|∑∏∫";
+    let m_u: Matcher = matcher_unicode(pat_utf8)?;
+    let p_u: Pike = pike_unicode(pat_utf8)?;
+    assert m_u.has_teddy() && m_u.teddy_is_full();
+
+    let hay_u: str = "";
+    for _i: u64 in 0..5 { hay_u.push("ordinary ascii padding line with numbers 1234567890 ") };
+    let p_cafe: u64 = hay_u.len;
+    hay_u.push("café");
+    hay_u.push("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+    let p_jp: u64 = hay_u.len;
+    hay_u.push("日本語");
+    hay_u.push("yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy");
+    let p_emoji: u64 = hay_u.len;
+    hay_u.push("🚀🔥");
+    hay_u.push("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz");
+    let p_math: u64 = hay_u.len;
+    hay_u.push("∑∏∫");
+
+    let spans_m: buf<Span> = find_all(m_u, hay_u);
+    let spans_p: buf<Span> = pike_find_all_bytes(m_u, hay_u);
+    assert same_spans(spans_m, spans_p);
+    assert spans_m.len() == 4;
+    assert spans_m.get(0).lo == p_cafe && spans_m.get(1).lo == p_jp;
+    assert spans_m.get(2).lo == p_emoji && spans_m.get(3).lo == p_math;
+
+    let pw: PikeWork = p_u.work();
+    assert same_spans(spans_m, find_all_first_bytes(p_u, mut pw, hay_u));
+
+    // Raw binary needles with 0x00 and 0x80..0xFF via Teddy.from_bytes and Teddy.from_vecs
+    let b0: std.bytes.Bytes = std.bytes.Bytes.new();
+    b0.push_byte(0x00u8); b0.push_byte(0xffu8); b0.push_byte(0x80u8);
+    let b1: std.bytes.Bytes = std.bytes.Bytes.new();
+    b1.push_byte(0xfeu8); b1.push_byte(0xedu8); b1.push_byte(0xabu8);
+    let b2: std.bytes.Bytes = std.bytes.Bytes.new();
+    b2.push_byte(0x81u8); b2.push_byte(0x92u8); b2.push_byte(0xa3u8);
+    let b3: std.bytes.Bytes = std.bytes.Bytes.new();
+    b3.push_byte(0xf0u8); b3.push_byte(0x00u8); b3.push_byte(0x0fu8);
+
+    let tb: Teddy = must_teddy(move Teddy.from_bytes([move b0, move b1, move b2, move b3], false));
+    let bin: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200);
+    for i: u64 in 0..100 { bin.push_byte(((i * 7 + 1) & 127).to_u8()) };
+    let hit_off: u64 = bin.len();
+    bin.push_byte(0x00u8); bin.push_byte(0xffu8); bin.push_byte(0x80u8);
+    for i: u64 in 0..40 { bin.push_byte(0x55u8) };
+    let hit_off2: u64 = bin.len();
+    bin.push_byte(0xfeu8); bin.push_byte(0xedu8); bin.push_byte(0xabu8);
+    let bv: [u8] = bin.view_of();
+    let mm1: MultiMatch = must_mm(tb.find(bv));
+    assert mm1.pattern == 0 && mm1.lo == hit_off && mm1.hi == hit_off + 3;
+    let mm2: MultiMatch = must_mm(tb.find_at(bv, mm1.hi));
+    assert mm2.pattern == 1 && mm2.lo == hit_off2 && mm2.hi == hit_off2 + 3;
+
+    // Teddy.from_vecs (bgrep-compatible signature) with 12 raw byte vectors (FatTeddy)
+    let vecs: std.Vec<std.Vec<u8>> = std.Vec.new();
+    for i: u64 in 0..12 {
+        let v: std.Vec<u8> = std.Vec.new();
+        v.push((0x80 + i).to_u8());
+        v.push((0xf0 + (i & 7)).to_u8());
+        v.push(0xffu8);
+        vecs.push(move v);
+    };
+    let tv: Teddy = must_teddy(move Teddy.from_vecs(vecs, false));
+    assert tv.is_fat() && tv.len() == 12 && tv.min_len() == 3;
+    let hbin: std.bytes.Bytes = std.bytes.Bytes.new();
+    for _i: u64 in 0..70 { hbin.push_byte(0x41u8) };
+    hbin.push_byte(0x8bu8); hbin.push_byte(0xf3u8); hbin.push_byte(0xffu8);
+    let mfv: MultiMatch = must_mm(tv.find(hbin.view_of()));
+    assert mfv.pattern == 11 && mfv.lo == 70 && mfv.hi == 73;
+}
+
+test "teddy: case-folding (?i), (?-u), Unicode s/k soundness, and mixed-fold prefilter" {
+    // 1. ASCII case-insensitive Teddy direct API
+    let needles: [str] = ["error", "warning", "fatal", "panic", "timeout", "refused", "corrupt", "overflow", "deadlock", "aborted"];
+    let tf: Teddy = must_teddy(move Teddy.from_strs(needles, true));
+    assert tf.is_fat() && tf.is_folded();
+    let hay: [u8] = "........................................................................TiMeOuT...DEADLOCK";
+    let m1: MultiMatch = must_mm(tf.find(hay));
+    assert m1.pattern == 4 && m1.lo == 72 && m1.hi == 79;
+    let m2: MultiMatch = must_mm(tf.find_at(hay, m1.hi));
+    assert m2.pattern == 8 && m2.lo == 82 && m2.hi == 90;
+
+    // 2. Regex (?i) without s/k -> full folded Teddy
+    let m_ic: Matcher = matcher_unicode("(?i)error|warning|fatal|panic|timeout")?;
+    assert m_ic.has_teddy() && m_ic.teddy_is_full();
+    assert same_spans(find_all(m_ic, "ok ERROR warn WARNING FaTaL"), pike_find_all_bytes(m_ic, "ok ERROR warn WARNING FaTaL"));
+    assert m_ic.matches("TiMeOuT") && !m_ic.matches("timeout!");
+
+    // 3. Unicode (?i) containing `s` (`ſ` U+017F) or `k` (`K` U+212A) MUST stay 100% sound!
+    let m_sk: Matcher = matcher_unicode("(?i)error|missing|kernel")?;
+    // `kernel` starts with `k` (3-range Unicode fold) -> Teddy stays off, DFA handles Kelvin K!
+    assert !m_sk.has_teddy();
+    assert is_match(m_sk, "xx \u{212a}ernel yy");
+    assert is_match(m_sk, "xx mi\u{017f}sing yy");
+
+    // `(?i)error|missing` has `m`,`i` folded before `s` -> prefilter Teddy (full == false), still matches `miſsing`!
+    let m_ms: Matcher = matcher_unicode("(?i)error|missing")?;
+    assert m_ms.has_teddy() && !m_ms.teddy_is_full();
+    assert is_match(m_ms, "..................................................................mi\u{017f}sing");
+    assert same_spans(
+        find_all(m_ms, "aa ERROR bb mi\u{017f}sing cc MISSING dd"),
+        pike_find_all_bytes(m_ms, "aa ERROR bb mi\u{017f}sing cc MISSING dd"),
+    );
+
+    // 4. ASCII mode (?i-u) allows full Teddy even with `s` and `k`!
+    let m_au: Matcher = matcher_unicode("(?i-u)error|missing|kernel|socket")?;
+    assert m_au.has_teddy() && m_au.teddy_is_full();
+    assert !is_match(m_au, "mi\u{017f}sing");
+    assert is_match(m_au, "........................................................SOCKET");
+
+    // 5. Mixed case-sensitive & case-insensitive branches -> prefilter mode (full == false), exact DFA verification!
+    let m_mix: Matcher = matcher_unicode("(?i:error)|WARNING")?;
+    assert m_mix.has_teddy() && !m_mix.teddy_is_full();
+    assert is_match(m_mix, "........................................................ErRoR");
+    assert is_match(m_mix, "........................................................WARNING");
+    assert !is_match(m_mix, "........................................................warning");
+    assert same_spans(
+        find_all(m_mix, "warning ErRoR WARNING error"),
+        pike_find_all_bytes(m_mix, "warning ErRoR WARNING error"),
+    );
+}
+
+test "teddy: prefix prefilter for general regexes, word boundaries, multiline, mixed anchors, and 64-lit DFA bypass" {
+    // 1. Alternation + regex suffix (including 12-literal where unanchored DFA overflows -> search_teddy_fwd!)
+    let p12_re: str = "(?:error|warning|fatal|panic|timeout|refused|corrupt|overflow|deadlock|aborted|invalid|missing): [0-9]+";
+    let m12: Matcher = matcher_unicode(p12_re)?;
+    assert m12.has_teddy() && !m12.teddy_is_full();
+    let hay12: str = "..................................................................error: abc warning: 42 missing: 999";
+    let s12_m: buf<Span> = find_all(m12, hay12);
+    let s12_p: buf<Span> = pike_find_all_bytes(m12, hay12);
+    assert same_spans(s12_m, s12_p);
+    assert s12_m.len() == 2;
+
+    // 2. Whole-word boundaries via compile_word and explicit \b
+    let mw: Matcher = compile_word("error|warning|fatal|panic")?;
+    assert mw.has_teddy() && !mw.teddy_is_full();
+    let hw: str = "..................................................................errors error_1 error fatal! panicking panic";
+    assert same_spans(find_all(mw, hw), pike_find_all_bytes(mw, hw));
+    assert find_all(mw, hw).len() == 3;
+
+    // 3. Multiline (?m)^ and mixed anchors ^foo|bar routed via Pike with Teddy prefilter
+    let mm: Matcher = matcher_unicode("(?m)^(?:error|warning|fatal|panic)")?;
+    assert mm.has_teddy() && !mm.teddy_is_full();
+    let hm: str = "ok error\n........................................................\nwarning: 1\nx fatal\npanic!";
+    let sm: buf<Span> = find_all(mm, hm);
+    assert sm.len() == 2;
+    assert hm[sm.get(0).lo..sm.get(0).hi] == "warning";
+    assert hm[sm.get(1).lo..sm.get(1).hi] == "panic";
+
+    let mx: Matcher = matcher_unicode("^error|warning|fatal")?;
+    assert mx.has_teddy() && !mx.teddy_is_full();
+    assert find(mx, "xx error yy fatal") is Option.Some { value: Span { lo: 12, hi: 17 } };
+    assert find(mx, "error yy fatal") is Option.Some { value: Span { lo: 0, hi: 5 } };
+
+    // 4. Captures on prefix-prefiltered and full-Teddy patterns
+    let mc: Matcher = matcher_unicode("(error|warning|fatal|panic|timeout|refused|corrupt|overflow|deadlock): ([0-9]+)")?;
+    assert mc.has_teddy();
+    let caps: std.Vec<Captures> = mc.captures_iter("pad...................................................error: 7 and deadlock: 42!");
+    assert caps.len() == 2;
+    assert caps[0].text("pad...................................................error: 7 and deadlock: 42!", 1) is Option.Some { value: "error" };
+    assert caps[0].text("pad...................................................error: 7 and deadlock: 42!", 2) is Option.Some { value: "7" };
+    assert caps[1].text("pad...................................................error: 7 and deadlock: 42!", 1) is Option.Some { value: "deadlock" };
+    assert caps[1].text("pad...................................................error: 7 and deadlock: 42!", 2) is Option.Some { value: "42" };
+
+    // 5. 64 long literals (>1024 DFA states if lowered to DFA!) still compile & match via full Teddy!
+    let v64_long: std.Vec<str> = make_n_needles(64, "subsystem_event_kind_", "_payload_marker");
+    let m64_long: Matcher = matcher_unicode(join_alt(v64_long.view_of()))?;
+    assert m64_long.has_teddy() && m64_long.teddy_is_full();
+    let h64: str = "..................................................................subsystem_event_kind_3e_payload_marker...end";
+    let sp64: Span = must_span(find(m64_long, h64));
+    assert sp64.lo == 66 && h64[sp64.lo..sp64.hi] == "subsystem_event_kind_3e_payload_marker";
+    assert m64_long.matches("subsystem_event_kind_00_payload_marker");
+    assert !m64_long.matches("subsystem_event_kind_00_payload_marke");
+
+    // 6. Common prefix + alternation + suffix distribution: `err_(?:timeout|refused|corrupt)_v2`
+    let mdist: Matcher = matcher_unicode("err_(?:timeout|refused|corrupt)_v2")?;
+    assert mdist.has_teddy() && mdist.teddy_is_full();
+    assert find(mdist, "err_ok err_refused_v2") is Option.Some { value: Span { lo: 7, hi: 21 } };
+    assert !is_match(mdist, "err_refused_v1");
+
+    // 7. Pathological false-positive prefix (both failed-check budget and FWD_OVER budget) stays fast and exact!
+    let m_fp: Matcher = matcher_unicode("(?:aa|bb|cc|dd|ee|ff|gg|hh|ii|jj)[0-9]+X")?;
+    assert m_fp.has_teddy() && !m_fp.teddy_is_full();
+    let h_fp: str = "";
+    for _i: u64 in 0..200 { h_fp.push("aa ") };
+    h_fp.push("jj42X");
+    assert same_spans(find_all(m_fp, h_fp), pike_find_all_bytes(m_fp, h_fp));
+    assert find_all(m_fp, h_fp).len() == 1;
+
+    let m_redos: Matcher = matcher_unicode("(?:aa|bb|cc|dd|ee|ff|gg|hh|ii|jj).*Z")?;
+    assert m_redos.has_teddy() && !m_redos.teddy_is_full();
+    let h_re: str = "";
+    for _i: u64 in 0..120 { h_re.push("aa") };
+    assert !is_match(m_redos, h_re);
+    h_re.push("Z");
+    assert same_spans(find_all(m_redos, h_re), pike_find_all_bytes(m_redos, h_re));
+    assert find_all(m_redos, h_re).len() == 1;
+}
+
+test "teddy: differential fuzz parity against non-Teddy PikeVM across ASCII, UTF-8, and invalid UTF-8" {
+    let pats: [str] = [
+        "error|warning|fatal|panic",
+        "error|warning|fatal|panic|timeout|refused|corrupt|overflow|deadlock|aborted|invalid|missing",
+        "a|ab|abc|bc|cd|de|ef|fg|gh|hi",
+        "(?:http|https)://(?:api|www|cdn)",
+        "(?i)error|warning|fatal|panic|timeout",
+        "(?:foo|bar|baz|qux)[0-9]+",
+        "\\b(?:cat|dog|fox|owl|bee|ant|elk|yak|emu|cod)\\b",
+        "café|naïve|über|日本語",
+    ];
+    let ms: std.Vec<Matcher> = std.Vec.new();
+    for i: u64 in 0..pats.len {
+        let m: Matcher = matcher_unicode(pats[i])?;
+        assert m.has_teddy();
+        ms.push(move m);
+    };
+
+    let seed: u64 = 0x1234_5678_9abc_def1;
+    let tokens: [str] = [
+        "error", "WARNING", "fatal", "panic", "timeout", "missing",
+        "abc", "ab", "a", "gh", "hi", "https://api", "http://cdn",
+        "foo42", "bar", "qux9", "cat", "cats", "dog", "yak",
+        "café", "naïve", "über", "日本語", " ", "\n", ".", "x", "0", "z",
+    ];
+    for case_i: u64 in 0..50 {
+        seed = td_rng(seed);
+        let target: u64 = (seed % 180) + 1;
+        let hb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(target + 32);
+        while hb.len() < target {
+            seed = td_rng(seed);
+            let r: u64 = seed % 36;
+            if r < tokens.len {
+                hb.push_str(tokens[r]);
+            } else if r == 30 {
+                hb.push_byte(0x00u8);
+            } else if r == 31 {
+                hb.push_byte(0x80u8); // stray continuation
+            } else if r == 32 {
+                hb.push_byte(0xffu8); // invalid UTF-8
+            } else if r == 33 {
+                hb.push_byte(0xc3u8); // truncated 2-byte lead
+            } else if r == 34 {
+                hb.push_byte(0xe2u8); hb.push_byte(0x82u8); // truncated 3-byte
+            } else {
+                hb.push_str("..........");
+            };
+        };
+        let dv: [u8] = hb.view_of();
+        for pi: u64 in 0..pats.len {
+            // Skip pat index 2 ("a|ab|abc|...") for find_all length parity because Matcher is
+            // leftmost-longest while Pike is leftmost-first; verify start offset + is_match parity!
+            let ma: buf<Span> = find_all_bytes(ms[pi], dv);
+            let pa: buf<Span> = pike_find_all_bytes(ms[pi], dv);
+            assert is_match_bytes(ms[pi], dv) == (ma.len() > 0);
+            assert is_match_bytes(ms[pi], dv) == (pa.len() > 0);
+            if ma.len() > 0 {
+                assert ma.get(0).lo == pa.get(0).lo;
+            };
+            if pi != 2 {
+                assert same_spans(ma, pa);
+            };
+            // Check find_at at a mid-buffer offset too (including potential mid-UTF-8 byte).
+            let mid: u64 = (case_i * 7) % (dv.len + 1);
+            let f_at: Option<Span> = search(ms[pi], dv, mid);
+            let p_at: Option<Span> = {
+                let w: PikeWork = pike_work_for(ms[pi].prog);
+                pike_find_first_bytes(ms[pi].prog, ms[pi].alphabet, mut w, dv, mid)
+            };
+            if f_at is Option.None {
+                assert p_at is Option.None;
+            } else if f_at is Option.Some { value: sf } {
+                assert p_at is Option.Some { value: sp } && sf.lo == sp.lo;
+                if pi != 2 { assert p_at is Option.Some { value: sp2 } && sf.hi == sp2.hi };
+            };
+        };
+    };
+}
+
+test "next_candidate is sound across Teddy and AST prefilters" {
+    let pats: [str] = [
+        "error|warning|fatal|panic",
+        "(?:foo|bar|baz|qux)[0-9]+",
+        "[0-9]{4}-[0-9]{2}-[0-9]{2}",
+        "\\w+@\\w+\\.\\w+",
+        "(?i)[0-9]+foo[0-9]+",
+        "a*",
+    ];
+    let hays: [str] = [
+        "",
+        "no matches here",
+        "xx2024-05-03yy",
+        "mail a@b.co trailing",
+        "xxFOOBAR42yy",
+        "error then warning",
+        "foo42 and baz9",
+        "aaaa",
+    ];
+    for pi in 0..pats.len {
+        let m: Matcher = matcher_unicode(pats[pi])?;
+        for hi in 0..hays.len {
+            let data: [u8] = hays[hi];
+            for to in 0..data.len + 1 {
+                for from in 0..to + 1 {
+                    let got: u64 = m.next_candidate(data, from, to);
+                    assert got >= from && got <= to;
+                    let reference: Option<Span> = search(m, data, from);
+                    if reference is Option.Some { value: span } {
+                        assert got <= span.hi
+                    }
+                }
+            }
+        }
+    }
+    let exact_teddy: Matcher = matcher_unicode("error|warning")?;
+    assert exact_teddy.next_candidate("xxerror", 0, 7) == 2;
+    let exact_pair: Matcher = matcher_unicode("[0-9]{4}-[0-9]{2}-[0-9]{2}")?;
+    assert exact_pair.next_candidate("xx2024-05-03", 0, 12) == 6;
+    let long_data: std.bytes.Bytes = std.bytes.Bytes.new();
+    for _i in 0..70 { long_data.push_byte('x') }
+    long_data.push_str("2024-05-03");
+    assert exact_pair.next_candidate(long_data.view_of(), 0, long_data.len()) == 74;
+    let exact_byte: Matcher = matcher_unicode("\\w+@\\w+\\.\\w+")?;
+    assert exact_byte.next_candidate("a@b.co", 0, 6) == 1;
+    let m: Matcher = matcher_unicode("error|warning")?;
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new();
+    raw.push_str("xx");
+    raw.push_byte(0xffu8);
+    raw.push_str("error");
+    let hit: u64 = m.next_candidate(raw.view_of(), 0, raw.len());
+    let reference: Option<Span> = search(m, raw.view_of(), 0);
+    assert reference is Option.Some { .. };
+    if reference is Option.Some { value: span } { assert hit <= span.hi }
+    assert hit == 3
+}
