@@ -31,6 +31,7 @@ pub mod ffi;
 /// program wrote them.
 pub use serde_json::{self, Map, Value as Json};
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::future::Future;
 use std::io;
@@ -1780,7 +1781,7 @@ unsafe extern "C" fn host_invoke_trampoline(
                 ffi::PS_CB_SUSPEND
             }
             Ok(HostAnswer::Value(value)) => {
-                write_cached_json_out(out, &binding.cache, call_id, &value)
+                write_host_value_json_out(out, &binding.cache, call_id, &value)
             }
             Err(error) => {
                 clear_cached(&binding.cache);
@@ -1849,8 +1850,10 @@ unsafe extern "C" fn ns_call_trampoline(
         }
         let raw: &[u8] = unsafe { view(path_ptr, path_len) };
         let args: &[u8] = unsafe { view(args_ptr, args_len) };
+        // The path is borrowed from the callback's own bytes for the call, never copied: a
+        // namespace path is UTF-8, so `parse_path` hands back a borrow of the text Blood passed.
         let raw_text = parse_path(raw);
-        let path = relative_path(&binding.name, &raw_text).to_owned();
+        let path = relative_path(&binding.name, &raw_text);
         let mut values = parse_host_args(args);
         let lent = lend(lent_ptr, lent_len, lent_elem_kind);
         // A namespace that reads a lent typed array only through `TypedArray` never looks at
@@ -1868,8 +1871,8 @@ unsafe extern "C" fn ns_call_trampoline(
                 values[0] = copy;
             }
         }
-        match (binding.namespace.call)(&path, values, lent) {
-            Ok(value) => write_cached_json_out(out, &binding.cache, call_id, &value),
+        match (binding.namespace.call)(path, values, lent) {
+            Ok(value) => write_host_value_json_out(out, &binding.cache, call_id, &value),
             Err(error) => {
                 clear_cached(&binding.cache);
                 write_host_error(out, &error)
@@ -1901,20 +1904,218 @@ fn parse_host_args(bytes: &[u8]) -> Vec<HostValue> {
     match bytes {
         b"[]" => Vec::new(),
         b"[null]" => vec![HostValue::Null],
-        _ => serde_json::from_slice::<Vec<HostValue>>(bytes).unwrap_or_default(),
+        _ => match parse_host_args_fast(bytes) {
+            Some(values) => values,
+            None => serde_json::from_slice::<Vec<HostValue>>(bytes).unwrap_or_default(),
+        },
     }
 }
 
-/// A namespace call's path: the dotted text Blood passes, or a JSON array of names.
-fn parse_path(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
+/// The deepest a fast host argument nests: the array Blood passes, plus three levels of objects.
+/// Past it the bytes go to `serde_json`, whose reading is exact for every shape.
+const HOST_FAST_DEPTH: u8 = 4;
+
+/// Reads an argument array with no `serde_json` deserializer in the way: the shapes a host call
+/// actually carries — primitives and plain objects of them — are read by walking the bytes once, and
+/// an argument's `String` is built straight from the bytes it occupies.
+///
+/// Anything else answers `None` so `serde_json` reads it with exact fidelity: a decimal or an
+/// exponent, an escape, a byte past ASCII, a control character, a nested array, a depth past
+/// `HOST_FAST_DEPTH`, a number that does not fit in an `i64`, or any malformed syntax.
+fn parse_host_args_fast(bytes: &[u8]) -> Option<Vec<HostValue>> {
+    ArgsJson { bytes, pos: 0 }.arguments()
+}
+
+/// The fast argument reader's cursor over the bytes Blood passed.
+struct ArgsJson<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl ArgsJson<'_> {
+    /// The byte at the cursor, when the bytes hold one there.
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    /// Steps past JSON's own whitespace: a space, a tab, a newline or a carriage return.
+    fn skip_ws(&mut self) {
+        while let Some(b' ' | b'\t' | b'\n' | b'\r') = self.peek() {
+            self.pos += 1;
+        }
+    }
+
+    /// Steps past `text` when it is what the cursor is on.
+    fn literal(&mut self, text: &[u8]) -> Option<()> {
+        if self.bytes.get(self.pos..self.pos + text.len())? != text {
+            return None;
+        }
+        self.pos += text.len();
+        Some(())
+    }
+
+    /// The argument values, from an array that is the whole of the bytes.
+    fn arguments(&mut self) -> Option<Vec<HostValue>> {
+        self.skip_ws();
+        if self.peek()? != b'[' {
+            return None;
+        }
+        self.pos += 1;
+        // A host call almost always passes one argument, so the vector starts at room for it.
+        let mut values = Vec::with_capacity(1);
+        self.skip_ws();
+        if self.peek()? == b']' {
+            self.pos += 1;
+        } else {
+            loop {
+                self.skip_ws();
+                values.push(self.value(1)?);
+                self.skip_ws();
+                match self.peek()? {
+                    b',' => self.pos += 1,
+                    b']' => {
+                        self.pos += 1;
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        self.skip_ws();
+        (self.pos == self.bytes.len()).then_some(values)
+    }
+
+    /// One value, `depth` arrays and objects deep.
+    fn value(&mut self, depth: u8) -> Option<HostValue> {
+        match self.peek()? {
+            b'n' => {
+                self.literal(b"null")?;
+                Some(HostValue::Null)
+            }
+            b't' => {
+                self.literal(b"true")?;
+                Some(HostValue::Bool(true))
+            }
+            b'f' => {
+                self.literal(b"false")?;
+                Some(HostValue::Bool(false))
+            }
+            b'"' => Some(HostValue::String(self.string()?)),
+            b'{' => self.object(depth),
+            b'-' | b'0'..=b'9' => Some(HostValue::Number(self.number()?)),
+            // A nested array, and anything else, is a shape this reader leaves to `serde_json`.
+            _ => None,
+        }
+    }
+
+    /// A string of printable ASCII with nothing in it to escape. A quote, a backslash, a byte past
+    /// ASCII and a control character all hand the string to `serde_json`, which decodes exactly what
+    /// the program's own `JSON.parse` decodes.
+    fn string(&mut self) -> Option<String> {
+        if self.peek()? != b'"' {
+            return None;
+        }
+        self.pos += 1;
+        let start = self.pos;
+        loop {
+            let byte = self.peek()?;
+            if byte == b'"' {
+                // Every byte was checked to be printable ASCII, so the text is UTF-8 already.
+                let text = std::str::from_utf8(self.bytes.get(start..self.pos)?).ok()?;
+                self.pos += 1;
+                return Some(text.to_owned());
+            }
+            if byte == b'\\' || !(0x20..0x80).contains(&byte) {
+                return None;
+            }
+            self.pos += 1;
+        }
+    }
+
+    /// An integer that fits in an `i64`, as the `f64` a host value carries it as. A fraction, an
+    /// exponent, a leading zero and a negative zero are all `serde_json`'s, so every number keeps
+    /// the exact value the deserializer gave it.
+    fn number(&mut self) -> Option<f64> {
+        let negative = self.peek()? == b'-';
+        if negative {
+            self.pos += 1;
+        }
+        let first = self.peek()?;
+        if !first.is_ascii_digit() {
+            return None;
+        }
+        if first == b'0' {
+            // `-0` is the one integer whose sign a `f64` keeps, so it is not this path's to read.
+            if negative {
+                return None;
+            }
+            self.pos += 1;
+            return Some(0.0);
+        }
+        let mut magnitude: u64 = 0;
+        while let Some(byte @ b'0'..=b'9') = self.peek() {
+            magnitude = magnitude
+                .checked_mul(10)?
+                .checked_add(u64::from(byte - b'0'))?;
+            self.pos += 1;
+        }
+        let value = i64::try_from(magnitude).ok()?;
+        Some(if negative { -value } else { value } as f64)
+    }
+
+    /// An object's fields, in the program's order, as many levels deep as `HOST_FAST_DEPTH` allows.
+    /// The typed-array marker an object's one field may name is recognized exactly as the
+    /// deserializer recognizes it.
+    fn object(&mut self, depth: u8) -> Option<HostValue> {
+        if depth >= HOST_FAST_DEPTH {
+            return None;
+        }
+        self.pos += 1;
+        let mut fields: Vec<(String, HostValue)> = Vec::with_capacity(2);
+        self.skip_ws();
+        if self.peek()? == b'}' {
+            self.pos += 1;
+            return Some(typed_or_object(fields));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.string()?;
+            self.skip_ws();
+            if self.peek()? != b':' {
+                return None;
+            }
+            self.pos += 1;
+            self.skip_ws();
+            let value = self.value(depth + 1)?;
+            fields.push((key, value));
+            self.skip_ws();
+            match self.peek()? {
+                b',' => self.pos += 1,
+                b'}' => {
+                    self.pos += 1;
+                    return Some(typed_or_object(fields));
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+/// A namespace call's path: the dotted text Blood passes, or a JSON array of names. The text Blood
+/// passes is UTF-8 already, so it is borrowed from the callback's bytes with no copy at all; text
+/// that is not UTF-8 is converted lossily, and only a JSON array of names is joined afresh.
+fn parse_path(bytes: &[u8]) -> Cow<'_, str> {
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => Cow::Borrowed(text),
+        Err(_) => String::from_utf8_lossy(bytes),
+    };
     if text.starts_with('[')
         && let Ok(Json::Array(items)) = serde_json::from_str::<Json>(&text)
     {
         let names: Vec<&str> = items.iter().filter_map(Json::as_str).collect();
-        return names.join(".");
+        return Cow::Owned(names.join("."));
     }
-    text.into_owned()
+    text
 }
 
 /// A path relative to the namespace's name: Blood may pass the name first (`tools.git.status`) or
@@ -2028,15 +2229,29 @@ fn write_cached_json_out<T>(out: &mut [u8], cache: &AnswerCache, key: u64, value
 where
     T: Serialize + ?Sized,
 {
-    let mut writer = SliceWriter::new(out);
-    if serde_json::to_writer(&mut writer, value).is_ok() {
-        clear_cached(cache);
-        return writer.written as i64;
-    }
+    let out_len = out.len();
+    let overflowed = {
+        let mut writer = SliceWriter::new(out);
+        if serde_json::to_writer(&mut writer, value).is_ok() {
+            clear_cached(cache);
+            return writer.written as i64;
+        }
+        writer.overflowed
+    };
     // Either the answer is bigger than the buffer or the value could not be serialized at all:
-    // `to_vec` sizes it, which is the length Blood needs to retry with, and tells the two apart.
-    let text = serde_json::to_vec(value).unwrap_or_else(|_| b"null".to_vec());
-    if writer.overflowed && text.len() > out.len() {
+    // writing it a second time sizes it, which is the length Blood needs to retry with, and tells
+    // the two apart.
+    let mut text: Vec<u8> = Vec::new();
+    if overflowed {
+        // The buffer was too small: starting the vector at the room it had keeps this one pass to a
+        // single allocation, never asking for more than an answer the cache could keep.
+        text.reserve(out_len.clamp(64, CACHE_MAX_BYTES));
+    }
+    if serde_json::to_writer(&mut text, value).is_err() {
+        text.clear();
+        text.extend_from_slice(b"null");
+    }
+    if overflowed && text.len() > out_len {
         let len = text.len() as i64;
         if text.len() <= CACHE_MAX_BYTES {
             store_cached(cache, key, text);
@@ -2047,6 +2262,136 @@ where
     }
     clear_cached(cache);
     write_out(out, &text, false)
+}
+
+/// The largest integer a `f64` still names exactly (`2^53 - 1`), which is the range a JSON number
+/// can be written from without asking `serde_json` how many digits it would use.
+const HOST_FAST_MAX_INT: f64 = 9_007_199_254_740_991.0;
+
+/// Writes a host value into `out` as the JSON its `to_json` names. The shapes a host call almost
+/// always answers with are written straight into the buffer, with no `serde_json` writer and no
+/// allocation at all; anything else, an answer bigger than the buffer included, goes through
+/// `write_cached_json_out`, which is exact for every value and caches what Blood retries for.
+fn write_host_value_json_out(
+    out: &mut [u8],
+    cache: &AnswerCache,
+    key: u64,
+    value: &HostValue,
+) -> i64 {
+    let mut pos = 0usize;
+    if write_host_value_fast(out, &mut pos, value, 0) {
+        clear_cached(cache);
+        return pos as i64;
+    }
+    write_cached_json_out(out, cache, key, value)
+}
+
+/// Writes `value`'s JSON at `pos` in `buf`, answering whether it wrote all of it. A value this does
+/// not write exactly — a typed array, a non-finite or fractional number, a string with a byte to
+/// escape, a nesting past `HOST_FAST_DEPTH`, or a write past the end of `buf` — answers `false`, and
+/// what it wrote before that is the caller's to discard.
+fn write_host_value_fast(buf: &mut [u8], pos: &mut usize, value: &HostValue, depth: u8) -> bool {
+    match value {
+        HostValue::Null => write_host_bytes(buf, pos, b"null"),
+        HostValue::Bool(flag) => write_host_bytes(buf, pos, if *flag { b"true" } else { b"false" }),
+        HostValue::Number(number) => write_host_number(buf, pos, *number),
+        HostValue::String(text) => write_host_text(buf, pos, text),
+        HostValue::Array(items) if depth < HOST_FAST_DEPTH => {
+            if !write_host_bytes(buf, pos, b"[") {
+                return false;
+            }
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 && !write_host_bytes(buf, pos, b",") {
+                    return false;
+                }
+                if !write_host_value_fast(buf, pos, item, depth + 1) {
+                    return false;
+                }
+            }
+            write_host_bytes(buf, pos, b"]")
+        }
+        HostValue::Object(fields) if depth < HOST_FAST_DEPTH => {
+            if !write_host_bytes(buf, pos, b"{") {
+                return false;
+            }
+            for (index, (key, field)) in fields.iter().enumerate() {
+                if index > 0 && !write_host_bytes(buf, pos, b",") {
+                    return false;
+                }
+                if !write_host_text(buf, pos, key) || !write_host_bytes(buf, pos, b":") {
+                    return false;
+                }
+                if !write_host_value_fast(buf, pos, field, depth + 1) {
+                    return false;
+                }
+            }
+            write_host_bytes(buf, pos, b"}")
+        }
+        _ => false,
+    }
+}
+
+/// Appends `data` at `pos` in `buf` when it fits; a write past the end answers `false`.
+fn write_host_bytes(buf: &mut [u8], pos: &mut usize, data: &[u8]) -> bool {
+    let Some(room) = buf.len().checked_sub(*pos) else {
+        return false;
+    };
+    if data.len() > room {
+        return false;
+    }
+    buf[*pos..*pos + data.len()].copy_from_slice(data);
+    *pos += data.len();
+    true
+}
+
+/// Appends a string as JSON, when it is printable ASCII with nothing in it to escape: a quote, a
+/// backslash, a control character and a byte past ASCII are `serde_json`'s to escape exactly.
+fn write_host_text(buf: &mut [u8], pos: &mut usize, text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes
+        .iter()
+        .any(|&byte| !(0x20..0x7f).contains(&byte) || byte == b'"' || byte == b'\\')
+    {
+        return false;
+    }
+    write_host_bytes(buf, pos, b"\"")
+        && write_host_bytes(buf, pos, bytes)
+        && write_host_bytes(buf, pos, b"\"")
+}
+
+/// Appends a number as JSON, when it is an integer a `f64` names exactly: a fraction, an exponent, a
+/// value past `2^53 - 1` and a negative zero all answer `false`.
+fn write_host_number(buf: &mut [u8], pos: &mut usize, number: f64) -> bool {
+    if !number.is_finite()
+        || number.fract() != 0.0
+        || !(-HOST_FAST_MAX_INT..=HOST_FAST_MAX_INT).contains(&number)
+        // `-0` keeps its sign in a `f64` and `serde_json` writes it as `-0.0`, so it falls back.
+        || (number == 0.0 && number.is_sign_negative())
+    {
+        return false;
+    }
+    write_host_int(buf, pos, number as i64)
+}
+
+/// Appends an integer as `serde_json` writes a whole `f64`: the sign, the digits, then `.0`.
+fn write_host_int(buf: &mut [u8], pos: &mut usize, value: i64) -> bool {
+    // Twenty digits and a sign cover every `i64`.
+    let mut text = [0u8; 21];
+    let mut start = text.len();
+    let mut magnitude = value.unsigned_abs();
+    loop {
+        start -= 1;
+        text[start] = b'0' + (magnitude % 10) as u8;
+        magnitude /= 10;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        start -= 1;
+        text[start] = b'-';
+    }
+    write_host_bytes(buf, pos, &text[start..]) && write_host_bytes(buf, pos, b".0")
 }
 
 /// Converts a caught Rust panic payload into a `PS_CB_ERR_GENERIC` error message in `out`.

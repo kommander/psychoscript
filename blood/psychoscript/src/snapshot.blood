@@ -1258,13 +1258,19 @@ priv fn snap_w_obj_payload(mut b: std.bytes.Bytes, vm: Vm, kind: u8, payload: u3
         b.push_u64(vm.heap.promises[at].throw_offset.to_u64())
         b.push_str(",\"rx\":")
         b.push_byte(0x5bu8)
+        let wrote_rx: u64 = 0u64
+        if heap_prom_has_r0(vm.heap, at) {
+            snap_w_reaction(mut b, vm.heap.prom_r0[at])
+            wrote_rx = 1u64
+        }
         let rn: u64 = vm.heap.promises[at].reactions.len()
         let ri: u64 = 0u64
         while ri < rn {
-            if ri > 0u64 {
+            if wrote_rx > 0u64 {
                 b.push_byte(0x2cu8)
             }
             snap_w_reaction(mut b, vm.heap.promises[at].reactions[ri])
+            wrote_rx += 1u64
             ri += 1u64
         }
         b.push_byte(0x5du8)
@@ -2028,6 +2034,7 @@ priv fn snap_restore_one_str(mut tbl: StrTable, id: u64, cap: u64, alive: bool, 
 /// Interns `text` at `id` unless live text already owns that key, so a duplicate spelling never
 /// steals interning from the id built-ins and the program already use.
 priv fn snap_intern_add(mut tbl: StrTable, text: str, id: u32) {
+    if text.len == 0u64 { return }
     match tbl.intern.lookup_str(text) {
         .Some(hit) => {
             let at: u64 = hit.to_u64()
@@ -2035,8 +2042,12 @@ priv fn snap_intern_add(mut tbl: StrTable, text: str, id: u32) {
                 return
             }
             tbl.intern.insert(text.clone(), id)
+            str_mark_interned_flag(mut tbl, id)
         },
-        .None => tbl.intern.insert(text.clone(), id),
+        .None => {
+            tbl.intern.insert(text.clone(), id)
+            str_mark_interned_flag(mut tbl, id)
+        },
     }
 }
 

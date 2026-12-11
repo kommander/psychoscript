@@ -62,10 +62,10 @@ const GC_FLOOR: u64 = 8192u64
 const GC_METER_MIN_GROWTH: u64 = 4096u64
 
 /// The same growth step for an *unbounded* heap. A program with no `max_heap_bytes` is in no danger,
-/// so collecting it every few thousand allocations only buys mark-sweep time; 64 KiB matches the Rust
-/// collector's first trigger (`FIRST` in `collector.rs`). Bounded heaps keep the tight
+/// so collecting it every few thousand allocations only buys mark-sweep time; 128 KiB is twice the
+/// Rust collector's first trigger (`FIRST` in `collector.rs`). Bounded heaps keep the tight
 /// `GC_METER_MIN_GROWTH` so an adversarial limit is enforced as early as it is today.
-const GC_UNBOUNDED_GROWTH: u64 = 65536u64
+const GC_UNBOUNDED_GROWTH: u64 = 131072u64
 
 /// Charged bytes between collection rounds on an unbounded heap: 512 KiB. A burst of typed-array
 /// or host-buffer allocation must not collect the whole heap every few allocations, and with no
@@ -205,9 +205,8 @@ fn gc_measure_bytes(heap: Heap, strs: StrTable, cells: Vec<Slot>, roots: Vec<Slo
     for i in strs.base_count.to_u64()..strs.entries.len() {
         if !strs.entries[i].alive { continue }
         if marks.str_marked[i] != GC_BLACK { continue }
-        let utf16_bytes: u64 = 2u64 * strs.entries[i].utf16.len()
-        let text_bytes: u64 = strs.entries[i].utf8.len
-        total = gc_add_saturating(total, HEAP_STRING_BYTES + gc_add_saturating(utf16_bytes, text_bytes))
+        let text_bytes: u64 = str_measured_text_bytes(strs, i.to_u32())
+        total = gc_add_saturating(total, HEAP_STRING_BYTES + text_bytes)
     }
     for i in 0..big_count {
         let bytes: u64 = heap_bigint_bytes(heap.bigints[i])
@@ -976,6 +975,7 @@ priv fn gc_release_kind(mut heap: Heap, kind: u8, p: u64, stores: Vec<u32>) {
 /// slot that now holds different text.
 priv fn gc_sweep_strs(mut gc: GcState, mut strs: StrTable) {
     gc_mark_interned(mut gc, strs)
+    let freed_grow: bool = false
     let n: u64 = strs.entries.len()
     for i in strs.base_count.to_u64()..n {
         if !strs.entries[i].alive { continue }
@@ -988,10 +988,9 @@ priv fn gc_sweep_strs(mut gc: GcState, mut strs: StrTable) {
             gc.str_marked[i] = GC_BLACK
             continue
         }
-        strs.entries[i].alive = false
-        strs.entries[i].utf16 = Vec.new<u16>()
-        strs.free_ids.push(i.to_u32())
+        if str_gc_sweep_release(mut strs, i.to_u32()) { freed_grow = true }
     }
+    if freed_grow { str_gc_after_sweep(mut strs) }
 }
 
 /// Mark every `StrId` the intern map still hands out, so its text outlives the collection.

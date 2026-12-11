@@ -638,8 +638,9 @@ priv fn bi_col_omap_tidy_hash(mut vm: Vm, mi: u64, key: Slot, h: u64) {
 
 /// The entry index of `key` (whose hash is `h`) in the omap `mi`, or `-1`: the bucket-chain probe
 /// of `omap_find_slot` inlined, with the key compare picked once per call by the key's kind, so a
-/// numeric chain costs one integer compare per entry and a string chain one id compare before any
-/// content compare. Tombstones are stepped over exactly as the shared helper steps over them.
+/// numeric chain costs one integer compare per entry and a string chain one id compare, a
+/// grow-backed pair a byte-length reject and one memcmp, before any content compare. Tombstones are
+/// stepped over exactly as the shared helper steps over them.
 @inline
 priv fn bi_col_omap_find_fast(vm: Vm, mi: u64, h: u64, key: Slot) -> i64 {
     let b_len: u64 = vm.heap.maps[mi].buckets.len()
@@ -667,6 +668,19 @@ priv fn bi_col_omap_find_fast(vm: Vm, mi: u64, h: u64, key: Slot) -> i64 {
     }
     if val_is_str(key) {
         let kid: u32 = val_as_id(key)
+        // A grow-backed key reads its ref once for the whole probe, so every entry the chain tries
+        // compares against hoisted bytes instead of walking back to `grow_refs`.
+        let k_at: u64 = kid.to_u64()
+        let k_live: bool = k_at < vm.strs.entries.len() && vm.strs.entries[k_at].alive
+        let k_ref: StrGrowRef = if k_live && k_at < vm.strs.grow_refs.len() {
+            vm.strs.grow_refs[k_at]
+        } else {
+            StrGrowRef { buf_id: STR_NO_GROW, off: 0u32, len: 0u32 }
+        }
+        let k_buf: u64 = k_ref.buf_id.to_u64()
+        let k_off: u64 = k_ref.off.to_u64()
+        let k_len: u64 = k_ref.len.to_u64()
+        let k_grow: bool = k_ref.buf_id != STR_NO_GROW && k_buf < vm.strs.grow_bufs.len() && k_off + k_len <= vm.strs.grow_bufs[k_buf].len()
         while at >= 0i32 {
             let idx: u64 = at.to_u64()
             let e: MapEntry = vm.heap.maps[mi].entries[idx]
@@ -674,7 +688,34 @@ priv fn bi_col_omap_find_fast(vm: Vm, mi: u64, h: u64, key: Slot) -> i64 {
                 let ek: Slot = e.key
                 if val_is_str(ek) {
                     let eid: u32 = val_as_id(ek)
-                    if eid == kid || str_eq(vm.strs, eid, kid) { return at.to_i64() }
+                    if eid == kid { return at.to_i64() }
+                    // Grow vs grow: both sides are ASCII by construction, so a byte-length reject
+                    // and one memcmp settle exactly what `str_eq` would, without its per-entry
+                    // checks. A stale ref falls through to `str_eq`, which degrades the same way.
+                    if k_grow {
+                        let e_at: u64 = eid.to_u64()
+                        if e_at < vm.strs.grow_refs.len() {
+                            let e_ref: StrGrowRef = vm.strs.grow_refs[e_at]
+                            let e_buf: u64 = e_ref.buf_id.to_u64()
+                            let e_off: u64 = e_ref.off.to_u64()
+                            let e_len: u64 = e_ref.len.to_u64()
+                            let e_ok: bool = e_ref.buf_id != STR_NO_GROW && e_buf < vm.strs.grow_bufs.len() && e_off + e_len <= vm.strs.grow_bufs[e_buf].len()
+                            if e_ok {
+                                if e_len != k_len {
+                                    at = vm.heap.maps[mi].next_link[idx]
+                                    continue
+                                }
+                                if e_at < vm.strs.entries.len() && vm.strs.entries[e_at].alive {
+                                    let x: [u8] = vm.strs.grow_bufs[e_buf].view_range(e_off, e_off + e_len)
+                                    let y: [u8] = vm.strs.grow_bufs[k_buf].view_range(k_off, k_off + k_len)
+                                    if std.bytes.eq(x, y) { return at.to_i64() }
+                                    at = vm.heap.maps[mi].next_link[idx]
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                    if str_eq(vm.strs, eid, kid) { return at.to_i64() }
                 }
             }
             at = vm.heap.maps[mi].next_link[idx]
@@ -692,13 +733,14 @@ priv fn bi_col_omap_find_fast(vm: Vm, mi: u64, h: u64, key: Slot) -> i64 {
     -1i64
 }
 
-/// Inserts `key` with the already-computed hash `h`, or overwrites the live entry `h` probes to.
-/// The append mirrors `omap_set_bigints` exactly, minus a second hash of `key`.
-priv fn bi_col_omap_put_hash(mut vm: Vm, mi: u64, key: Slot, val: Slot, h: u64) {
+/// Inserts `key` with the already-computed hash `h`, or overwrites the live entry `h` probes to,
+/// answering whether a new entry was appended. The append mirrors `omap_set_bigints` exactly, minus
+/// a second hash of `key`.
+priv fn bi_col_omap_put_hash(mut vm: Vm, mi: u64, key: Slot, val: Slot, h: u64) -> bool {
     let found: i64 = bi_col_omap_find_fast(vm, mi, h, key)
     if found >= 0i64 {
         vm.heap.maps[mi].entries[found.to_u64()].val = val
-        return
+        return false
     }
     omap_grow_if_needed(mut vm.heap.maps[mi])
     let idx: u64 = vm.heap.maps[mi].entries.len()
@@ -706,6 +748,7 @@ priv fn bi_col_omap_put_hash(mut vm: Vm, mi: u64, key: Slot, val: Slot, h: u64) 
     vm.heap.maps[mi].next_link.push(-1i32)
     omap_link(mut vm.heap.maps[mi], idx, h)
     vm.heap.maps[mi].live_count += 1u64
+    true
 }
 
 /// Sets `key` to `val` in the omap `mp` with one hash and one probe, then tidies tombstones.
@@ -713,9 +756,10 @@ priv fn bi_col_omap_set_fast(mut vm: Vm, mp: u32, key: Slot, val: Slot) {
     let mi: u64 = mp.to_u64()
     if mi >= vm.heap.maps.len() { return }
     let h: u64 = bi_col_key_hash(vm, key)
-    bi_col_omap_put_hash(mut vm, mi, key, val, h)
-    // Tidy is only worth a call when an insert left a tombstone behind: with none, this compare is
-    // the whole cost. `bi_col_omap_tidy_hash` checks the same thing again once entered.
+    // An overwrite appends nothing, so it cannot leave a dead twin of its own key behind: a delete
+    // that left one compacted the map and an insert that made one tidied it, so only a fresh insert
+    // carries on to the tombstone compare.
+    if !bi_col_omap_put_hash(mut vm, mi, key, val, h) { return }
     if vm.heap.maps[mi].entries.len() != vm.heap.maps[mi].live_count {
         bi_col_omap_tidy_hash(mut vm, mi, key, h)
     }
@@ -841,6 +885,40 @@ priv fn bi_col_map_size(mut vm: Vm, this_val: Slot) -> Slot {
     }
     let mp: u32 = if p is .Some(v) { v } else { 0u32 }
     val_num(omap_heap_size(vm.heap, mp).to_f64())
+}
+
+/// A `Map.prototype` `get`/`has`/`set`/`delete` call answered from the receiver's omap directly:
+/// no argument vector and no method-name lookup, and `.None` when the receiver is not a live `Map`
+/// or `op` names another method, so the caller falls back to `bi_col_map_proto` for its error.
+fn bi_col_map_direct(mut vm: Vm, op: u64, this_val: Slot, argc: u64, a0: Slot, a1: Slot) -> Option<Slot> {
+    let p: Option<u32> = bi_col_map_payload(this_val, vm)
+    if p is .None { return .None }
+    let mp: u32 = if p is .Some(v) { v } else { 0u32 }
+    let mi: u64 = mp.to_u64()
+    if mi >= vm.heap.maps.len() { return .None }
+    // A missing argument is `undefined`, exactly as `bi_col_arg` answers it.
+    let key: Slot = bi_col_canon(if argc >= 1u64 { a0 } else { SLOT_UNDEF })
+    if op == BI_MP_GET {
+        let h: u64 = bi_col_key_hash(vm, key)
+        let found: i64 = bi_col_omap_find_fast(vm, mi, h, key)
+        if found >= 0i64 { return .Some(vm.heap.maps[mi].entries[found.to_u64()].val) }
+        return .Some(SLOT_UNDEF)
+    }
+    if op == BI_MP_HAS {
+        let h: u64 = bi_col_key_hash(vm, key)
+        return .Some(val_bool(bi_col_omap_find_fast(vm, mi, h, key) >= 0i64))
+    }
+    if op == BI_MP_SET {
+        // The insert allocates no object and runs no user code, so nothing is charged or pinned:
+        // `Map.prototype.set` answers the receiver, and so does this.
+        let val: Slot = if argc >= 2u64 { a1 } else { SLOT_UNDEF }
+        bi_col_omap_set_fast(mut vm, mp, key, val)
+        return .Some(this_val)
+    }
+    if op == BI_MP_DELETE {
+        return .Some(val_bool(bi_col_omap_delete_fast(mut vm, mp, key)))
+    }
+    .None
 }
 
 /// One `Map.prototype` method that reads its receiver directly. `set`, `get`, `has` and `delete`
@@ -1100,6 +1178,33 @@ priv fn bi_col_set_size(mut vm: Vm, this_val: Slot) -> Slot {
     }
     let sp: u32 = if p is .Some(v) { v } else { 0u32 }
     val_num(omap_heap_size(vm.heap, sp).to_f64())
+}
+
+/// A `Set.prototype` `has`/`add`/`delete` call answered from the receiver's omap directly: no
+/// argument vector and no method-name lookup, and `.None` when the receiver is not a live `Set` or
+/// `op` names another method, so the caller falls back to `bi_col_set_proto` for its error.
+fn bi_col_set_direct(mut vm: Vm, op: u64, this_val: Slot, argc: u64, a0: Slot) -> Option<Slot> {
+    let p: Option<u32> = bi_col_set_payload(this_val, vm)
+    if p is .None { return .None }
+    let sp: u32 = if p is .Some(v) { v } else { 0u32 }
+    let mi: u64 = sp.to_u64()
+    if mi >= vm.heap.maps.len() { return .None }
+    // A missing argument is `undefined`, exactly as `bi_col_arg` answers it.
+    let item: Slot = bi_col_canon(if argc >= 1u64 { a0 } else { SLOT_UNDEF })
+    if op == BI_SP_HAS {
+        let h: u64 = bi_col_key_hash(vm, item)
+        return .Some(val_bool(bi_col_omap_find_fast(vm, mi, h, item) >= 0i64))
+    }
+    if op == BI_SP_ADD {
+        // The insert allocates no object and runs no user code, so nothing is charged or pinned:
+        // `Set.prototype.add` answers the receiver, and so does this.
+        bi_col_omap_set_fast(mut vm, sp, item, SLOT_UNDEF)
+        return .Some(this_val)
+    }
+    if op == BI_SP_DELETE {
+        return .Some(val_bool(bi_col_omap_delete_fast(mut vm, sp, item)))
+    }
+    .None
 }
 
 /// One `Set.prototype` method that reads its receiver directly. `add`, `has` and `delete` answer

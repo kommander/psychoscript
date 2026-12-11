@@ -606,9 +606,13 @@ priv fn iter_plain_step(mut vm: Vm, it_id: u32) -> Option<(Slot, bool)> {
 priv fn iter_yield_item(mut vm: Vm, sub: u8, key: Slot, val: Slot) -> Slot {
     if sub == 1u8 { return key }
     if sub == 2u8 {
+        // The pair's element list is sized once, so neither push reallocates the fresh vector.
         let arr: u32 = iter_new_array(mut vm)
-        iter_array_push(mut vm, arr, key)
-        iter_array_push(mut vm, arr, val)
+        let ai: u64 = vm.heap.objs[arr.to_u64()].payload.to_u64()
+        let pair: Vec<Slot> = Vec.with_capacity<Slot>(2u64)
+        pair.push(key)
+        pair.push(val)
+        vm.heap.arrays[ai] = pair
         return val_obj(arr)
     }
     val
@@ -663,9 +667,12 @@ priv fn iter_step_string(mut vm: Vm, p: u64) -> Option<(Slot, bool)> {
     .Some((out, false))
 }
 
-/// A map or set cursor continues after the last yielded key, so deleting entries the cursor has
-/// already passed (or that lie ahead) never skips a live entry. The compaction the heap runs after
-/// a burst of deletes can drop the remembered key itself; the numeric index is the fallback then.
+/// A map or set cursor resumes at the entry after the one it last yielded, so deleting entries the
+/// cursor has already passed (or that lie ahead) never skips a live entry: a delete in place only
+/// turns the entry into a tombstone, and a key that is added again appends a new entry the cursor
+/// still reaches. `index` is that resume position, still `0` exactly until the first yield (so a
+/// real `undefined` key is not mistaken for "not started"), and `callback` keeps the last yielded
+/// key so the position survives the compaction the heap runs after a burst of deletes.
 priv fn iter_step_map(mut vm: Vm, p: u64, is_set: bool) -> Option<(Slot, bool)> {
     let target: Slot = vm.heap.iters[p].target
     if !val_is_obj(target) {
@@ -681,14 +688,14 @@ priv fn iter_step_map(mut vm: Vm, p: u64, is_set: bool) -> Option<(Slot, bool)> 
     let last: Slot = vm.heap.iters[p].callback
     let fallback: u64 = vm.heap.iters[p].index
     let n: u64 = vm.heap.maps[mi].entries.len()
-    let start: u64 = if val_is_undef(last) { 0u64 } else { iter_find_entry(vm, mi, last, fallback) }
+    let start: u64 = if fallback == 0u64 { 0u64 } else { iter_find_entry(vm, mi, last, fallback) }
     let j: u64 = start
     while j < n {
         if vm.heap.maps[mi].entries[j].alive {
             let key: Slot = vm.heap.maps[mi].entries[j].key
             let val: Slot = if is_set { key } else { vm.heap.maps[mi].entries[j].val }
             let sub: u8 = vm.heap.iters[p].sub_kind
-            vm.heap.iters[p].index = j
+            vm.heap.iters[p].index = j + 1u64
             vm.heap.iters[p].callback = key
             let out: Slot = iter_yield_item(mut vm, sub, key, val)
             return .Some((out, false))
@@ -699,9 +706,17 @@ priv fn iter_step_map(mut vm: Vm, p: u64, is_set: bool) -> Option<(Slot, bool)> 
     .Some((SLOT_UNDEF, true))
 }
 
-/// The index just past `key` in a map's entry list, or `fallback` when the key is gone.
+/// The position a map cursor that last yielded `key` resumes at, given the `fallback` position it
+/// recorded. Steady-state iteration is O(1): the entry sits exactly where the cursor left it, alive,
+/// or as the tombstone of a delete in place that kept its key, so `fallback` is already the right
+/// answer. Only a compaction that shifted entries needs the linear search that re-anchors the key.
+@inline
 priv fn iter_find_entry(vm: Vm, mi: u64, key: Slot, fallback: u64) -> u64 {
     let n: u64 = vm.heap.maps[mi].entries.len()
+    if fallback > 0u64 && fallback <= n {
+        let prev: u64 = fallback - 1u64
+        if iter_slot_same(vm, vm.heap.maps[mi].entries[prev].key, key) { return fallback }
+    }
     let j: u64 = 0u64
     while j < n {
         if vm.heap.maps[mi].entries[j].alive && iter_slot_same(vm, vm.heap.maps[mi].entries[j].key, key) { return j + 1u64 }
@@ -710,7 +725,9 @@ priv fn iter_find_entry(vm: Vm, mi: u64, key: Slot, fallback: u64) -> u64 {
     if fallback < n { fallback } else { n }
 }
 
-/// SameValueZero for map keys: raw bit equality, plus the NaN case that raw equality misses.
+/// SameValueZero for map keys: raw bit equality, plus the NaN case that raw equality misses and two
+/// string ids that name the same text.
+@inline
 priv fn iter_slot_same(vm: Vm, a: Slot, b: Slot) -> bool {
     if a.raw == b.raw { return true }
     if val_is_num(a) && val_is_num(b) {
@@ -718,6 +735,7 @@ priv fn iter_slot_same(vm: Vm, a: Slot, b: Slot) -> bool {
         let y: f64 = val_as_num(b)
         return x == y || (x != x && y != y)
     }
+    if val_is_str(a) && val_is_str(b) { return str_eq(vm.strs, val_as_id(a), val_as_id(b)) }
     false
 }
 

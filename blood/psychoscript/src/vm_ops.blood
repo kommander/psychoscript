@@ -675,6 +675,113 @@ fn ops_get_prop_ic(mut vm: Vm, target: Slot, key: u32, is_sym: bool, site: u32) 
     ops_get_prop(mut vm, target, key, is_sym)
 }
 
+/// A pure inline-cache read for a site that can answer a data property without leaving the
+/// interpreter: an own data property of a live ordinary, native or closure object, or a data
+/// property of the immediate prototype of a live ordinary, collection, promise, date or regexp
+/// object (a method). Anything else - a miss, an accessor, an exotic key, a dead object or a
+/// primitive receiver - answers `.None`, so the caller only ever falls back to the full
+/// `ops_get_prop_ic` / `ops_get_prop` read and never sees a different answer.
+fn ops_try_prop_ic(mut vm: Vm, target: Slot, key: u32, site: u32) -> Option<Slot> {
+    if !val_is_obj(target) { return .None }
+    let at: u64 = val_as_id(target).to_u64()
+    if at >= vm.heap.objs.len() { return .None }
+    if !vm.heap.objs[at].alive { return .None }
+    let kind: u8 = vm.heap.objs[at].kind
+    let s: u64 = site.to_u64()
+    let has_ic: bool = s < vm.ic.len()
+    let n: u64 = vm.heap.objs[at].props.len()
+    // An own data property of one of these three kinds is the whole answer: `ops_exotic_get`
+    // claims no key for them, so `ops_get_from` reaches the property table with nothing in front
+    // of it. The cached index answers the hit, and a miss resolves the property once.
+    if n > 0u64 {
+        if kind == KIND_ORDINARY || kind == KIND_NATIVE || kind == KIND_CLOSURE {
+            if has_ic {
+                let hint: u32 = vm.ic[s]
+                if hint != OPS_IC_EMPTY {
+                    let h: u64 = hint.to_u64()
+                    if h < n {
+                        let p: Prop = vm.heap.objs[at].props[h]
+                        if p.key == key && !p.is_sym {
+                            if (p.flags & PROP_ACCESSOR) == 0u8 { return .Some(p.val) }
+                            return .None
+                        }
+                    }
+                }
+            }
+            let idx: i64 = obj_find_prop(vm.heap.objs[at], key, false)
+            if idx >= 0i64 {
+                let pi: u64 = idx.to_u64()
+                let p: Prop = vm.heap.objs[at].props[pi]
+                if (p.flags & PROP_ACCESSOR) == 0u8 {
+                    if has_ic { vm.ic[s] = pi.to_u32() }
+                    return .Some(p.val)
+                }
+            }
+        }
+        return .None
+    }
+    // An empty own table puts the immediate prototype first in a real read, once the receiver's
+    // exotic test has passed. Only kinds without a virtual non-accessor own property take this
+    // path; an array or typed array also leaves the `length` and view-field keys its exotic read
+    // owns to the slow path, along with the element indices `str_is_plain_non_index_ascii` keeps
+    // out of a property table.
+    let take_proto: bool = kind == KIND_ORDINARY || kind == KIND_MAP || kind == KIND_SET
+        || kind == KIND_WEAKMAP || kind == KIND_WEAKSET || kind == KIND_PROMISE
+        || kind == KIND_DATE || kind == KIND_REGEXP
+    if !take_proto {
+        if kind == KIND_ARRAY || kind == KIND_TYPED_VIEW {
+            if key == ATOM_LENGTH { return .None }
+            if !str_is_plain_non_index_ascii(vm.strs, key) { return .None }
+            if kind == KIND_TYPED_VIEW {
+                if key == ATOM_BYTE_LENGTH || key == ATOM_BYTE_OFFSET
+                    || key == ATOM_BYTES_PER_ELEMENT || key == ATOM_BUFFER {
+                    return .None
+                }
+            }
+        } else {
+            return .None
+        }
+    }
+    let pt: i32 = vm.heap.objs[at].proto
+    if pt < 0i32 { return .None }
+    let pat: u64 = pt.to_u64()
+    if pat >= vm.heap.objs.len() { return .None }
+    if !vm.heap.objs[pat].alive { return .None }
+    // `ops_get_from` resolves a namespace through the host, and an array, arguments object, typed
+    // array or boxed string through `ops_exotic_get`, before it reads any property table: a
+    // prototype of one of those kinds can shadow a stored property, so it stays with the slow
+    // path too.
+    let pkind: u8 = vm.heap.objs[pat].kind
+    if pkind == KIND_NAMESPACE || pkind == KIND_ARRAY || pkind == KIND_ARGUMENTS
+        || pkind == KIND_TYPED_VIEW || pkind == KIND_BOXED_PRIM {
+        return .None
+    }
+    let pn: u64 = vm.heap.objs[pat].props.len()
+    if has_ic {
+        let hint: u32 = vm.ic[s]
+        if hint != OPS_IC_EMPTY {
+            let h: u64 = hint.to_u64()
+            if h < pn {
+                let p: Prop = vm.heap.objs[pat].props[h]
+                if p.key == key && !p.is_sym {
+                    if (p.flags & PROP_ACCESSOR) == 0u8 { return .Some(p.val) }
+                    return .None
+                }
+            }
+        }
+    }
+    let idx: i64 = obj_find_prop(vm.heap.objs[pat], key, false)
+    if idx >= 0i64 {
+        let pi: u64 = idx.to_u64()
+        let p: Prop = vm.heap.objs[pat].props[pi]
+        if (p.flags & PROP_ACCESSOR) == 0u8 {
+            if has_ic { vm.ic[s] = pi.to_u32() }
+            return .Some(p.val)
+        }
+    }
+    .None
+}
+
 // -- conversions --------------------------------------------------------------------------
 
 /// The hint text handed to a program's Symbol.toPrimitive.
@@ -826,7 +933,14 @@ fn ops_fn_text(vm: Vm, s: Slot) -> str {
 fn ops_to_string(mut vm: Vm, s: Slot) -> Option<u32> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     if val_is_str(s) { return .Some(val_as_id(s)) }
     if val_is_num(s) {
-        let text: str = val_f64_to_str(val_as_num(s))
+        let x: f64 = val_as_num(s)
+        // Zero and an integer in the i32 range print as plain decimal digits, so they are written
+        // straight into the string arena: no formatter, no temporary text and no all-ASCII scan.
+        if x == 0.0 { return .Some(str_from_ascii_byte(mut vm.strs, 0x30u8)) }
+        if x >= -2147483648.0 && x <= 2147483647.0 && x.trunc() == x {
+            return .Some(str_alloc_i64(mut vm.strs, x.to_i64()))
+        }
+        let text: str = val_f64_to_str(x)
         return .Some(str_alloc(mut vm.strs, text))
     }
     if val_is_bool(s) {
@@ -1081,6 +1195,34 @@ fn ops_add(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { PsHostAbi, std.
     // Two numbers add here: ToPrimitive of a number is the number itself and neither is a string,
     // a symbol, an opaque value or a BigInt, so no conversion and no concatenation is involved.
     if val_is_num(a) && val_is_num(b) { return .Some(val_num(val_as_num(a) + val_as_num(b))) }
+    // Two strings concatenate as they are: the general path would ask for their primitives, find
+    // the same strings again, and only then allocate the result.
+    if val_is_str(a) && val_is_str(b) {
+        let ia: u32 = val_as_id(a)
+        let ib: u32 = val_as_id(b)
+        if vm.limits.has_max_heap_bytes {
+            let la: u64 = str_len_utf16(vm.strs, ia)
+            let lb: u64 = str_len_utf16(vm.strs, ib)
+            if la + lb > vm.limits.max_heap_bytes {
+                vm_set_heap_fatal(mut vm)
+                return .None
+            }
+        }
+        return .Some(val_str(str_concat(mut vm.strs, ia, ib)))
+    }
+    // A string plus an integer in the i32 range appends its digits where the string already lives,
+    // so the result takes no formatter and no second text allocation.
+    if val_is_str(a) && val_is_num(b) {
+        let x: f64 = val_as_num(b)
+        if x >= -2147483648.0 && x <= 2147483647.0 && x.trunc() == x {
+            let ia: u32 = val_as_id(a)
+            // The digits appended are 12 bytes at most: a sign, an i32's ten digits and slack.
+            if !vm.limits.has_max_heap_bytes || str_len_utf16(vm.strs, ia) + 12u64 <= vm.limits.max_heap_bytes {
+                let ni: i64 = if x == 0.0 { 0i64 } else { x.to_i64() }
+                return .Some(val_str(str_concat_str_i64(mut vm.strs, ia, ni)))
+            }
+        }
+    }
     let pa: Option<Slot> = ops_to_primitive(mut vm, a, HINT_DEFAULT)
     if pa is .None { return .None }
     let pb: Option<Slot> = ops_to_primitive(mut vm, b, HINT_DEFAULT)

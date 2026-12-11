@@ -253,6 +253,11 @@ struct Vm {
     gen_next_idx: u32
     /// That property's value: the built-in `next` method itself.
     gen_next_slot: Slot
+    /// Last resolved global index + value for `OP_GET_GLOBAL` (transient; cleared on every flush).
+    glob_cache_idx: u32
+    glob_cache_val: Slot
+    /// Cached yield pc for the active `gen_fast_gid` loop-local generator cache.
+    gen_fast_yield_pc: u64
 }
 
 // ---------------------------------------------------------------------------
@@ -454,6 +459,9 @@ fn vm_new(limits: Limits, translate: TranslateCfg) -> Vm needs { std.sys.Clock }
         coro_free: []
         gen_next_idx: 0xffff_ffffu32
         gen_next_slot: SLOT_UNDEF
+        glob_cache_idx: 0xffff_ffffu32
+        glob_cache_val: SLOT_UNDEF
+        gen_fast_yield_pc: 0u64
     }
 }
 
@@ -1295,6 +1303,726 @@ fn vm_call1(mut vm: Vm, callee: Slot, this_val: Slot, arg0: Slot) -> Option<Slot
     let args: Vec<Slot> = []
     args.push(arg0)
     vm_call(mut vm, callee, this_val, args)
+}
+
+// ---------------------------------------------------------------------------
+// Fast callback calls: one program callback called once per element by a built-in walk
+// ---------------------------------------------------------------------------
+
+/// One callback a built-in walk prepared once and then calls for every element
+/// (`Array.prototype.map`, `forEach`, `filter`, `reduce`, `Array.from`'s mapper): a plain
+/// synchronous closure whose frame the walk can push itself, with no argument vector, no
+/// `vm_take_args` and no `vm_call` in between. `valid` is `.false` for every callee the fast
+/// calls must not take, and the walk then calls through `vm_call` exactly as it always did.
+///
+/// Everything a call needs is fixed for as long as the closure is alive - its prototype, its
+/// local and parameter counts, its closure arena index and (for an arrow function) the `this` it
+/// captured - so one preparation answers a whole walk.
+copy struct VmFastCb {
+    callee: Slot
+    this_val: Slot
+    proto_id: u32
+    closure_idx: u32
+    nparams: u32
+    nlocals: u32
+    valid: bool
+}
+
+/// How many instructions `vm_exec_fast_cb` runs before it hands its frame back to the dispatch
+/// loop. The same number is the guard band a `maxSteps` budget is tested against, so the fast
+/// path can never run past the instruction a step limit stops on.
+const VM_FAST_CB_STEPS: u64 = 64u64
+
+/// The shape a callback must have for `vm_call_fast2` / `vm_call_fast3` / `vm_call_fast4` to run
+/// it as a bare frame push: a live closure of a plain synchronous prototype that is not a class
+/// constructor, not an async function, not a generator, and has neither a rest parameter nor an
+/// `arguments` object of its own. The `this` an arrow function captured is resolved here, so the
+/// frame is pushed with the very value `vm_push_hot_frame` would give it.
+fn vm_prepare_fast_cb(vm: Vm, callee: Slot, this_val: Slot) -> VmFastCb {
+    let no_match: VmFastCb = VmFastCb {
+        callee: callee
+        this_val: this_val
+        proto_id: 0u32
+        closure_idx: FRAME_NO_CLOSURE
+        nparams: 0u32
+        nlocals: 0u32
+        valid: false
+    }
+    if !val_is_obj(callee) {
+        return no_match
+    }
+    let id: u32 = val_as_id(callee)
+    if !vm_obj_alive(vm, id) {
+        return no_match
+    }
+    let oid: u64 = id.to_u64()
+    if vm.heap.objs[oid].kind != KIND_CLOSURE {
+        return no_match
+    }
+    let payload: u64 = vm.heap.objs[oid].payload.to_u64()
+    if payload >= vm.heap.closures.len() {
+        return no_match
+    }
+    let proto_id: u32 = vm.heap.closures[payload].proto_id
+    let at: u64 = proto_id.to_u64()
+    if at >= vm.program.protos.len() {
+        return no_match
+    }
+    if vm.program.protos[at].class_kind != CLASS_NONE || vm.program.protos[at].is_generator || vm.program.protos[at].is_async {
+        return no_match
+    }
+    if vm.program.protos[at].rest_slot >= 0i32 || vm.program.protos[at].has_arguments {
+        return no_match
+    }
+    // An arrow function ignores the `this` of its call site and uses the one it captured, which
+    // is the rule `vm_push_hot_frame` applies once the frame is pushed.
+    let this_final: Slot = this_val
+    if vm.program.protos[at].is_arrow {
+        this_final = vm.heap.closures[payload].bound_this
+    }
+    VmFastCb {
+        callee: callee
+        this_val: this_final
+        proto_id: proto_id
+        closure_idx: payload.to_u32()
+        nparams: vm.program.protos[at].nparams
+        nlocals: vm.program.protos[at].nlocals
+        valid: true
+    }
+}
+
+/// `vm_call_fast2` / `vm_call_fast3` / `vm_call_fast4` with the argument count as a parameter: the
+/// one implementation the three exported shapes share.
+///
+/// The arguments go straight onto the value stack, where the callback's locals belong, so the
+/// call builds neither an argument vector nor a locals vector: it is one frame push, one run of
+/// the frame and one slot of answer. `.None` on an exception, which leaves the frame for the
+/// dispatch loop that owns this native call to unwind exactly as a `vm_call` would.
+priv fn vm_call_fast_argc(mut vm: Vm, cb: VmFastCb, argc: u64, a0: Slot, a1: Slot, a2: Slot, a3: Slot) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if !cb.valid {
+        return .None
+    }
+    if vm.has_exception || vm.has_fatal {
+        return .None
+    }
+    // The general path answers the call depth limit with its own trace, so a call at the limit
+    // takes that path instead of this one's frame push.
+    if vm.frames.len() > VM_MAX_CALL_DEPTH {
+        vm_throw_range(mut vm, "Maximum call stack size exceeded")
+        return .None
+    }
+    let stop: u64 = vm.frames.len()
+    let mark: u64 = vm.stack.len()
+    // Parameters first, then `undefined` up to `nlocals`: the exact shape `vm_push_hot_frame`
+    // leaves, so the frame runs the code the compiler emitted for it unchanged.
+    let nlocals: u64 = cb.nlocals.to_u64()
+    let nparams: u64 = cb.nparams.to_u64()
+    let limit: u64 = if nparams < argc { nparams } else { argc }
+    let i: u64 = 0u64
+    while i < limit {
+        if i == 0u64 {
+            vm.stack.push(a0)
+        } else if i == 1u64 {
+            vm.stack.push(a1)
+        } else if i == 2u64 {
+            vm.stack.push(a2)
+        } else {
+            vm.stack.push(a3)
+        }
+        i += 1u64
+    }
+    while i < nlocals {
+        vm.stack.push(SLOT_UNDEF)
+        i += 1u64
+    }
+    vm.frames.push(Frame {
+        proto_id: cb.proto_id
+        pc: 0u32
+        base: mark.to_u32()
+        closure_idx: cb.closure_idx
+        hbase: vm.handlers.len().to_u32()
+        this_val: cb.this_val
+        callee_val: cb.callee
+        argc: argc.to_u32()
+        args_obj: -1i32
+        kind: FRAME_NORMAL
+        aux_id: 0u32
+        is_ctor: false
+        ctor_obj: SLOT_UNDEF
+        is_base: false
+        stack_drop: 0u32
+    })
+    // A walk resumes the program as a call does, so the flag a finished suspension left behind is
+    // cleared here, exactly as `vm_resume_loop` clears it before a `vm_call1`.
+    vm.suspended = false
+    let at: u64 = cb.proto_id.to_u64()
+    // The leaf executor runs the whole callback for the shapes it knows, and the dispatch loop
+    // takes the frame over from the very instruction it stopped on for every other shape.
+    if !vm_exec_fast_cb(mut vm, stop, at, mark) {
+        vm_exec_loop(mut vm, stop)
+    }
+    if vm.has_exception || vm.has_fatal {
+        return .None
+    }
+    // A plain return pops its own frame; the shortcut never pushed one that could outlive the run
+    // (async functions and generators are not a `VmFastCb`), so anything left is dropped here.
+    if vm.frames.len() > stop {
+        vm.frames.truncate(stop)
+    }
+    if vm.stack.len() <= mark {
+        return .Some(SLOT_UNDEF)
+    }
+    let v: Slot = vm.stack[mark]
+    vm.stack.truncate(mark)
+    .Some(v)
+}
+
+/// Calls `cb` with the two arguments `for..of`-adjacent built-in walks pass: `(element, index)`
+/// for `forEach`/`map`/`filter`, `(value, key)` for a reducer's first turn. `.None` when the
+/// callback raised, or when it needs the general call path.
+fn vm_call_fast2(mut vm: Vm, cb: VmFastCb, a0: Slot, a1: Slot) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    vm_call_fast_argc(mut vm, cb, 2u64, a0, a1, SLOT_UNDEF, SLOT_UNDEF)
+}
+
+/// Calls `cb` with `(value, index, array)`, the shape every array walk's callback takes.
+fn vm_call_fast3(mut vm: Vm, cb: VmFastCb, a0: Slot, a1: Slot, a2: Slot) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    vm_call_fast_argc(mut vm, cb, 3u64, a0, a1, a2, SLOT_UNDEF)
+}
+
+/// Calls `cb` with `(accumulator, value, index, array)`, the shape `reduce` calls.
+fn vm_call_fast4(mut vm: Vm, cb: VmFastCb, a0: Slot, a1: Slot, a2: Slot, a3: Slot) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    vm_call_fast_argc(mut vm, cb, 4u64, a0, a1, a2, a3)
+}
+
+/// The leaf-callback executor: runs the plain scalar instructions of the frame just pushed at
+/// index `stop` (prototype `at`, locals at `base`) itself, with no per-instruction fetch from
+/// `vm_exec_loop`, no batch accounting and no frame bookkeeping, and answers `.true` when the
+/// callback returned.
+///
+/// It answers `.false` on the first instruction it does not handle - and on a clock budget or a
+/// nearly spent step budget - after putting the frame's `pc` back on that very instruction and
+/// leaving the operand stack exactly as it was, so `vm_exec_loop` re-runs it through the one
+/// implementation it has always had. A callback of any shape therefore keeps its exact
+/// semantics: the shortcut only ever replaces the dispatching of a numeric expression, a local
+/// read or a comparison, never the meaning of one.
+priv fn vm_exec_fast_cb(mut vm: Vm, stop: u64, at: u64, base: u64) -> bool {
+    // A wall-clock or slice budget is charged in the dispatch loop's batches, which is the only
+    // place that knows how to stop a run on one: both budgets leave the whole callback to it.
+    if vm.limits.has_timeout_ms || vm.limits.has_slice_ms {
+        return false
+    }
+    // With `maxSteps` set, the run only takes the shortcut when the whole guard band still fits
+    // inside the budget, so it can never execute an instruction the limit would have stopped on.
+    if vm.limits.has_max_steps {
+        if vm.steps >= vm.limits.max_steps {
+            return false
+        }
+        if vm.limits.max_steps - vm.steps <= VM_FAST_CB_STEPS {
+            return false
+        }
+    }
+    // `pc` is the index of the next instruction and, because every instruction is one step, the
+    // number of them already run: a bail takes one back (`pc -= 1`) and the tail hands that
+    // instruction to the loop, so a handover charges and resumes exactly where it stopped.
+    let code_len: u64 = vm.program.protos[at].code.len()
+    let pc: u64 = 0u64
+    while pc < VM_FAST_CB_STEPS {
+        if pc >= code_len {
+            // Falling off the end of the code is the loop's own `return undefined`; compiled code
+            // never does it (every prototype ends in a return) and it is left to the loop here.
+            break
+        }
+        let ins: Inst = vm.program.protos[at].code[pc]
+        let op: u8 = ins.op
+        let a: u32 = ins.a
+        let b: u32 = ins.b
+        pc += 1u64
+        match op {
+            1u8 => { // OP_POP
+                // The same in-place truncate the dispatch loop makes: one length test and one
+                // store, with no call and no return slot.
+                let n: u64 = vm.stack.len()
+                if n > 0u64 {
+                    vm.stack.truncate(n - 1u64)
+                }
+            }
+            6u8 => { // OP_UNDEF
+                vm.stack.push(SLOT_UNDEF)
+            }
+            8u8 => { // OP_TRUE
+                vm.stack.push(SLOT_TRUE)
+            }
+            9u8 => { // OP_FALSE
+                vm.stack.push(SLOT_FALSE)
+            }
+            11u8 => { // OP_INT
+                vm.stack.push(val_int(a.to_i32()))
+            }
+            12u8 => { // OP_CONST
+                let idx: u64 = a.to_u64()
+                let v: Slot = SLOT_UNDEF
+                if idx < vm.program.consts.len() {
+                    v = vm.program.consts[idx]
+                }
+                vm.stack.push(v)
+            }
+            17u8 => { // OP_GET_LOCAL
+                let slot: u64 = base + a.to_u64()
+                if slot >= vm.stack.len() {
+                    pc -= 1u64
+                    break
+                }
+                vm.stack.push(vm.stack[slot])
+            }
+            87u8 => { // OP_NEG
+                let n: u64 = vm.stack.len()
+                if n < 1u64 {
+                    pc -= 1u64
+                    break
+                }
+                let v: Slot = vm.stack[n - 1u64]
+                if !vm_val_is_num(v) {
+                    pc -= 1u64
+                    break
+                }
+                vm.stack[n - 1u64] = vm_val_num(-vm_val_as_num(v))
+            }
+            89u8 => { // OP_NOT
+                // Truthiness never allocates and never throws for any value, so the whole
+                // operator is the one test `ops_truthy` makes.
+                let n: u64 = vm.stack.len()
+                if n < 1u64 {
+                    pc -= 1u64
+                    break
+                }
+                let v: Slot = vm.stack[n - 1u64]
+                vm.stack[n - 1u64] = val_bool(!ops_truthy(vm, v))
+            }
+            67u8 => { // OP_ADD
+                let n: u64 = vm.stack.len()
+                if n < 2u64 {
+                    pc -= 1u64
+                    break
+                }
+                let lhs: Slot = vm.stack[n - 2u64]
+                let rhs: Slot = vm.stack[n - 1u64]
+                if !vm_val_is_num(lhs) || !vm_val_is_num(rhs) {
+                    pc -= 1u64
+                    break
+                }
+                vm.stack[n - 2u64] = vm_val_num(vm_val_as_num(lhs) + vm_val_as_num(rhs))
+                vm.stack.truncate(n - 1u64)
+            }
+            68u8 => { // OP_SUB
+                let n: u64 = vm.stack.len()
+                if n < 2u64 {
+                    pc -= 1u64
+                    break
+                }
+                let lhs: Slot = vm.stack[n - 2u64]
+                let rhs: Slot = vm.stack[n - 1u64]
+                if !vm_val_is_num(lhs) || !vm_val_is_num(rhs) {
+                    pc -= 1u64
+                    break
+                }
+                vm.stack[n - 2u64] = vm_val_num(vm_val_as_num(lhs) - vm_val_as_num(rhs))
+                vm.stack.truncate(n - 1u64)
+            }
+            69u8 => { // OP_MUL
+                let n: u64 = vm.stack.len()
+                if n < 2u64 {
+                    pc -= 1u64
+                    break
+                }
+                let lhs: Slot = vm.stack[n - 2u64]
+                let rhs: Slot = vm.stack[n - 1u64]
+                if !vm_val_is_num(lhs) || !vm_val_is_num(rhs) {
+                    pc -= 1u64
+                    break
+                }
+                vm.stack[n - 2u64] = vm_val_num(vm_val_as_num(lhs) * vm_val_as_num(rhs))
+                vm.stack.truncate(n - 1u64)
+            }
+            70u8 => { // OP_DIV
+                let n: u64 = vm.stack.len()
+                if n < 2u64 {
+                    pc -= 1u64
+                    break
+                }
+                let lhs: Slot = vm.stack[n - 2u64]
+                let rhs: Slot = vm.stack[n - 1u64]
+                if !vm_val_is_num(lhs) || !vm_val_is_num(rhs) {
+                    pc -= 1u64
+                    break
+                }
+                vm.stack[n - 2u64] = vm_val_num(vm_val_as_num(lhs) / vm_val_as_num(rhs))
+                vm.stack.truncate(n - 1u64)
+            }
+            71u8 => { // OP_MOD
+                let n: u64 = vm.stack.len()
+                if n < 2u64 {
+                    pc -= 1u64
+                    break
+                }
+                let lhs: Slot = vm.stack[n - 2u64]
+                let rhs: Slot = vm.stack[n - 1u64]
+                if !vm_val_is_num(lhs) || !vm_val_is_num(rhs) {
+                    pc -= 1u64
+                    break
+                }
+                vm.stack[n - 2u64] = vm_val_num(vm_mod_f64(vm_val_as_num(lhs), vm_val_as_num(rhs)))
+                vm.stack.truncate(n - 1u64)
+            }
+            79u8 => { // OP_EQ
+                let n: u64 = vm.stack.len()
+                if n < 2u64 {
+                    pc -= 1u64
+                    break
+                }
+                let lhs: Slot = vm.stack[n - 2u64]
+                let rhs: Slot = vm.stack[n - 1u64]
+                if !vm_val_is_num(lhs) || !vm_val_is_num(rhs) {
+                    pc -= 1u64
+                    break
+                }
+                vm.stack[n - 2u64] = val_bool(vm_val_as_num(lhs) == vm_val_as_num(rhs))
+                vm.stack.truncate(n - 1u64)
+            }
+            80u8 => { // OP_NE
+                let n: u64 = vm.stack.len()
+                if n < 2u64 {
+                    pc -= 1u64
+                    break
+                }
+                let lhs: Slot = vm.stack[n - 2u64]
+                let rhs: Slot = vm.stack[n - 1u64]
+                if !vm_val_is_num(lhs) || !vm_val_is_num(rhs) {
+                    pc -= 1u64
+                    break
+                }
+                vm.stack[n - 2u64] = val_bool(vm_val_as_num(lhs) != vm_val_as_num(rhs))
+                vm.stack.truncate(n - 1u64)
+            }
+            81u8 => { // OP_STRICT_EQ
+                let n: u64 = vm.stack.len()
+                if n < 2u64 {
+                    pc -= 1u64
+                    break
+                }
+                let lhs: Slot = vm.stack[n - 2u64]
+                let rhs: Slot = vm.stack[n - 1u64]
+                if !vm_val_is_num(lhs) || !vm_val_is_num(rhs) {
+                    pc -= 1u64
+                    break
+                }
+                vm.stack[n - 2u64] = val_bool(vm_val_as_num(lhs) == vm_val_as_num(rhs))
+                vm.stack.truncate(n - 1u64)
+            }
+            82u8 => { // OP_STRICT_NE
+                let n: u64 = vm.stack.len()
+                if n < 2u64 {
+                    pc -= 1u64
+                    break
+                }
+                let lhs: Slot = vm.stack[n - 2u64]
+                let rhs: Slot = vm.stack[n - 1u64]
+                if !vm_val_is_num(lhs) || !vm_val_is_num(rhs) {
+                    pc -= 1u64
+                    break
+                }
+                vm.stack[n - 2u64] = val_bool(vm_val_as_num(lhs) != vm_val_as_num(rhs))
+                vm.stack.truncate(n - 1u64)
+            }
+            83u8 => { // OP_LT
+                let n: u64 = vm.stack.len()
+                if n < 2u64 {
+                    pc -= 1u64
+                    break
+                }
+                let lhs: Slot = vm.stack[n - 2u64]
+                let rhs: Slot = vm.stack[n - 1u64]
+                if !vm_val_is_num(lhs) || !vm_val_is_num(rhs) {
+                    pc -= 1u64
+                    break
+                }
+                vm.stack[n - 2u64] = val_bool(vm_val_as_num(lhs) < vm_val_as_num(rhs))
+                vm.stack.truncate(n - 1u64)
+            }
+            84u8 => { // OP_LE
+                let n: u64 = vm.stack.len()
+                if n < 2u64 {
+                    pc -= 1u64
+                    break
+                }
+                let lhs: Slot = vm.stack[n - 2u64]
+                let rhs: Slot = vm.stack[n - 1u64]
+                if !vm_val_is_num(lhs) || !vm_val_is_num(rhs) {
+                    pc -= 1u64
+                    break
+                }
+                vm.stack[n - 2u64] = val_bool(vm_val_as_num(lhs) <= vm_val_as_num(rhs))
+                vm.stack.truncate(n - 1u64)
+            }
+            85u8 => { // OP_GT
+                let n: u64 = vm.stack.len()
+                if n < 2u64 {
+                    pc -= 1u64
+                    break
+                }
+                let lhs: Slot = vm.stack[n - 2u64]
+                let rhs: Slot = vm.stack[n - 1u64]
+                if !vm_val_is_num(lhs) || !vm_val_is_num(rhs) {
+                    pc -= 1u64
+                    break
+                }
+                vm.stack[n - 2u64] = val_bool(vm_val_as_num(lhs) > vm_val_as_num(rhs))
+                vm.stack.truncate(n - 1u64)
+            }
+            86u8 => { // OP_GE
+                let n: u64 = vm.stack.len()
+                if n < 2u64 {
+                    pc -= 1u64
+                    break
+                }
+                let lhs: Slot = vm.stack[n - 2u64]
+                let rhs: Slot = vm.stack[n - 1u64]
+                if !vm_val_is_num(lhs) || !vm_val_is_num(rhs) {
+                    pc -= 1u64
+                    break
+                }
+                vm.stack[n - 2u64] = val_bool(vm_val_as_num(lhs) >= vm_val_as_num(rhs))
+                vm.stack.truncate(n - 1u64)
+            }
+            102u8 => { // OP_ADD_I
+                let n: u64 = vm.stack.len()
+                if n < 1u64 {
+                    pc -= 1u64
+                    break
+                }
+                let rhs: Slot = vm.stack[n - 1u64]
+                if !vm_val_is_num(rhs) {
+                    pc -= 1u64
+                    break
+                }
+                vm.stack[n - 1u64] = vm_val_num(vm_val_as_num(rhs) + a.to_i32().to_f64())
+            }
+            103u8 => { // OP_MUL_I
+                let n: u64 = vm.stack.len()
+                if n < 1u64 {
+                    pc -= 1u64
+                    break
+                }
+                let rhs: Slot = vm.stack[n - 1u64]
+                if !vm_val_is_num(rhs) {
+                    pc -= 1u64
+                    break
+                }
+                vm.stack[n - 1u64] = vm_val_num(vm_val_as_num(rhs) * a.to_i32().to_f64())
+            }
+            104u8 => { // OP_MOD_I
+                let n: u64 = vm.stack.len()
+                if n < 1u64 {
+                    pc -= 1u64
+                    break
+                }
+                let rhs: Slot = vm.stack[n - 1u64]
+                if !vm_val_is_num(rhs) {
+                    pc -= 1u64
+                    break
+                }
+                vm.stack[n - 1u64] = vm_val_num(vm_mod_f64(vm_val_as_num(rhs), a.to_i32().to_f64()))
+            }
+            137u8 => { // OP_SUB_I
+                let n: u64 = vm.stack.len()
+                if n < 1u64 {
+                    pc -= 1u64
+                    break
+                }
+                let rhs: Slot = vm.stack[n - 1u64]
+                if !vm_val_is_num(rhs) {
+                    pc -= 1u64
+                    break
+                }
+                vm.stack[n - 1u64] = vm_val_num(vm_val_as_num(rhs) - a.to_i32().to_f64())
+            }
+            138u8 => { // OP_DIV_I
+                let n: u64 = vm.stack.len()
+                if n < 1u64 {
+                    pc -= 1u64
+                    break
+                }
+                let rhs: Slot = vm.stack[n - 1u64]
+                if !vm_val_is_num(rhs) {
+                    pc -= 1u64
+                    break
+                }
+                vm.stack[n - 1u64] = vm_val_num(vm_val_as_num(rhs) / a.to_i32().to_f64())
+            }
+            139u8 => { // OP_GET_LOCAL2
+                let at1: u64 = base + a.to_u64()
+                let at2: u64 = base + b.to_u64()
+                let v1: Slot = SLOT_UNDEF
+                let v2: Slot = SLOT_UNDEF
+                if at1 < vm.stack.len() {
+                    v1 = vm.stack[at1]
+                }
+                if at2 < vm.stack.len() {
+                    v2 = vm.stack[at2]
+                }
+                vm.stack.push(v1)
+                vm.stack.push(v2)
+            }
+            147u8 => { // OP_ARITH_LOCALS
+                let kind: u32 = a & 0xffu32
+                let s1: u64 = base + ((a >> 8u32) & 0xfffu32).to_u64()
+                let s2: u64 = base + ((a >> 20u32) & 0xfffu32).to_u64()
+                let v1: Slot = SLOT_UNDEF
+                let v2: Slot = SLOT_UNDEF
+                if s1 < vm.stack.len() {
+                    v1 = vm.stack[s1]
+                }
+                if s2 < vm.stack.len() {
+                    v2 = vm.stack[s2]
+                }
+                if !vm_val_is_num(v1) || !vm_val_is_num(v2) {
+                    pc -= 1u64
+                    break
+                }
+                vm.stack.push(vm_val_num(vm_arith_num(kind, vm_val_as_num(v1), vm_val_as_num(v2))))
+            }
+            148u8 => { // OP_ARITH_LOCAL_R
+                let kind: u32 = a
+                let slot: u64 = base + b.to_u64()
+                let n: u64 = vm.stack.len()
+                if n < 1u64 || slot >= n {
+                    pc -= 1u64
+                    break
+                }
+                let top: Slot = vm.stack[n - 1u64]
+                let loc: Slot = vm.stack[slot]
+                if !vm_val_is_num(top) || !vm_val_is_num(loc) {
+                    pc -= 1u64
+                    break
+                }
+                vm.stack[n - 1u64] = vm_val_num(vm_arith_num(kind, vm_val_as_num(top), vm_val_as_num(loc)))
+            }
+            149u8 => { // OP_ARITH_LOCAL_L
+                let kind: u32 = a
+                let slot: u64 = base + b.to_u64()
+                let n: u64 = vm.stack.len()
+                if n < 1u64 || slot >= n {
+                    pc -= 1u64
+                    break
+                }
+                let top: Slot = vm.stack[n - 1u64]
+                let loc: Slot = vm.stack[slot]
+                if !vm_val_is_num(top) || !vm_val_is_num(loc) {
+                    pc -= 1u64
+                    break
+                }
+                vm.stack[n - 1u64] = vm_val_num(vm_arith_num(kind, vm_val_as_num(loc), vm_val_as_num(top)))
+            }
+            166u8 => { // OP_LOCAL_SUB_I
+                let v: Slot = vm.stack[base + a.to_u64()]
+                if !vm_val_is_num(v) {
+                    pc -= 1u64
+                    break
+                }
+                vm.stack.push(vm_val_num(vm_val_as_num(v) - b.to_i32().to_f64()))
+            }
+            167u8 => { // OP_LOCAL_MUL_I
+                let v: Slot = vm.stack[base + a.to_u64()]
+                if !vm_val_is_num(v) {
+                    pc -= 1u64
+                    break
+                }
+                vm.stack.push(vm_val_num(vm_val_as_num(v) * b.to_i32().to_f64()))
+            }
+            170u8 => { // OP_MUL_CONST
+                let n: u64 = vm.stack.len()
+                if n < 1u64 {
+                    pc -= 1u64
+                    break
+                }
+                let rhs: Slot = vm.stack[n - 1u64]
+                let k: Slot = SLOT_UNDEF
+                if a.to_u64() < vm.program.consts.len() {
+                    k = vm.program.consts[a.to_u64()]
+                }
+                if !vm_val_is_num(rhs) || !vm_val_is_num(k) {
+                    pc -= 1u64
+                    break
+                }
+                vm.stack[n - 1u64] = vm_val_num(vm_val_as_num(rhs) * vm_val_as_num(k))
+            }
+            171u8 => { // OP_LOCAL_MUL_CONST
+                let slot: u64 = base + a.to_u64()
+                if slot >= vm.stack.len() {
+                    pc -= 1u64
+                    break
+                }
+                let lv: Slot = vm.stack[slot]
+                let k: Slot = SLOT_UNDEF
+                if b.to_u64() < vm.program.consts.len() {
+                    k = vm.program.consts[b.to_u64()]
+                }
+                if !vm_val_is_num(lv) || !vm_val_is_num(k) {
+                    pc -= 1u64
+                    break
+                }
+                vm.stack.push(vm_val_num(vm_val_as_num(lv) * vm_val_as_num(k)))
+            }
+            116u8 => { // OP_RETURN
+                let v: Slot = vm_pop(mut vm)
+                let hbase: u64 = vm.frames[stop].hbase.to_u64()
+                if vm.handlers.len() > hbase {
+                    vm.handlers.truncate(hbase)
+                }
+                if base < vm.stack.len() {
+                    vm.stack[base] = v
+                    vm.stack.truncate(base + 1u64)
+                } else {
+                    vm.stack.push(v)
+                }
+                vm.frames.truncate(stop)
+                vm.steps += pc
+                return true
+            }
+            158u8 => { // OP_RETURN_LOCAL
+                let slot: u64 = base + a.to_u64()
+                if slot >= vm.stack.len() {
+                    pc -= 1u64
+                    break
+                }
+                let v: Slot = vm.stack[slot]
+                let hbase: u64 = vm.frames[stop].hbase.to_u64()
+                if vm.handlers.len() > hbase {
+                    vm.handlers.truncate(hbase)
+                }
+                if base < vm.stack.len() {
+                    vm.stack[base] = v
+                    vm.stack.truncate(base + 1u64)
+                } else {
+                    vm.stack.push(v)
+                }
+                vm.frames.truncate(stop)
+                vm.steps += pc
+                return true
+            }
+            _ => {
+                // Everything else - a call, a property read, a jump, a string - is the dispatch
+                // loop's and is re-run from this very instruction.
+                pc -= 1u64
+                break
+            }
+        }
+    }
+    // The frame is owed the exact accounting for a handover: `pc` is the instruction the loop
+    // must run next, and the instructions this executor really ran - a bail's one taken back
+    // above - are all the step counter is charged.
+    vm.frames[stop].pc = pc.to_u32()
+    vm.steps += pc
+    false
 }
 
 /// The cold half of `OP_CALL_UPVAL_1` / `OP_CALL_LOCAL_1`: `vm_exec_loop` pushes a plain
@@ -2241,6 +2969,14 @@ fn vm_gc_if_needed(mut vm: Vm) {
     // high forever; the walk here is already linear, so recalibrating costs nothing extra.
     let recount: u64 = prom_pending_recount(vm)
     vm.pending_promises = recount
+    // Without a `maxHeapBytes` budget nothing reads what the heap measures to: the second root
+    // walk, the byte measure and the comparison exist only to decide that one fatal diagnostic, so
+    // the collection is recorded with no measured size and the walk the collector just did is the
+    // last one. With a budget the full measurement stays exactly as it was.
+    if !vm.limits.has_max_heap_bytes {
+        let _: bool = gc_meter_record(mut vm.meter, 0u64, vm.heap.objs.len(), vm.strs.entries.len())
+        return
+    }
     let again: Vec<Slot> = vm_collect_roots(vm)
     let queued: u64 = vm_job_queue_bytes(vm)
     let measured: u64 = gc_measure_bytes(vm.heap, vm.strs, vm.cells, again, vm.log_bytes + queued)
@@ -3177,6 +3913,12 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
     let gen_fast_at: u64 = 0u64
     let gen_fast_clen: u64 = 0u64
     let gen_fast_cidx: u32 = 0u32
+    // The yield instruction the four registers above were derived from, so a body that comes back
+    // to the same `yield` of the same generator proves nothing twice. Nothing a collector or a
+    // helper can recycle reaches them - a prototype's code never changes and the closure index is
+    // compared again - so only a different generator, instruction or closure makes them stale, and
+    // the suspend arm tests all three.
+    vm.gen_fast_yield_pc = 0u64
     // One plain closure (`fib(n - 1)`) called again and again: its prototype, code length, local
     // count, closure index and `this` are fixed for as long as the closure is alive, so the run of
     // calls behind one is a compare and a frame push instead of an `objs`, `closures` and `protos`
@@ -3189,6 +3931,12 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
     let call_nlocals: u32 = 0u32
     let call_clen: u64 = 0u64
     let call_this: Slot = SLOT_UNDEF
+    // The last global a read resolved, kept here for the same reason: a global binding is an entry
+    // in `vm.globals` that nothing but a cold instruction (a `let`/`var`/assignment) can rebind,
+    // so a hit is one compare and a push. Every place that can run program code, write a global or
+    // collect empties it (`vm_loop_flush`), and a global that is uninitialised or missing is never
+    // cached at all.
+    vm.glob_cache_idx = TV_NO_OID
     while vm.frames.len() > stop {
         if frame_dirty {
             if vm.has_exception || vm.has_fatal {
@@ -3226,7 +3974,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
             // The batch boundary is where a collection runs: a recycled object id would make a
             // cached view name a different object, so the entries (and the cached generator step)
             // go before the collector and the budget check see anything.
-            vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+            vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
             if !vm_check_limits(mut vm, fuel_batch.to_u64()) {
                 fuel = fuel_batch
                 break
@@ -3256,7 +4004,12 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                 continue
             }
             1u8 => { // OP_POP
-                let _ = vm_pop(mut vm)
+                // One truncate, without the empty test, the return slot and the call: the loop
+                // owns the stack and an operand-pop of an empty stack is the no-op it always was.
+                let n: u64 = vm.stack.len()
+                if n > 0u64 {
+                    vm.stack.truncate(n - 1u64)
+                }
                 continue
             }
             2u8 => { // OP_DUP
@@ -3303,7 +4056,14 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                 continue
             }
             18u8 => { // OP_SET_LOCAL
-                let v: Slot = vm_pop(mut vm)
+                // Popped in place, exactly as `OP_POP` does it: the operand is read off the top
+                // and the slot given back, so the store costs no helper call and no temporary.
+                let n: u64 = vm.stack.len()
+                let v: Slot = SLOT_UNDEF
+                if n > 0u64 {
+                    v = vm.stack[n - 1u64]
+                    vm.stack.truncate(n - 1u64)
+                }
                 vm.stack[base + a.to_u64()] = v
                 continue
             }
@@ -3330,6 +4090,35 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                 vm.stack.push(v)
                 continue
             }
+            27u8 => { // OP_GET_GLOBAL
+                // The binding the last read resolved, still in its binding slot: a compare and a
+                // push. A global declaration, an assignment, a helper that runs program code or a
+                // collection empties this loop's entry, and an uninitialised or missing binding is
+                // never cached, so the fast path answers exactly what `vm.globals.lookup` would.
+                if a == vm.glob_cache_idx {
+                    vm.stack.push(vm.glob_cache_val)
+                    continue
+                }
+                vm.frames[fi].pc = pc.to_u32()
+                let idx: u64 = a.to_u64()
+                let name_id: u32 = ATOM_EMPTY
+                if idx < vm.program.globals.len() {
+                    name_id = vm.program.globals[idx]
+                }
+                let found: Option<Slot> = vm.globals.lookup(name_id)
+                if found is .Some(v) {
+                    if !val_is_uninit(v) {
+                        vm.glob_cache_idx = a
+                        vm.glob_cache_val = v
+                        vm.stack.push(v)
+                        continue
+                    }
+                }
+                // A binding that is missing or still uninitialised is the cold arm's exact
+                // `ReferenceError`, with the same name and the same text.
+                let nm: str = str_get_utf8(vm.strs, name_id)
+                vm_throw_ref(mut vm, "$nm is not defined.")
+            }
             29u8 => { // OP_THIS
                 let v: Slot = vm.frames[fi].this_val
                 if val_is_uninit(v) {
@@ -3346,11 +4135,26 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
             }
             // ---------------------------------------------------------------- properties and elements
             33u8 => { // OP_GET_PROP
-                let obj: Slot = vm_pop(mut vm)
-                // The site's inline cache answers an own data property of an ordinary object from
-                // the index it resolved last; every other shape takes `ops_get_prop`.
+                // Popped in place: the receiver is read off the top and the slot is given back, so
+                // the read costs no call and no temporary.
+                let n: u64 = vm.stack.len()
+                let obj: Slot = SLOT_UNDEF
+                if n > 0u64 {
+                    obj = vm.stack[n - 1u64]
+                    vm.stack.truncate(n - 1u64)
+                }
+                // The site's inline cache answers an own data property of an ordinary object, or an
+                // inherited data property, from the index it resolved last. That answer allocates
+                // nothing, throws nothing and runs no program code, so it keeps this loop's registers
+                // - the cached views, the cached call and the cached generator step - alive. Every
+                // other shape takes the general path below, flushed as before.
+                let hit: Option<Slot> = ops_try_prop_ic(mut vm, obj, a, b)
+                if hit is .Some(r) {
+                    vm.stack.push(r)
+                    continue
+                }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 let out: Option<Slot> = if b.to_u64() < vm.ic.len() {
                     ops_get_prop_ic(mut vm, obj, a, false, b)
                 } else {
@@ -3367,7 +4171,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                 let value: Slot = vm_pop(mut vm)
                 let obj: Slot = vm_pop(mut vm)
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 if b.to_u64() < vm.ic.len() {
                     let _ = ops_set_prop_ic(mut vm, obj, a, false, value, true, b)
                 } else {
@@ -3399,7 +4203,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     }
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 vm_slow_elem_get(mut vm, obj, key, keep)
                 if !vm.has_exception && !vm.has_fatal {
                     continue
@@ -3421,9 +4225,39 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     }
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 vm_slow_elem_set(mut vm, obj, key, value)
                 vm.stack.push(value)
+                if !vm.has_exception && !vm.has_fatal {
+                    continue
+                }
+            }
+            43u8 => { // OP_GET_METHOD
+                // `obj.m(...)`: the receiver stays where it is and the method is pushed over it, so
+                // the call site finds both. The receiver is only peeked, never popped, and a resolved
+                // data property (a method on the object, or one inherited from its prototype) keeps
+                // this loop's registers alive; anything else - an accessor, a proxy, a primitive -
+                // takes the flushed general path.
+                let n: u64 = vm.stack.len()
+                let obj: Slot = SLOT_UNDEF
+                if n > 0u64 {
+                    obj = vm.stack[n - 1u64]
+                    let hit: Option<Slot> = ops_try_prop_ic(mut vm, obj, a, b)
+                    if hit is .Some(r) {
+                        vm.stack.push(r)
+                        continue
+                    }
+                }
+                vm.frames[fi].pc = pc.to_u32()
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                let out: Option<Slot> = if b.to_u64() < vm.ic.len() {
+                    ops_get_prop_ic(mut vm, obj, a, false, b)
+                } else {
+                    ops_get_prop(mut vm, obj, a, false)
+                }
+                if out is .Some(r) {
+                    vm.stack.push(r)
+                }
                 if !vm.has_exception && !vm.has_fatal {
                     continue
                 }
@@ -3442,7 +4276,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 vm_slow_bin_arith(mut vm, op, n, lhs, rhs)
                 if !vm.has_exception && !vm.has_fatal {
                     continue
@@ -3461,7 +4295,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 vm_slow_bin_arith(mut vm, op, n, lhs, rhs)
                 if !vm.has_exception && !vm.has_fatal {
                     continue
@@ -3480,7 +4314,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 vm_slow_bin_arith(mut vm, op, n, lhs, rhs)
                 if !vm.has_exception && !vm.has_fatal {
                     continue
@@ -3499,7 +4333,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 vm_slow_bin_arith(mut vm, op, n, lhs, rhs)
                 if !vm.has_exception && !vm.has_fatal {
                     continue
@@ -3518,7 +4352,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 vm_slow_bin_cmp(mut vm, op, n, lhs, rhs)
                 if !vm.has_exception && !vm.has_fatal {
                     continue
@@ -3537,7 +4371,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 vm_slow_bin_cmp(mut vm, op, n, lhs, rhs)
                 if !vm.has_exception && !vm.has_fatal {
                     continue
@@ -3556,7 +4390,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 vm_slow_bin_cmp(mut vm, op, n, lhs, rhs)
                 if !vm.has_exception && !vm.has_fatal {
                     continue
@@ -3575,10 +4409,50 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 vm_slow_bin_cmp(mut vm, op, n, lhs, rhs)
                 if !vm.has_exception && !vm.has_fatal {
                     continue
+                }
+            }
+            95u8 => { // OP_CONCAT
+                let n: u64 = vm.stack.len()
+                if n >= 2u64 {
+                    let lhs: Slot = vm.stack[n - 2u64]
+                    let rhs: Slot = vm.stack[n - 1u64]
+                    // The two shapes a string builder spends its time in: two strings joined, and a
+                    // string joined with an integer, whose decimal spelling is written straight into
+                    // the grow arena instead of being formed and then copied. Both are exactly what
+                    // `ops_to_string` answers for the two operands, and what `str_concat` then joins,
+                    // so the result - and every allocation the heap budget counts - is the one the
+                    // general path produces.
+                    if val_is_str(lhs) && val_is_str(rhs) {
+                        let joined: u32 = str_concat(mut vm.strs, val_as_id(lhs), val_as_id(rhs))
+                        vm.stack[n - 2u64] = val_str(joined)
+                        vm.stack.truncate(n - 1u64)
+                        continue
+                    }
+                    if val_is_str(lhs) && vm_val_is_num(rhs) {
+                        let x: f64 = vm_val_as_num(rhs)
+                        if x >= -2147483648.0f64 && x <= 2147483647.0f64 && x.trunc() == x {
+                            let joined: u32 = str_concat_str_i64(mut vm.strs, val_as_id(lhs), x.to_i64())
+                            vm.stack[n - 2u64] = val_str(joined)
+                            vm.stack.truncate(n - 1u64)
+                            continue
+                        }
+                    }
+                }
+                // A value that is not a string takes ToString, which can run program code for an
+                // object: the instruction goes back to `vm_exec_cold` whole, with the operands still
+                // on the stack, after the batch is settled the way every cold instruction settles it.
+                vm.frames[fi].pc = pc.to_u32()
+                let st: (u32, u32) = vm_fuel_settle(mut vm, fuel_batch, fuel)
+                fuel_batch = st.0
+                fuel = st.1
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                let cold: u8 = vm_exec_cold(mut vm, ins, fi, base)
+                if cold == 1u8 {
+                    frame_dirty = true
                 }
             }
             // ---------------------------------------------------------------- fused local traffic
@@ -3593,7 +4467,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 vm_slow_local_arith(mut vm, OP_ADD, slot, cur, val_int(1i32))
                 if !vm.has_exception && !vm.has_fatal {
                     continue
@@ -3610,7 +4484,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 vm_slow_local_arith(mut vm, OP_SUB, slot, cur, val_int(1i32))
                 if !vm.has_exception && !vm.has_fatal {
                     continue
@@ -3628,7 +4502,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 vm_slow_local_arith(mut vm, OP_ADD, slot, cur, val_num(step))
                 if !vm.has_exception && !vm.has_fatal {
                     continue
@@ -3646,7 +4520,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 vm_slow_local_arith(mut vm, OP_SUB, slot, cur, val_num(step))
                 if !vm.has_exception && !vm.has_fatal {
                     continue
@@ -3664,7 +4538,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 vm_slow_top_arith(mut vm, OP_ADD, n, rhs, val_num(step))
                 if !vm.has_exception && !vm.has_fatal {
                     continue
@@ -3682,7 +4556,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 vm_slow_top_arith(mut vm, OP_MUL, n, rhs, val_num(step))
                 if !vm.has_exception && !vm.has_fatal {
                     continue
@@ -3696,11 +4570,20 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                 }
                 let rhs: Slot = vm.stack[n - 1u64]
                 if vm_val_is_num(rhs) {
-                    vm.stack[n - 1u64] = vm_val_num(vm_mod_f64(vm_val_as_num(rhs), step))
+                    // A positive integer against a positive integer step: the remainder is exact
+                    // in `f64`, and `x - trunc(x / step) * step` is the very integer `vm_mod_f64`
+                    // reduces to, without the helper's sign and range checks. `x > 0.0` keeps
+                    // `-0.0` (whose remainder is `-0.0`) on the helper.
+                    let x: f64 = vm_val_as_num(rhs)
+                    if x > 0.0f64 && step > 0.0f64 && x < 4294967296.0f64 && x.trunc() == x {
+                        vm.stack[n - 1u64] = vm_val_num(x - (x / step).trunc() * step)
+                        continue
+                    }
+                    vm.stack[n - 1u64] = vm_val_num(vm_mod_f64(x, step))
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 vm_slow_top_arith(mut vm, OP_MOD, n, rhs, val_num(step))
                 if !vm.has_exception && !vm.has_fatal {
                     continue
@@ -3718,7 +4601,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 vm_slow_top_arith(mut vm, OP_SUB, n, rhs, val_num(step))
                 if !vm.has_exception && !vm.has_fatal {
                     continue
@@ -3776,7 +4659,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 let keep: bool = vm_slow_cmp(mut vm, BC_CMP_LT, v1, v2)
                 if !vm.has_exception && !vm.has_fatal {
                     if !keep {
@@ -3803,7 +4686,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 let keep: bool = vm_slow_cmp(mut vm, BC_CMP_LE, v1, v2)
                 if !vm.has_exception && !vm.has_fatal {
                     if !keep {
@@ -3826,7 +4709,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 let out: Option<Slot> = ops_add(mut vm, vi, val_int(1i32))
                 if out is .Some(r) {
                     vm.stack[islot] = r
@@ -3853,7 +4736,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 let out: Option<Slot> = ops_add(mut vm, vi, val_int(1i32))
                 if out is .Some(r) {
                     vm.stack[islot] = r
@@ -3880,7 +4763,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 let out: Option<Slot> = ops_add(mut vm, vi, val_int(1i32))
                 if out is .Some(r) {
                     vm.stack[islot] = r
@@ -3907,7 +4790,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 let out: Option<Slot> = ops_add(mut vm, vi, val_int(1i32))
                 if out is .Some(r) {
                     vm.stack[islot] = r
@@ -3947,7 +4830,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 let keep: bool = vm_slow_cmp(mut vm, cmp, v, val_num(limit))
                 if !vm.has_exception && !vm.has_fatal {
                     if !keep {
@@ -3967,11 +4850,28 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                 let top: Slot = vm.stack[n - 1u64]
                 let loc: Slot = vm.stack[slot]
                 if vm_val_is_num(top) && vm_val_is_num(loc) {
-                    vm.stack[n - 1u64] = vm_val_num(vm_arith_num(kind, vm_val_as_num(top), vm_val_as_num(loc)))
+                    // `vm_arith_num` for this kind, inline: the operators are the same four
+                    // compares and one arithmetic instruction, minus the call the helper costs.
+                    let x: f64 = vm_val_as_num(top)
+                    let y: f64 = vm_val_as_num(loc)
+                    let r: f64 = if kind == BC_ARITH_ADD {
+                        x + y
+                    } else if kind == BC_ARITH_SUB {
+                        x - y
+                    } else if kind == BC_ARITH_MUL {
+                        x * y
+                    } else if kind == BC_ARITH_DIV {
+                        x / y
+                    } else if kind == BC_ARITH_MOD {
+                        vm_mod_f64(x, y)
+                    } else {
+                        x + y
+                    }
+                    vm.stack[n - 1u64] = vm_val_num(r)
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 vm_slow_arith_top(mut vm, kind, n, top, loc)
                 if !vm.has_exception && !vm.has_fatal {
                     continue
@@ -3987,18 +4887,41 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                 let top: Slot = vm.stack[n - 1u64]
                 let loc: Slot = vm.stack[slot]
                 if vm_val_is_num(top) && vm_val_is_num(loc) {
-                    vm.stack[n - 1u64] = vm_val_num(vm_arith_num(kind, vm_val_as_num(loc), vm_val_as_num(top)))
+                    // The read half's inline arithmetic with the operands the other way around.
+                    let x: f64 = vm_val_as_num(loc)
+                    let y: f64 = vm_val_as_num(top)
+                    let r: f64 = if kind == BC_ARITH_ADD {
+                        x + y
+                    } else if kind == BC_ARITH_SUB {
+                        x - y
+                    } else if kind == BC_ARITH_MUL {
+                        x * y
+                    } else if kind == BC_ARITH_DIV {
+                        x / y
+                    } else if kind == BC_ARITH_MOD {
+                        vm_mod_f64(x, y)
+                    } else {
+                        x + y
+                    }
+                    vm.stack[n - 1u64] = vm_val_num(r)
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 vm_slow_arith_top(mut vm, kind, n, loc, top)
                 if !vm.has_exception && !vm.has_fatal {
                     continue
                 }
             }
             150u8 => { // OP_ADD_LOCAL
-                let rhs: Slot = vm_pop(mut vm)
+                // The operand is taken off the top in place; the local is below it either way, so
+                // the truncate cannot move it.
+                let n: u64 = vm.stack.len()
+                let rhs: Slot = SLOT_UNDEF
+                if n > 0u64 {
+                    rhs = vm.stack[n - 1u64]
+                    vm.stack.truncate(n - 1u64)
+                }
                 let slot: u64 = base + a.to_u64()
                 let cur: Slot = vm.stack[slot]
                 if vm_val_is_num(cur) && vm_val_is_num(rhs) {
@@ -4006,7 +4929,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 vm_slow_local_arith(mut vm, OP_ADD, slot, cur, rhs)
                 if !vm.has_exception && !vm.has_fatal {
                     continue
@@ -4025,14 +4948,29 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                 }
                 let akind: u32 = if kind >= BC_LSTORE_ADD_I { kind - BC_LSTORE_ADD_I } else { kind }
                 if vm_val_is_num(v1) && vm_val_is_num(v2) {
-                    let res: Slot = vm_val_num(vm_arith_num(akind, vm_val_as_num(v1), vm_val_as_num(v2)))
+                    // `vm_arith_num` for this kind, inline: the same three compares and one
+                    // arithmetic instruction, minus the call the helper costs.
+                    let x: f64 = vm_val_as_num(v1)
+                    let y: f64 = vm_val_as_num(v2)
+                    let r: f64 = if akind == BC_ARITH_SUB {
+                        x - y
+                    } else if akind == BC_ARITH_MUL {
+                        x * y
+                    } else if akind == BC_ARITH_DIV {
+                        x / y
+                    } else if akind == BC_ARITH_MOD {
+                        vm_mod_f64(x, y)
+                    } else {
+                        x + y
+                    }
+                    let res: Slot = vm_val_num(r)
                     if dslot < vm.stack.len() {
                         vm.stack[dslot] = res
                     }
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 let out: Option<Slot> = vm_slow_arith_value(mut vm, akind, v1, v2)
                 if out is .Some(r) {
                     vm.stack[dslot] = r
@@ -4043,16 +4981,11 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
             }
             // ---------------------------------------------------------------- fused element access
             152u8 => { // OP_GET_ELEM_LOCAL_OFF
-                let aslot: u64 = base + (a & 0xffffu32).to_u64()
-                let islot: u64 = base + (a >> 16u32).to_u64()
-                let arr: Slot = SLOT_UNDEF
-                let iv: Slot = SLOT_UNDEF
-                if aslot < vm.stack.len() {
-                    arr = vm.stack[aslot]
-                }
-                if islot < vm.stack.len() {
-                    iv = vm.stack[islot]
-                }
+                // Both slots are compiled locals of this frame and the frame was pushed with all of
+                // them, so the read needs no second bounds test - the same reason `OP_GET_LOCAL`
+                // takes none.
+                let arr: Slot = vm.stack[base + (a & 0xffffu32).to_u64()]
+                let iv: Slot = vm.stack[base + (a >> 16u32).to_u64()]
                 // The index is `iv + b`, and `b` is zero in every plain `a[i]` kernel, so the offset
                 // only enters the arithmetic when it is not: no `+ 0.0` per read, and the integer
                 // test is inline so the common index never leaves a `Option<u64>` behind. The
@@ -4066,7 +4999,10 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                             if val_is_obj(arr) && val_as_id(arr) == c.oid0 && i < c.len0 {
                                 let data: [u8] = vm.heap.storages[c.st0].data.view_of()
                                 let at: u64 = c.off0 + (i << 2u64)
-                                if at <= data.len && 4u64 <= data.len - at {
+                                // `i < c.len0` with a typed view's element count caps `i << 2` at
+                                // 2^32, and `c.off0` is a byte offset inside the storage, so
+                                // `at + 4` cannot wrap: one compare proves all four bytes are there.
+                                if at + 4u64 <= data.len {
                                     let v: Slot = vm_val_num(std.f32.from_bits(heap_load_u32_le(data, at)).to_f64())
                                     vm.stack.push(v)
                                     continue
@@ -4081,9 +5017,8 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     }
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
-                let off: f64 = b.to_f64()
-                let key: Option<Slot> = vm_elem_key_add(mut vm, iv, off)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                let key: Option<Slot> = if b == 0u32 { .Some(iv) } else { vm_elem_key_add(mut vm, iv, b.to_f64()) }
                 if key is .Some(k) {
                     let out: Option<Slot> = ops_get_elem(mut vm, arr, k)
                     if out is .Some(r) {
@@ -4095,17 +5030,16 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                 }
             }
             153u8 => { // OP_SET_ELEM_LOCAL_OFF
-                let aslot: u64 = base + (a & 0xffffu32).to_u64()
-                let islot: u64 = base + (a >> 16u32).to_u64()
-                let arr: Slot = SLOT_UNDEF
-                let iv: Slot = SLOT_UNDEF
-                if aslot < vm.stack.len() {
-                    arr = vm.stack[aslot]
+                // The read half's two unchecked local reads, for the same reason: both slots are
+                // compiled locals the frame was pushed with.
+                let arr: Slot = vm.stack[base + (a & 0xffffu32).to_u64()]
+                let iv: Slot = vm.stack[base + (a >> 16u32).to_u64()]
+                let sn: u64 = vm.stack.len()
+                let value: Slot = SLOT_UNDEF
+                if sn > 0u64 {
+                    value = vm.stack[sn - 1u64]
+                    vm.stack.truncate(sn - 1u64)
                 }
-                if islot < vm.stack.len() {
-                    iv = vm.stack[islot]
-                }
-                let value: Slot = vm_pop(mut vm)
                 // The write half of the read above: the offset joins the index only when it is not
                 // zero, the integer test is inline, and the most-recently-used view's store is one
                 // unaligned 32-bit write of the number's bits, exactly as `vm_tv_set` does it.
@@ -4117,7 +5051,9 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                             if val_is_num(value) && val_is_obj(arr) && val_as_id(arr) == c.oid0 && i < c.len0 {
                                 let data_len: u64 = vm.heap.storages[c.st0].data.len()
                                 let at: u64 = c.off0 + (i << 2u64)
-                                if at <= data_len && 4u64 <= data_len - at {
+                                // As in the read above, `at + 4` cannot wrap for a cached view, so
+                                // the one compare proves the whole word is inside the storage.
+                                if at + 4u64 <= data_len {
                                     let bits: u32 = vm_val_as_num(value).to_f32().to_bits()
                                     heap_store_u32_le(mut vm.heap.storages[c.st0].data.slice_mut(0u64, data_len), at, bits)
                                     continue
@@ -4130,9 +5066,8 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     }
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
-                let off: f64 = b.to_f64()
-                let key: Option<Slot> = vm_elem_key_add(mut vm, iv, off)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                let key: Option<Slot> = if b == 0u32 { .Some(iv) } else { vm_elem_key_add(mut vm, iv, b.to_f64()) }
                 if key is .Some(k) {
                     let _: bool = ops_set_elem(mut vm, arr, k, value)
                 }
@@ -4164,7 +5099,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     }
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 let key: Option<Slot> = vm_elem_key_scale(mut vm, iv, scale, off)
                 if key is .Some(k) {
                     let out: Option<Slot> = ops_get_elem(mut vm, arr, k)
@@ -4199,7 +5134,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     }
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 let key: Option<Slot> = vm_elem_key_scale(mut vm, iv, scale, off)
                 if key is .Some(k) {
                     let _: bool = ops_set_elem(mut vm, arr, k, value)
@@ -4236,7 +5171,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     }
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 let key: Option<Slot> = vm_elem_key_stride(mut vm, iv, stride, jv)
                 if key is .Some(k) {
                     let out: Option<Slot> = ops_get_elem(mut vm, arr, k)
@@ -4275,7 +5210,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     }
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 let key: Option<Slot> = vm_elem_key_stride(mut vm, iv, stride, jv)
                 if key is .Some(k) {
                     let _: bool = ops_set_elem(mut vm, arr, k, value)
@@ -4311,8 +5246,16 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                         continue
                     }
                 }
+                // A resolved data property - the receiver's own, or one inherited from its
+                // prototype - answers here without flushing the caches, exactly as `OP_GET_PROP`
+                // does it; an accessor, a proxy, a primitive or a miss takes the general path.
+                let hit: Option<Slot> = ops_try_prop_ic(mut vm, obj, a, ic)
+                if hit is .Some(r) {
+                    vm.stack.push(r)
+                    continue
+                }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 let out: Option<Slot> = if ic.to_u64() < vm.ic.len() {
                     ops_get_prop_ic(mut vm, obj, a, false, ic)
                 } else {
@@ -4325,11 +5268,63 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
             }
-            162u8 => { // OP_SET_LOCAL_DROP
-                let v: Slot = vm_pop(mut vm)
+            160u8 => { // OP_STR_APPEND_LOCAL
+                let n: u64 = vm.stack.len()
                 let slot: u64 = base + a.to_u64()
-                if slot < vm.stack.len() {
-                    vm.stack[slot] = v
+                // The builder is a local and the appended value is on top of it, so both are proved
+                // before either is read: `slot + 1 < n` is the `slot < vm.stack.len()` the general
+                // path tests once the value is popped, said without popping first.
+                if n >= 1u64 && slot + 1u64 < n {
+                    let cur: Slot = vm.stack[slot]
+                    let rhs: Slot = vm.stack[n - 1u64]
+                    // A numeric accumulator, then the two string-builder shapes: a string appended
+                    // to a string, and an integer appended to a string, whose digits are written
+                    // into the grow arena where the text already lives. Each is exactly what
+                    // `ops_add` answers for the pair, and what the heap budget counts for it.
+                    if vm_val_is_num(cur) && vm_val_is_num(rhs) {
+                        vm.stack[slot] = vm_val_num(vm_val_as_num(cur) + vm_val_as_num(rhs))
+                        vm.stack.truncate(n - 1u64)
+                        continue
+                    }
+                    if val_is_str(cur) && val_is_str(rhs) {
+                        let joined: u32 = str_concat(mut vm.strs, val_as_id(cur), val_as_id(rhs))
+                        vm.stack[slot] = val_str(joined)
+                        vm.stack.truncate(n - 1u64)
+                        continue
+                    }
+                    if val_is_str(cur) && vm_val_is_num(rhs) {
+                        let x: f64 = vm_val_as_num(rhs)
+                        if x >= -2147483648.0f64 && x <= 2147483647.0f64 && x.trunc() == x {
+                            let joined: u32 = str_concat_str_i64(mut vm.strs, val_as_id(cur), x.to_i64())
+                            vm.stack[slot] = val_str(joined)
+                            vm.stack.truncate(n - 1u64)
+                            continue
+                        }
+                    }
+                }
+                // Every other pair is the general `+` - coercion, objects, symbols - and is left to
+                // `vm_exec_cold` whole, batch settled and caches flushed as for any cold instruction.
+                vm.frames[fi].pc = pc.to_u32()
+                let st: (u32, u32) = vm_fuel_settle(mut vm, fuel_batch, fuel)
+                fuel_batch = st.0
+                fuel = st.1
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                let cold: u8 = vm_exec_cold(mut vm, ins, fi, base)
+                if cold == 1u8 {
+                    frame_dirty = true
+                }
+            }
+            162u8 => { // OP_SET_LOCAL_DROP
+                // Pop and store in one place: the value is read off the top, the top is given back
+                // and the local below it is written, with no call for the pop.
+                let n: u64 = vm.stack.len()
+                if n > 0u64 {
+                    let v: Slot = vm.stack[n - 1u64]
+                    vm.stack.truncate(n - 1u64)
+                    let slot: u64 = base + a.to_u64()
+                    if slot < vm.stack.len() {
+                        vm.stack[slot] = v
+                    }
                 }
                 continue
             }
@@ -4345,7 +5340,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 let out: Option<Slot> = ops_get_elem(mut vm, arr, val_num(b.to_f64()))
                 if out is .Some(r) {
                     vm.stack.push(r)
@@ -4365,7 +5360,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 let _: bool = ops_set_elem(mut vm, arr, val_num(b.to_f64()), value)
                 if !vm.has_exception && !vm.has_fatal {
                     continue
@@ -4379,7 +5374,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 let out: Option<Slot> = ops_sub(mut vm, v, val_num(step))
                 if out is .Some(r) {
                     vm.stack.push(r)
@@ -4396,7 +5391,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 let out: Option<Slot> = ops_mul(mut vm, v, val_num(step))
                 if out is .Some(r) {
                     vm.stack.push(r)
@@ -4411,17 +5406,80 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     continue
                 }
                 let rhs: Slot = vm.stack[n - 1u64]
-                let k: Slot = SLOT_UNDEF
-                if a.to_u64() < vm.program.consts.len() {
-                    k = vm.program.consts[a.to_u64()]
-                }
+                // The operand is a constant index the compiler emitted, decoded once instead of
+                // twice, and read with the same range test `OP_CONST` makes.
+                let idx: u64 = a.to_u64()
+                let k: Slot = if idx < vm.program.consts.len() { vm.program.consts[idx] } else { SLOT_UNDEF }
                 if vm_val_is_num(rhs) && vm_val_is_num(k) {
                     vm.stack[n - 1u64] = vm_val_num(vm_val_as_num(rhs) * vm_val_as_num(k))
                     continue
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 vm_slow_top_arith(mut vm, OP_MUL, n, rhs, k)
+                if !vm.has_exception && !vm.has_fatal {
+                    continue
+                }
+            }
+            171u8 => { // OP_LOCAL_MUL_CONST
+                // `local[a] * const[b]`: the local is read where it lies and the constant is
+                // decoded once, so a scaled kernel costs one dispatch and no operand at all - the
+                // `OP_GET_LOCAL` + `OP_MUL_CONST` pair pushed and replaced two slots to say this.
+                let idx: u64 = b.to_u64()
+                let k: Slot = if idx < vm.program.consts.len() { vm.program.consts[idx] } else { SLOT_UNDEF }
+                let lv: Slot = vm.stack[base + a.to_u64()]
+                if vm_val_is_num(lv) && vm_val_is_num(k) {
+                    vm.stack.push(vm_val_num(vm_val_as_num(lv) * vm_val_as_num(k)))
+                    continue
+                }
+                vm.frames[fi].pc = pc.to_u32()
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                let out: Option<Slot> = ops_mul(mut vm, lv, k)
+                if out is .Some(r) {
+                    vm.stack.push(r)
+                }
+                if !vm.has_exception && !vm.has_fatal {
+                    continue
+                }
+            }
+            173u8 => { // OP_ADD_ELEM_LOCAL
+                // Statement-position `dst += arr[i]`: reads a cached Float32Array element and
+                // accumulates into `local[b]` in one dispatch with zero stack traffic.
+                let arr: Slot = vm.stack[base + (a & 0xffffu32).to_u64()]
+                let iv: Slot = vm.stack[base + (a >> 16u32).to_u64()]
+                let dslot: u64 = base + b.to_u64()
+                let cur: Slot = vm.stack[dslot]
+                if vm_val_is_num(iv) && vm_val_is_num(cur) {
+                    let fi_idx: f64 = vm_val_as_num(iv)
+                    if fi_idx >= 0.0f64 && fi_idx < 4294967296.0f64 {
+                        let i: u64 = fi_idx.to_u64()
+                        if i.to_f64() == fi_idx {
+                            if val_is_obj(arr) && val_as_id(arr) == c.oid0 && i < c.len0 {
+                                let data: [u8] = vm.heap.storages[c.st0].data.view_of()
+                                let at: u64 = c.off0 + (i << 2u64)
+                                if at + 4u64 <= data.len {
+                                    let ev: f64 = std.f32.from_bits(heap_load_u32_le(data, at)).to_f64()
+                                    vm.stack[dslot] = vm_val_num(vm_val_as_num(cur) + ev)
+                                    continue
+                                }
+                            }
+                            let got: Option<Slot> = vm_tv_get(mut vm, mut c, arr, i)
+                            if got is .Some(v) {
+                                if vm_val_is_num(v) {
+                                    vm.stack[dslot] = vm_val_num(vm_val_as_num(cur) + vm_val_as_num(v))
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+                vm.frames[fi].pc = pc.to_u32()
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                let elem: Option<Slot> = ops_get_elem(mut vm, arr, iv)
+                if elem is .Some(ev) {
+                    let cur2: Slot = vm.stack[dslot]
+                    vm_slow_local_arith(mut vm, OP_ADD, dslot, cur2, ev)
+                }
                 if !vm.has_exception && !vm.has_fatal {
                     continue
                 }
@@ -4434,16 +5492,75 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                 // where the callee's locals go: the frame is pushed over them, so the call copies
                 // nothing and allocates nothing.
                 vm.frames[fi].pc = pc.to_u32()
-                let fast: bool = false
                 if sp >= argc + 2u64 {
                     let send_at: u64 = sp - argc
                     let this_val: Slot = vm.stack[send_at - 2u64]
                     let callee: Slot = vm.stack[send_at - 1u64]
-                    fast = vm_push_hot_frame(mut vm, callee, this_val, send_at.to_u32(), argc.to_u32(), 2u32)
-                }
-                if fast {
-                    frame_dirty = true
-                    continue
+                    if val_is_obj(callee) {
+                        let cid: u32 = val_as_id(callee)
+                        if vm_obj_alive(vm, cid) {
+                            let ckind: u8 = vm.heap.objs[cid.to_u64()].kind
+                            if ckind == KIND_CLOSURE {
+                                if vm_push_hot_frame(mut vm, callee, this_val, send_at.to_u32(), argc.to_u32(), 2u32) {
+                                    frame_dirty = true
+                                    continue
+                                }
+                            } else if ckind == KIND_NATIVE {
+                            let np: u64 = vm.heap.objs[cid.to_u64()].payload.to_u64()
+                            if np < vm.heap.natives.len() && !vm.heap.natives[np].is_host {
+                                let nid: u32 = vm.heap.natives[np].native_id
+                                let ndata: i64 = vm.heap.natives[np].data
+                                let answered: bool = false
+                                let res: Slot = SLOT_UNDEF
+                                if nid == BI_MAP_PROTO && argc <= 2u64 {
+                                    // A missing argument is `undefined`, which is what the method
+                                    // reads for it, so no slot is peeked past the arguments.
+                                    let a0: Slot = if argc >= 1u64 { vm.stack[send_at] } else { SLOT_UNDEF }
+                                    let a1: Slot = if argc >= 2u64 { vm.stack[send_at + 1u64] } else { SLOT_UNDEF }
+                                    let out: Option<Slot> = bi_col_map_direct(mut vm, ndata.to_u64(), this_val, argc, a0, a1)
+                                    if out is .Some(r) {
+                                        res = r
+                                        answered = true
+                                    }
+                                } else if nid == BI_SET_PROTO && argc <= 1u64 {
+                                    let a0: Slot = if argc >= 1u64 { vm.stack[send_at] } else { SLOT_UNDEF }
+                                    let out: Option<Slot> = bi_col_set_direct(mut vm, ndata.to_u64(), this_val, argc, a0)
+                                    if out is .Some(r) {
+                                        res = r
+                                        answered = true
+                                    }
+                                } else if nid == BI_ARR_PUSH && argc == 1u64 {
+                                    let a0: Slot = vm.stack[send_at]
+                                    let out: Option<Slot> = bi_arr_push_one_direct(mut vm, this_val, a0)
+                                    if out is .Some(r) {
+                                        res = r
+                                        answered = true
+                                    }
+                                } else if nid == BI_STR_ID_FROM_CHAR_CODE && argc == 1u64 {
+                                    // `String.fromCharCode(c)` for one ASCII code unit: the very id
+                                    // `bi_str_m_from_char_code` takes for a code below 128, with no
+                                    // argument vector and no `ToUint16` of a value already in range.
+                                    let a0: Slot = vm.stack[send_at]
+                                    if vm_val_is_num(a0) {
+                                        let fx: f64 = vm_val_as_num(a0)
+                                        if fx >= 0.0f64 && fx < 128.0f64 && fx.trunc() == fx {
+                                            let sid: u32 = str_from_ascii_byte(mut vm.strs, fx.to_u64().to_u8())
+                                            res = val_str(sid)
+                                            answered = true
+                                        }
+                                    }
+                                }
+                                if answered {
+                                    vm.stack.truncate(send_at - 2u64)
+                                    vm.stack.push(res)
+                                    if !vm.has_exception && !vm.has_fatal {
+                                        continue
+                                    }
+                                }
+                            }
+                            }
+                        }
+                    }
                 }
                 let args: Vec<Slot> = vm_take_args(mut vm, argc)
                 let callee: Slot = vm_pop(mut vm)
@@ -4451,7 +5568,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                 let st: (u32, u32) = vm_fuel_settle(mut vm, fuel_batch, fuel)
                 fuel_batch = st.0
                 fuel = st.1
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 let out: Option<Slot> = vm_call(mut vm, callee, this_val, args)
                 if out is .Some(r) {
                     vm.stack.push(r)
@@ -4518,7 +5635,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                 let st: (u32, u32) = vm_fuel_settle(mut vm, fuel_batch, fuel)
                 fuel_batch = st.0
                 fuel = st.1
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 vm_do_return(mut vm, v)
                 frame_dirty = true
                 if !vm.has_exception && !vm.has_fatal {
@@ -4575,7 +5692,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                 let st: (u32, u32) = vm_fuel_settle(mut vm, fuel_batch, fuel)
                 fuel_batch = st.0
                 fuel = st.1
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 vm_do_return(mut vm, v)
                 frame_dirty = true
                 if !vm.has_exception && !vm.has_fatal {
@@ -4593,7 +5710,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     let ci: u32 = vm.frames[fi].aux_id
                     if ci.to_u64() < vm.coroutines.len() {
                         vm.frames[fi].pc = pc.to_u32()
-                        vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                        vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                         prom_enqueue_job(mut vm, Job {
                             kind: JOB_REACTION
                             reaction: Reaction {
@@ -4618,7 +5735,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     }
                 }
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 vm_suspend_await(mut vm, awaited)
                 frame_dirty = true
                 if !vm.has_exception && !vm.has_fatal {
@@ -4635,40 +5752,68 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                         if gi < vm.heap.generators.len() {
                             if vm.heap.generators[gi].saved.yield_pc == VM_YIELD_MARK {
                                 // Resumed straight into the yield: the request pair the resumer left
-                                // on the operand stack is dropped and the sent value becomes the
-                                // yield's result. The frame is untouched, so dispatch goes on.
+                                // on the operand stack collapses to the sent value, which is the slot
+                                // below it - the two pops and the push are one truncate of the top, in
+                                // place - and the frame is untouched, so dispatch goes on.
                                 vm.heap.generators[gi].saved.yield_pc = 0u32
-                                let _ = vm_pop(mut vm)
-                                let arg: Slot = vm_pop(mut vm)
-                                vm.stack.push(arg)
+                                let sn: u64 = vm.stack.len()
+                                if sn >= 2u64 {
+                                    vm.stack.truncate(sn - 1u64)
+                                } else if sn == 1u64 {
+                                    vm.stack[0u64] = SLOT_UNDEF
+                                } else {
+                                    vm.stack.push(SLOT_UNDEF)
+                                }
                                 continue
                             }
                             // Suspend in place: the locals are copied over the saved ones and the
                             // extra operand slots into the saved operand stack, so a yield
                             // allocates nothing. The frame is popped, so the caller's own frame
                             // (fi - 1) is adopted here instead of on a dirty reload.
-                            let yval: Slot = vm_pop(mut vm)
+                            // The yielded value is the top of the stack, taken in place: the frame's
+                            // locals sit below every operand, so the truncate cannot move one.
+                            let yn: u64 = vm.stack.len()
+                            let yval: Slot = SLOT_UNDEF
+                            if yn > 0u64 {
+                                yval = vm.stack[yn - 1u64]
+                                vm.stack.truncate(yn - 1u64)
+                            }
                             let nl: u64 = vm.heap.generators[gi].saved.locals.len()
-                            let j: u64 = 0u64
-                            while j < nl {
-                                let lat: u64 = base + j
-                                let lv: Slot = SLOT_UNDEF
-                                if lat < vm.stack.len() {
-                                    lv = vm.stack[lat]
+                            // The two-local shape a `for..of` iterator body almost always has is the
+                            // one `OP_ITER_STEP` restores unrolled, so it is copied unrolled here too:
+                            // two loads and two stores instead of a counted loop per suspension.
+                            if nl == 2u64 && base + 2u64 <= vm.stack.len() {
+                                vm.heap.generators[gi].saved.locals[0u64] = vm.stack[base]
+                                vm.heap.generators[gi].saved.locals[1u64] = vm.stack[base + 1u64]
+                            } else {
+                                let j: u64 = 0u64
+                                while j < nl {
+                                    let lat: u64 = base + j
+                                    let lv: Slot = SLOT_UNDEF
+                                    if lat < vm.stack.len() {
+                                        lv = vm.stack[lat]
+                                    }
+                                    vm.heap.generators[gi].saved.locals[j] = lv
+                                    j += 1u64
                                 }
-                                vm.heap.generators[gi].saved.locals[j] = lv
-                                j += 1u64
                             }
                             if pc > 0u64 {
                                 // The resumed frame re-enters this instruction to collect the request.
                                 vm.heap.generators[gi].saved.pc = (pc - 1u64).to_u32()
                             }
-                            vm.heap.generators[gi].saved.stack.clear()
-                            let k: u64 = base + nl
-                            while k < vm.stack.len() {
-                                let extra: Slot = vm.stack[k]
-                                vm.heap.generators[gi].saved.stack.push(extra)
-                                k += 1u64
+                            // A yield that stores no operand slot leaves the saved operand stack
+                            // empty, which is the steady state: clearing an empty `Vec` and copying
+                            // a range that is already at its end are both skipped.
+                            if !vm.heap.generators[gi].saved.stack.is_empty() {
+                                vm.heap.generators[gi].saved.stack.clear()
+                            }
+                            if base + nl < vm.stack.len() {
+                                let k: u64 = base + nl
+                                while k < vm.stack.len() {
+                                    let extra: Slot = vm.stack[k]
+                                    vm.heap.generators[gi].saved.stack.push(extra)
+                                    k += 1u64
+                                }
                             }
                             vm.heap.generators[gi].saved.yield_pc = VM_YIELD_MARK
                             vm.heap.generators[gi].state = GEN_SUSPENDED_YIELD
@@ -4680,21 +5825,32 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                             // thousands of steps that follow. A stored operand, a handler or another
                             // resumer is not that shape, and leaves the entry off.
                             if gid == gen_fast_gid.to_u64() && vm.heap.generators[gi].saved.stack.len() == 0u64 {
-                                gen_fast_resume_pc = pc.to_u32()
-                                if pc < code_len && vm.program.protos[at].code[pc].op == OP_POP {
-                                    // `yield` used as a whole statement: the result is discarded, so
-                                    // the resume lands past the `OP_POP` and pushes nothing.
-                                    gen_fast_resume_pc = (pc + 1u64).to_u32()
-                                    gen_fast_push_undef = false
+                                let cidx: u32 = vm.frames[fi].closure_idx
+                                if vm.gen_fast_yield_pc == pc && gen_fast_at == at && gen_fast_cidx == cidx {
+                                    // The same generator suspended at the same `yield` again: the
+                                    // instruction to re-enter, whether the `OP_POP` after it eats the
+                                    // result, the prototype, its code length and the frame's closure
+                                    // are the ones already in the registers, so the successor of this
+                                    // yield is not fetched and none of them is stored again.
+                                    gen_fast_valid = true
                                 } else {
-                                    // The body is owed the sent value as the `yield`'s result, and
-                                    // `OP_ITER_STEP` sends nothing but `undefined`.
-                                    gen_fast_push_undef = true
+                                    gen_fast_resume_pc = pc.to_u32()
+                                    if pc < code_len && vm.program.protos[at].code[pc].op == OP_POP {
+                                        // `yield` used as a whole statement: the result is discarded, so
+                                        // the resume lands past the `OP_POP` and pushes nothing.
+                                        gen_fast_resume_pc = (pc + 1u64).to_u32()
+                                        gen_fast_push_undef = false
+                                    } else {
+                                        // The body is owed the sent value as the `yield`'s result, and
+                                        // `OP_ITER_STEP` sends nothing but `undefined`.
+                                        gen_fast_push_undef = true
+                                    }
+                                    gen_fast_at = at
+                                    gen_fast_clen = code_len
+                                    gen_fast_cidx = cidx
+                                    vm.gen_fast_yield_pc = pc
+                                    gen_fast_valid = true
                                 }
-                                gen_fast_at = at
-                                gen_fast_clen = code_len
-                                gen_fast_cidx = vm.frames[fi].closure_idx
-                                gen_fast_valid = true
                             }
                             vm.frames.truncate(fi)
                             vm.stack.truncate(base)
@@ -4723,7 +5879,127 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                 let st: (u32, u32) = vm_fuel_settle(mut vm, fuel_batch, fuel)
                 fuel_batch = st.0
                 fuel = st.1
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
+                vm_op_yield(mut vm, fi)
+                frame_dirty = true
+                if !vm.has_exception && !vm.has_fatal {
+                    continue
+                }
+            }
+            172u8 => { // OP_YIELD_LOCAL
+                // `yield local[a]`: the value handed out is already a local, so neither of the two
+                // operand slots the `OP_GET_LOCAL` + `OP_YIELD` pair cost is ever touched. The rest
+                // is `OP_YIELD`'s inline `for..of` suspension exactly: a resumed marker collects the
+                // sent value, and a suspension saves the frame in place.
+                let inline_ok: bool = vm.frames[fi].kind == FRAME_GEN_ITER && vm.handlers.len().to_u32() == vm.frames[fi].hbase
+                if inline_ok {
+                    let gid: u64 = vm.frames[fi].aux_id.to_u64()
+                    if gid < vm.heap.objs.len() && vm.heap.objs[gid].alive {
+                        let gi: u64 = vm.heap.objs[gid].payload.to_u64()
+                        if gi < vm.heap.generators.len() {
+                            if vm.heap.generators[gi].saved.yield_pc == VM_YIELD_MARK {
+                                // Resumed straight into the yield: the request pair the resumer left
+                                // collapses to the sent value below it, which is the yield's result.
+                                vm.heap.generators[gi].saved.yield_pc = 0u32
+                                let sn: u64 = vm.stack.len()
+                                if sn >= 2u64 {
+                                    vm.stack.truncate(sn - 1u64)
+                                } else if sn == 1u64 {
+                                    vm.stack[0u64] = SLOT_UNDEF
+                                } else {
+                                    vm.stack.push(SLOT_UNDEF)
+                                }
+                                continue
+                            }
+                            // Suspend in place: the yielded value is this frame's own local, so no
+                            // operand slot is pushed and nothing is popped - the frame is saved as
+                            // it stands, and it is popped so the caller's frame is adopted here.
+                            let yval: Slot = vm.stack[base + a.to_u64()]
+                            let nl: u64 = vm.heap.generators[gi].saved.locals.len()
+                            if nl == 2u64 && base + 2u64 <= vm.stack.len() {
+                                vm.heap.generators[gi].saved.locals[0u64] = vm.stack[base]
+                                vm.heap.generators[gi].saved.locals[1u64] = vm.stack[base + 1u64]
+                            } else {
+                                let j: u64 = 0u64
+                                while j < nl {
+                                    let lat: u64 = base + j
+                                    let lv: Slot = SLOT_UNDEF
+                                    if lat < vm.stack.len() {
+                                        lv = vm.stack[lat]
+                                    }
+                                    vm.heap.generators[gi].saved.locals[j] = lv
+                                    j += 1u64
+                                }
+                            }
+                            if pc > 0u64 {
+                                // The resumed frame re-enters this instruction to collect the request.
+                                vm.heap.generators[gi].saved.pc = (pc - 1u64).to_u32()
+                            }
+                            if !vm.heap.generators[gi].saved.stack.is_empty() {
+                                vm.heap.generators[gi].saved.stack.clear()
+                            }
+                            if base + nl < vm.stack.len() {
+                                let k: u64 = base + nl
+                                while k < vm.stack.len() {
+                                    let extra: Slot = vm.stack[k]
+                                    vm.heap.generators[gi].saved.stack.push(extra)
+                                    k += 1u64
+                                }
+                            }
+                            vm.heap.generators[gi].saved.yield_pc = VM_YIELD_MARK
+                            vm.heap.generators[gi].state = GEN_SUSPENDED_YIELD
+                            // The successor of this yield, proven once exactly as `OP_YIELD` proves
+                            // it: the instruction `OP_ITER_STEP` re-enters, whether the `OP_POP`
+                            // after it eats the result, the prototype, its code length and the
+                            // frame's closure.
+                            if gid == gen_fast_gid.to_u64() && vm.heap.generators[gi].saved.stack.len() == 0u64 {
+                                let cidx: u32 = vm.frames[fi].closure_idx
+                                if vm.gen_fast_yield_pc == pc && gen_fast_at == at && gen_fast_cidx == cidx {
+                                    gen_fast_valid = true
+                                } else {
+                                    gen_fast_resume_pc = pc.to_u32()
+                                    if pc < code_len && vm.program.protos[at].code[pc].op == OP_POP {
+                                        gen_fast_resume_pc = (pc + 1u64).to_u32()
+                                        gen_fast_push_undef = false
+                                    } else {
+                                        gen_fast_push_undef = true
+                                    }
+                                    gen_fast_at = at
+                                    gen_fast_clen = code_len
+                                    gen_fast_cidx = cidx
+                                    vm.gen_fast_yield_pc = pc
+                                    gen_fast_valid = true
+                                }
+                            }
+                            vm.frames.truncate(fi)
+                            vm.stack.truncate(base)
+                            vm.stack.push(yval)
+                            if fi > 0u64 {
+                                let f2: u64 = fi - 1u64
+                                let pid: u32 = vm.frames[f2].proto_id
+                                let pat: u64 = pid.to_u64()
+                                if pat < vm.program.protos.len() {
+                                    fi = f2
+                                    at = pat
+                                    code_len = vm.program.protos[pat].code.len()
+                                    pc = vm.frames[f2].pc.to_u64()
+                                    base = vm.frames[f2].base.to_u64()
+                                    continue
+                                }
+                            }
+                            frame_dirty = true
+                            continue
+                        }
+                    }
+                }
+                // A generator frame inside a `try`, or a frame this loop does not own: the general
+                // yield path runs with the local pushed as the value it suspends on.
+                vm.frames[fi].pc = pc.to_u32()
+                vm.stack.push(vm.stack[base + a.to_u64()])
+                let st: (u32, u32) = vm_fuel_settle(mut vm, fuel_batch, fuel)
+                fuel_batch = st.0
+                fuel = st.1
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 vm_op_yield(mut vm, fi)
                 frame_dirty = true
                 if !vm.has_exception && !vm.has_fatal {
@@ -4802,8 +6078,11 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                             if cpid < vm.program.protos.len() {
                                 let clen: u64 = vm.program.protos[cpid].code.len()
                                 // `OP_YIELD_STAR` parks on its own instruction with the same mark, so
-                                // the opcode - not the mark alone - says this is a plain yield.
-                                if ypc < clen && vm.program.protos[cpid].code[ypc].op == OP_YIELD && gen_fast_gi < vm.gen_resumer_exit.len() {
+                                // the opcode - not the mark alone - says this is a plain yield. A
+                                // `yield` whose value is a local parks on `OP_YIELD_LOCAL`, which
+                                // resumes exactly the same way.
+                                let yop: u8 = if ypc < clen { vm.program.protos[cpid].code[ypc].op } else { 0u8 }
+                                if ypc < clen && (yop == OP_YIELD || yop == OP_YIELD_LOCAL) && gen_fast_gi < vm.gen_resumer_exit.len() {
                                     let nl: u64 = vm.heap.generators[gi].saved.locals.len()
                                     let ns: u64 = vm.heap.generators[gi].saved.stack.len()
                                     let gbase: u64 = vm.stack.len()
@@ -4893,7 +6172,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                     pc = b.to_u64()
                     continue
                 }
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 let stepped: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
                 let finished: bool = false
                 if stepped is .Some(pair) {
@@ -5029,7 +6308,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                             }
                         }
                     }
-                    vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                    vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                     let call: (u8, u32, u32) = vm_op_call1_slow(mut vm, op, a, fi, base, fuel_batch, fuel)
                     fuel_batch = call.1
                     fuel = call.2
@@ -5150,7 +6429,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                         }
                     }
                 }
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 let call: (u8, u32, u32) = vm_op_call1_slow(mut vm, op, a, fi, base, fuel_batch, fuel)
                 fuel_batch = call.1
                 fuel = call.2
@@ -5171,7 +6450,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                 fuel_batch = st.0
                 fuel = st.1
                 vm.frames[fi].pc = pc.to_u32()
-                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+                vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
                 let r: u8 = vm_exec_cold(mut vm, ins, fi, base)
                 if r == 2u8 {
                     break
@@ -5182,7 +6461,7 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
             }
         }
         // Any arm that did not `continue` reached a helper or a throw: nothing cached survives it.
-        vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid)
+        vm_loop_flush(mut c, mut gen_fast_gid, mut call_oid, mut gen_fast_valid, mut vm.glob_cache_idx)
         if vm.has_exception {
             // An unwind can hand the exception to a handler in this same frame (which goes on
             // running), or out of the loop to a native frame: settle the batch first either way.
@@ -5489,14 +6768,16 @@ fn vm_tv_flush_all(mut c: TvCache, mut gen_gid: u32) {
     gen_gid = TV_NO_OID
 }
 
-/// [`vm_tv_flush_all`] plus this loop's plain-call and generator-resume entries: an event that can
-/// recycle an object id (a collector, a helper that runs program code, an unwind, a batch boundary)
-/// invalidates those for exactly the reason it invalidates a cached view.
+/// [`vm_tv_flush_all`] plus this loop's plain-call, generator-resume and global-read entries: an
+/// event that can recycle an object id or rebind a global (a collector, a helper that runs program
+/// code, an unwind, a batch boundary) invalidates those for exactly the reason it invalidates a
+/// cached view.
 @inline
-fn vm_loop_flush(mut c: TvCache, mut gen_gid: u32, mut call_oid: u32, mut gen_valid: bool) {
+fn vm_loop_flush(mut c: TvCache, mut gen_gid: u32, mut call_oid: u32, mut gen_valid: bool, mut glob_idx: u32) {
     vm_tv_flush_all(mut c, mut gen_gid)
     call_oid = TV_NO_OID
     gen_valid = false
+    glob_idx = TV_NO_OID
 }
 
 /// One `Float32` element out of a storage, from cached geometry: an index past the view's length
@@ -5963,26 +7244,6 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { PsHostA
             vm_throw_ref(mut vm, "Cannot access a lexical binding before initialization")
         } else {
             vm.stack.push(v)
-        }
-    } else if op == OP_GET_GLOBAL {
-        let idx: u64 = a.to_u64()
-        let name_id: u32 = ATOM_EMPTY
-        if idx < vm.program.globals.len() {
-            name_id = vm.program.globals[idx]
-        }
-        let found: Option<Slot> = vm.globals.lookup(name_id)
-        let missing: bool = true
-        if found is .Some(v) {
-            if val_is_uninit(v) {
-                missing = true
-            } else {
-                vm.stack.push(v)
-                missing = false
-            }
-        }
-        if missing {
-            let nm: str = str_get_utf8(vm.strs, name_id)
-            vm_throw_ref(mut vm, "$nm is not defined.")
         }
     } else if op == OP_TYPEOF_GLOBAL {
         let idx: u64 = a.to_u64()
@@ -6698,13 +7959,6 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { PsHostA
         let cid: u32 = vm_frame_upval(vm, fi, a)
         if cid.to_u64() < vm.cells.len() {
             vm.cells[cid.to_u64()] = v
-        }
-    } else if op == OP_GET_METHOD {
-        let obj: Slot = vm_pop(mut vm)
-        let out: Option<Slot> = ops_get_prop(mut vm, obj, a, false)
-        if out is .Some(r) {
-            vm.stack.push(obj)
-            vm.stack.push(r)
         }
     } else if op == OP_DIV {
         let n: u64 = vm.stack.len()

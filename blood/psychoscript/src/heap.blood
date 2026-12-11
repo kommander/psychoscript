@@ -1316,14 +1316,14 @@ fn omap_rehash(mut m: OrderedMapObj, size: u64) {
     }
 }
 
-/// Doubles the bucket table once the entries would pass three quarters of it.
+/// Doubles the bucket table once the entries would pass half of it.
 fn omap_grow_if_needed(mut m: OrderedMapObj) {
     let cap: u64 = m.buckets.len()
     if cap == 0u64 {
         omap_rehash(mut m, OMAP_INITIAL_BUCKETS)
         return
     }
-    if m.entries.len() + 1u64 > (cap * 3u64) / 4u64 {
+    if m.entries.len() + 1u64 > cap / 2u64 {
         omap_rehash(mut m, cap * 2u64)
     }
 }

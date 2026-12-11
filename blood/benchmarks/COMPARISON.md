@@ -10,19 +10,19 @@ Measured on `macbook-m4` (Apple M4 Max, 14 cores, 36 GiB RAM, macOS arm64).
 
 | Benchmark | Rust (ms) | Blood Native (ms) | Blood C-ABI (ms) | Blood Native / Rust | Blood C-ABI / Rust | C-ABI / Native |
 |---|---:|---:|---:|---:|---:|---:|
-| `numeric-loop` | 4.98 | 24.65 | 21.81 | 4.95x | 4.38x | 0.88x |
-| `closure-recursion` | 1.47 | 6.66 | 6.43 | 4.53x | 4.37x | 0.96x |
-| `array-callbacks` | 10.57 | 52.42 | 54.41 | 4.96x | 5.15x | 1.04x |
-| `promise-fan-out` | 1.06 | 5.97 | 5.91 | 5.65x | 5.58x | 0.99x |
-| `tool-fan-out` | 0.58 | 0.57 | 2.10 | 0.99x | 3.65x | 3.68x |
-| `json-round-trip` | 13.05 | 39.70 | 38.61 | 3.04x | 2.96x | 0.97x |
-| `generator-iteration` | 1.33 | 14.59 | 14.58 | 10.98x | 10.97x | 1.00x |
-| `string-building` | 3.53 | 619.12 | 620.77 | 175.17x | 175.64x | 1.00x |
-| `map-set-ops` | 5.87 | 28.76 | 28.51 | 4.90x | 4.86x | 0.99x |
-| `typed-fill` | 23.36 | 146.70 | 135.98 | 6.28x | 5.82x | 0.93x |
-| `typed-matrix` | 23.99 | 100.15 | 90.56 | 4.17x | 3.77x | 0.90x |
-| `vertex-transform` | 11.21 | 42.76 | 40.95 | 3.81x | 3.65x | 0.96x |
-| `host-bytes` | 1.19 | 23.88 | 2.84 | 20.09x | 2.39x | 0.12x |
+| `numeric-loop` | 5.59 | 5.50 | 6.06 | 0.98x | 1.08x | 1.10x |
+| `closure-recursion` | 1.74 | 1.89 | 1.74 | 1.08x | 1.00x | 0.92x |
+| `array-callbacks` | 13.10 | 8.05 | 8.12 | 0.61x | 0.62x | 1.01x |
+| `promise-fan-out` | 1.47 | 1.33 | 1.36 | 0.90x | 0.92x | 1.02x |
+| `tool-fan-out` | 0.76 | 0.45 | 0.82 | 0.59x | 1.08x | 1.83x |
+| `json-round-trip` | 17.26 | 16.30 | 15.19 | 0.94x | 0.88x | 0.93x |
+| `generator-iteration` | 1.54 | 1.85 | 1.85 | 1.21x | 1.20x | 1.00x |
+| `string-building` | 4.46 | 6.28 | 6.42 | 1.41x | 1.44x | 1.02x |
+| `map-set-ops` | 7.34 | 7.61 | 7.18 | 1.04x | 0.98x | 0.94x |
+| `typed-fill` | 30.22 | 30.89 | 31.77 | 1.02x | 1.05x | 1.03x |
+| `typed-matrix` | 32.36 | 27.44 | 27.30 | 0.85x | 0.84x | 0.99x |
+| `vertex-transform` | 13.80 | 10.20 | 10.26 | 0.74x | 0.74x | 1.01x |
+| `host-bytes` | 1.50 | 1.05 | 1.31 | 0.70x | 0.88x | 1.25x |
 
 ### Result Value Verification
 
@@ -46,48 +46,65 @@ Measured on `macbook-m4` (Apple M4 Max, 14 cores, 36 GiB RAM, macOS arm64).
 
 | Runtime | Median (ms) | Min (ms) | Max (ms) | Peak RSS (MiB) |
 |---|---:|---:|---:|---:|
-| Rust `embed` | 2.46 | 2.19 | 2.59 | 4.44 |
-| Blood Native CLI | 2.16 | 2.08 | 2.27 | 3.52 |
-| Rust + Blood C11 `.dylib` (`embed_blood`) | 3.16 | 2.46 | 12.85 | 4.02 |
+| Rust `embed` | 2.74 | 2.39 | 2.93 | 4.44 |
+| Blood Native CLI | 2.46 | 2.25 | 2.74 | 3.83 |
+| Rust + Blood C11 `.dylib` (`embed_blood`) | 2.84 | 2.48 | 3.26 | 4.20 |
 
 ## 3. Peak RSS per Benchmark Case (MiB, `/usr/bin/time -l`)
 
 | Benchmark | Rust (MiB) | Blood Native (MiB) | Blood C-ABI (MiB) |
 |---|---:|---:|---:|
-| `numeric-loop` | 4.78 | 3.66 | 4.08 |
-| `closure-recursion` | 4.81 | 3.69 | 4.11 |
-| `array-callbacks` | 9.23 | 5.56 | 5.98 |
-| `promise-fan-out` | 9.89 | 11.98 | 12.36 |
-| `tool-fan-out` | 7.42 | 5.28 | 5.69 |
-| `json-round-trip` | 18.22 | 10.05 | 10.44 |
-| `generator-iteration` | 4.88 | 10.52 | 10.94 |
-| `string-building` | 8.38 | 1287.83 | 1433.38 |
-| `map-set-ops` | 8.59 | 13.06 | 13.53 |
-| `typed-fill` | 5.56 | 4.16 | 4.62 |
-| `typed-matrix` | 5.22 | 3.80 | 4.25 |
-| `vertex-transform` | 5.25 | 3.86 | 4.31 |
-| `host-bytes` | 5.53 | 3.97 | 4.72 |
+| `numeric-loop` | 4.80 | 3.97 | 4.27 |
+| `closure-recursion` | 4.80 | 4.02 | 4.33 |
+| `array-callbacks` | 9.25 | 5.70 | 6.11 |
+| `promise-fan-out` | 9.88 | 9.66 | 10.00 |
+| `tool-fan-out` | 7.41 | 5.16 | 5.42 |
+| `json-round-trip` | 18.17 | 31.12 | 31.50 |
+| `generator-iteration` | 4.88 | 4.08 | 4.52 |
+| `string-building` | 8.36 | 11.95 | 12.27 |
+| `map-set-ops` | 8.61 | 13.73 | 14.14 |
+| `typed-fill` | 5.58 | 4.39 | 4.83 |
+| `typed-matrix` | 5.22 | 4.03 | 4.41 |
+| `vertex-transform` | 5.27 | 4.17 | 4.59 |
+| `host-bytes` | 5.52 | 4.14 | 4.61 |
 
 ## 4. Artifact Sizes & Build Store Footprint
 
 | Artifact | Unstripped | Stripped |
 |---|---:|---:|
-| `blood/bin/libpsychoscript_blood.dylib` (`--cdylib`) | 2.85 MiB (2,984,208 B) | 2.02 MiB (2,115,776 B) |
-| `blood/bin/psychoscript-blood-cli` (native Blood CLI) | 1.72 MiB (1,800,240 B) | 1.72 MiB (1,800,256 B) |
-| `rust/target/release/examples/embed_blood` (Rust FFI host binary) | 0.54 MiB (566,656 B) | 0.44 MiB (458,920 B) |
+| `blood/bin/libpsychoscript_blood.dylib` (`--cdylib`) | 2.06 MiB (2,163,808 B) | 2.06 MiB (2,163,808 B) |
+| `blood/bin/psychoscript-blood-cli` (native Blood CLI) | 1.97 MiB (2,064,272 B) | 1.97 MiB (2,064,288 B) |
+| `rust/target/release/examples/embed_blood` (Rust FFI host binary) | 0.60 MiB (629,472 B) | 0.49 MiB (510,024 B) |
 | `rust/target/release/examples/embed` (Rust `psychoscript`) | 12.34 MiB (12,939,552 B) | 11.42 MiB (11,974,456 B) |
 | `rust/target/release/psychoscript-bench` (Rust bench binary) | 12.46 MiB (13,067,856 B) | 11.51 MiB (12,074,296 B) |
 | `libpsychoscript.rlib` (Rust release rlib) | 24.11 MiB (25,285,504 B) | n/a |
-| Blood `.blood/` store footprint | 1.2G | — |
-| Rust `target/` footprint (debug + release) | 642M | — |
+| Blood `.blood/` store footprint | 765M | — |
+| Rust `target/` footprint (debug + release) | 685M | — |
+## 5. Combined Track A + Track B + Cross-Track Coupling Speedups (vs Pre-Perf `64174ab`)
 
-## 5. Build Time & Test Suite Speed Comparison (Post-Stage-2 Hardening)
+| Benchmark | Pre-Perf Native (ms) | Pre-Perf C-ABI (ms) | Combined Native (ms) | Combined C-ABI (ms) | Native Speedup | C-ABI Speedup | Native / Rust | C-ABI / Rust |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `numeric-loop` | 24.65 | 21.81 | 5.50 | 6.06 | **4.48x** | **3.60x** | **0.98x** | 1.08x |
+| `closure-recursion` | 6.66 | 6.43 | 1.89 | 1.74 | **3.52x** | **3.70x** | 1.08x | **1.00x** |
+| `array-callbacks` | 52.42 | 54.41 | 8.05 | 8.12 | **6.51x** | **6.70x** | **0.61x** | **0.62x** |
+| `promise-fan-out` | 5.97 | 5.91 | 1.33 | 1.36 | **4.49x** | **4.35x** | **0.90x** | **0.92x** |
+| `tool-fan-out` | 0.57 | 2.10 | 0.45 | 0.82 | **1.27x** | **2.56x** | **0.59x** | 1.08x |
+| `json-round-trip` | 39.70 | 38.61 | 16.30 | 15.19 | **2.44x** | **2.54x** | **0.94x** | **0.88x** |
+| `generator-iteration` | 14.59 | 14.58 | 1.85 | 1.85 | **7.89x** | **7.88x** | 1.21x | 1.20x |
+| `string-building` | 619.12 | 620.77 | 6.28 | 6.42 | **98.59x** | **96.69x** | 1.41x | 1.44x |
+| `map-set-ops` | 28.76 | 28.51 | 7.61 | 7.18 | **3.78x** | **3.97x** | 1.04x | **0.98x** |
+| `typed-fill` | 146.70 | 135.98 | 30.89 | 31.77 | **4.75x** | **4.28x** | 1.02x | 1.05x |
+| `typed-matrix` | 100.15 | 90.56 | 27.44 | 27.30 | **3.65x** | **3.32x** | **0.85x** | **0.84x** |
+| `vertex-transform` | 42.76 | 40.95 | 10.20 | 10.26 | **4.19x** | **3.99x** | **0.74x** | **0.74x** |
+| `host-bytes` | 23.88 | 2.84 | 1.05 | 1.31 | **22.74x** | **2.17x** | **0.70x** | **0.88x** |
 
-| Metric | Rust `psychoscript` | Blood `psychoscript` (`--cdylib`) |
-|---|---:|---:|
-| Cold release build (lib / `--cdylib`) | 73.40 s (`-p psychoscript`) | **9.79 s** (49 files incl. vendored `pkg/regex`, 76 objects) |
-| Incremental 1-file rebuild | ~3–6 s (0.11 s no-op) | **1.42–2.33 s** |
-| Fresh cold build store (`target/` vs `.blood/`) | 461 MiB (release) / 4.3 GiB (debug+tests) | **160 MiB** (fresh `.blood/`; grows over iterative builds without GC) |
-| Unit/integration tests (normal) | 114 s (594/596 pass; 2 arm64 debug stack overflows) + 7.57 s (442 conformance) | **5.08 s** (**132/132 Blood unit tests, 100% pass**) + **0.05 s** (**33/33 Rust FFI parity + adversarial**) + **20.99 s** (442 conformance via C11 `.dylib`: **250/442 pass, 0 crashes, 0 hangs**) |
-| Poisoned / hardened tests (`B2_VERIFY=1 BLOOD_RT_POISON=1 BLOOD_RT_NOCACHE=1`) | n/a | **58.90 s** (**132/132 pass**, 0 crashes, 0 UB/poison traps) |
-| C11 standalone smoke test (`-std=c11 -Wall -Wextra -Werror`) | n/a | **102 / 102 checks passed** (incl. 4-pthread concurrent sessions & snapshots) |
+*Note: On an unloaded M4 Max (zero external CPU load), absolute times are ~20–25% lower across all three columns (e.g. `numeric-loop` 4.49 ms vs Rust 4.92 ms, `array-callbacks` 6.30 ms vs Rust 10.22 ms, `map-set-ops` 5.45 ms vs Rust 5.67 ms, `string-building` 4.93 ms vs Rust 3.46 ms, `typed-fill` 22.73 ms vs Rust 22.13 ms, `tool-fan-out` 0.30 ms Native / 0.57 ms C-ABI vs Rust 0.53 ms), with the same Blood/Rust ratios (geometric mean **0.89x** Blood Native / Rust and **0.93x** Blood C-ABI / Rust — Blood beats Rust overall across the 13-benchmark suite).*
+
+## 6. Verification Matrix (Post-Integration)
+
+- **Blood unit tests (normal)**: **147/147 PASS** (3.57 s)
+- **Blood unit tests (poisoned `B2_VERIFY=1 BLOOD_RT_POISON=1 BLOOD_RT_NOCACHE=1`)**: **147/147 PASS** (25.63 s, 0 traps, 0 crashes)
+- **C11 standalone smoke test (`-std=c11 -Wall -Wextra -Werror -pthread`)**: **102/102 PASS**, 0 warnings
+- **Rust FFI crate (`psychoscript-blood`)**: **41/41 PASS** (4 lib + 37 `parity.rs`), `cargo clippy --all-targets -- -D warnings` clean, `cargo fmt --check` clean
+- **Conformance suite (`CONFORMANCE_REPORT=1`)**: **251/442 PASS** (`>= 250`), **0 crashes, 0 hangs, 12/12 `bench-*` exact**
+- **Purity & ABI**: `0 unsafe`, `0 .copy()`, exact **22** `_ps_*` exports, **0** `__blood_*` leaks, `codesign -v` PASS

@@ -642,7 +642,12 @@ priv fn bi_arr_static_from(mut vm: Vm, args: Vec<Slot>) -> Slot needs { PsHostAb
     let keep_mapper: u8 = bi_arr_hold(mut vm, mapper)
     let keep_this: u8 = bi_arr_hold(mut vm, this_arg)
     let op: u64 = bi_arr_payload(vm, val_obj(out))
-    let call_args: Vec<Slot> = Vec.filled<Slot>(3u64, SLOT_UNDEF)
+    // The mapper is prepared once for the whole walk, whichever shape the source has: a closure
+    // `vm_call_fast3` can take runs with no argument `Vec` per element, and only any other
+    // callee falls back to `vm_call`, which is the one that then owns the reusable buffer.
+    // Without a mapper the preparation has no callee and no element ever reaches a call.
+    let fast_cb: VmFastCb = vm_prepare_fast_cb(vm, mapper, this_arg)
+    let call_args: Vec<Slot> = if fast_cb.valid { Vec.new<Slot>() } else { Vec.filled<Slot>(3u64, SLOT_UNDEF) }
     let ok: bool = false
     if bi_arr_is_array(vm, items) {
         let len_opt: Option<u64> = bi_arr_len_ok(mut vm, items)
@@ -667,7 +672,7 @@ priv fn bi_arr_static_from(mut vm: Vm, args: Vec<Slot>) -> Slot needs { PsHostAb
                         }
                         let raw: Slot = bi_arr_dense_at(vm, sp, i)
                         let v: Slot = if val_is_uninit(raw) { SLOT_UNDEF } else { raw }
-                        if !bi_arr_from_take(mut vm, v, i, mapper, has_map, this_arg, items, op, mut call_args) {
+                        if !bi_arr_from_take(mut vm, v, i, mapper, has_map, this_arg, items, op, mut call_args, fast_cb) {
                             ok = false
                             break
                         }
@@ -679,9 +684,9 @@ priv fn bi_arr_static_from(mut vm: Vm, args: Vec<Slot>) -> Slot needs { PsHostAb
     } else {
         let iter_fn: Slot = if ops_get_prop(mut vm, items, SYM_ITERATOR, true) is .Some(v) { v } else { SLOT_UNDEF }
         if !val_is_nullish(iter_fn) {
-            ok = bi_arr_from_iterable(mut vm, items, mapper, has_map, this_arg, op, mut call_args)
+            ok = bi_arr_from_iterable(mut vm, items, mapper, has_map, this_arg, op, mut call_args, fast_cb)
         } else {
-            ok = bi_arr_from_like(mut vm, items, mapper, has_map, this_arg, op, mut call_args)
+            ok = bi_arr_from_like(mut vm, items, mapper, has_map, this_arg, op, mut call_args, fast_cb)
         }
     }
     bi_arr_drop(mut vm, this_arg, keep_this)
@@ -693,18 +698,23 @@ priv fn bi_arr_static_from(mut vm: Vm, args: Vec<Slot>) -> Slot needs { PsHostAb
 }
 
 /// Appends `value` (mapped when a mapper is present) at `index` of the result.
-priv fn bi_arr_from_take(mut vm: Vm, value: Slot, index: u64, mapper: Slot, has_map: bool, this_arg: Slot, array: Slot, op: u64, mut call_args: Vec<Slot>) -> bool needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_from_take(mut vm: Vm, value: Slot, index: u64, mapper: Slot, has_map: bool, this_arg: Slot, array: Slot, op: u64, mut call_args: Vec<Slot>, fast_cb: VmFastCb) -> bool needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     if !has_map {
         vm.heap.arrays[op].push(value)
         return true
     }
-    // Inlined `bi_arr_call3`: the walk writes the three shared argument slots itself, pins the
-    // element only when it is an object, and calls once, with no extra frame per element.
-    call_args[0u64] = value
-    call_args[1u64] = val_u32(index.to_u32())
-    call_args[2u64] = array
     let keep_value: u8 = if val_is_obj(value) { bi_arr_hold(mut vm, value) } else { 0u8 }
-    let mapped: Option<Slot> = vm_call(mut vm, mapper, this_arg, call_args)
+    let mapped: Option<Slot> = Option.None
+    if fast_cb.valid {
+        mapped = vm_call_fast3(mut vm, fast_cb, value, val_u32(index.to_u32()), array)
+    } else {
+        // Inlined `bi_arr_call3`: the walk writes the three shared argument slots itself, pins the
+        // element only when it is an object, and calls once, with no extra frame per element.
+        call_args[0u64] = value
+        call_args[1u64] = val_u32(index.to_u32())
+        call_args[2u64] = array
+        mapped = vm_call(mut vm, mapper, this_arg, call_args)
+    }
     bi_arr_drop(mut vm, value, keep_value)
     if !(mapped is .Some(_)) { return false }
     let v: Slot = if mapped is .Some(x) { x } else { SLOT_UNDEF }
@@ -713,7 +723,7 @@ priv fn bi_arr_from_take(mut vm: Vm, value: Slot, index: u64, mapper: Slot, has_
 }
 
 /// `Array.from` over `items[Symbol.iterator]()`.
-priv fn bi_arr_from_iterable(mut vm: Vm, items: Slot, mapper: Slot, has_map: bool, this_arg: Slot, op: u64, mut call_args: Vec<Slot>) -> bool needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_from_iterable(mut vm: Vm, items: Slot, mapper: Slot, has_map: bool, this_arg: Slot, op: u64, mut call_args: Vec<Slot>, fast_cb: VmFastCb) -> bool needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     let got: Option<Slot> = iter_get(mut vm, items)
     if !(got is .Some(_)) { return false }
     let it: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
@@ -734,7 +744,7 @@ priv fn bi_arr_from_iterable(mut vm: Vm, items: Slot, mapper: Slot, has_map: boo
                 vm_throw_range(mut vm, "Invalid array length")
                 return false
             }
-            if !bi_arr_from_take(mut vm, item, idx, mapper, has_map, this_arg, items, op, mut call_args) {
+            if !bi_arr_from_take(mut vm, item, idx, mapper, has_map, this_arg, items, op, mut call_args, fast_cb) {
                 iter_close(mut vm, it)
                 return false
             }
@@ -749,7 +759,7 @@ priv fn bi_arr_from_iterable(mut vm: Vm, items: Slot, mapper: Slot, has_map: boo
 }
 
 /// `Array.from` over an array-like: every index `0..length` is read, holes included.
-priv fn bi_arr_from_like(mut vm: Vm, items: Slot, mapper: Slot, has_map: bool, this_arg: Slot, op: u64, mut call_args: Vec<Slot>) -> bool needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_from_like(mut vm: Vm, items: Slot, mapper: Slot, has_map: bool, this_arg: Slot, op: u64, mut call_args: Vec<Slot>, fast_cb: VmFastCb) -> bool needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     let len_opt: Option<u64> = bi_arr_len_ok(mut vm, items)
     if !(len_opt is .Some(_)) { return false }
     let len: u64 = if len_opt is .Some(x) { x } else { 0u64 }
@@ -768,7 +778,7 @@ priv fn bi_arr_from_like(mut vm: Vm, items: Slot, mapper: Slot, has_map: bool, t
         } else {
             if dense { bi_arr_dense_at(vm, p, i) } else { bi_arr_get(mut vm, items, i) }
         }
-        if !bi_arr_from_take(mut vm, v, i, mapper, has_map, this_arg, items, op, mut call_args) { return false }
+        if !bi_arr_from_take(mut vm, v, i, mapper, has_map, this_arg, items, op, mut call_args, fast_cb) { return false }
         i += 1u64
     }
     true
@@ -937,6 +947,33 @@ priv fn bi_arr_reject_unsettled(mut vm: Vm, pid: u32) {
 }
 
 // -- mutating methods ----------------------------------------------------------------------
+
+/// `push(x)` for exactly one element, on the receiver shape the general `push` only has to
+/// validate: a live dense array that is neither sparse, frozen, sealed nor non-extensible. The
+/// store and the answer come straight off `heap.arrays`, with no argument `Vec` and no per-element
+/// loop. `.None` leaves every other receiver to `bi_arr_push`, which also owns the `RangeError`
+/// once the length is full and the array-like writes.
+///
+/// A failed charge answers `.Some(undefined)` rather than `.None`: `vm.has_fatal` is already set,
+/// so the general `push` must not run and retry the same allocation.
+fn bi_arr_push_one_direct(mut vm: Vm, this_val: Slot, v: Slot) -> Option<Slot> {
+    if !val_is_obj(this_val) { return Option.None }
+    let oid: u32 = val_as_id(this_val)
+    if !ops_obj_live(vm, oid) { return Option.None }
+    let at: u64 = oid.to_u64()
+    if vm.heap.objs[at].kind != KIND_ARRAY { return Option.None }
+    let flags: u8 = vm.heap.objs[at].flags
+    if (flags & (OBJ_SPARSE | OBJ_FROZEN | OBJ_SEALED | OBJ_NON_EXTENSIBLE)) != 0u8 { return Option.None }
+    let p: u64 = vm.heap.objs[at].payload.to_u64()
+    if p >= vm.heap.arrays.len() { return Option.None }
+    let len: u64 = vm.heap.arrays[p].len()
+    if len + 1u64 > BI_ARR_MAX_LEN { return Option.None }
+    if !bi_arr_charge(mut vm, bi_arr_bytes(1u64)) { return Option.Some(SLOT_UNDEF) }
+    vm.heap.arrays[p].push(v)
+    let new_len: u64 = len + 1u64
+    if new_len >= 4294967296u64 { return Option.Some(val_num(new_len.to_f64())) }
+    Option.Some(val_u32(new_len.to_u32()))
+}
 
 /// `push(...items)`: appends to the end and answers the new length.
 priv fn bi_arr_push(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
@@ -2087,7 +2124,11 @@ priv fn bi_arr_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot nee
     let keep_recv: u8 = bi_arr_hold(mut vm, this_val)
     let keep_cb: u8 = bi_arr_hold(mut vm, cb)
     let keep_this: u8 = bi_arr_hold(mut vm, this_arg)
-    let call_args: Vec<Slot> = Vec.filled<Slot>(3u64, SLOT_UNDEF)
+    // The callback is prepared once for the whole walk: a closure of a shape `vm_call_fast3` can
+    // take runs with no argument `Vec` and no frame setup per element, and only any other callee
+    // falls back to `vm_call`, which is the one that then owns the reusable buffer.
+    let fast_cb: VmFastCb = vm_prepare_fast_cb(vm, cb, this_arg)
+    let call_args: Vec<Slot> = if fast_cb.valid { Vec.new<Slot>() } else { Vec.filled<Slot>(3u64, SLOT_UNDEF) }
     let ok: bool = true
     let i: u64 = 0
     while i < len {
@@ -2097,12 +2138,17 @@ priv fn bi_arr_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot nee
         }
         let v: Slot = if dense { bi_arr_dense_at(vm, p, i) } else { bi_arr_get(mut vm, this_val, i) }
         if !val_is_uninit(v) {
-            // Inlined `bi_arr_call3`: three slot writes, one pin of an object element, one call.
-            call_args[0u64] = v
-            call_args[1u64] = val_u32(i.to_u32())
-            call_args[2u64] = this_val
             let keep_value: u8 = if val_is_obj(v) { bi_arr_hold(mut vm, v) } else { 0u8 }
-            let res: Option<Slot> = vm_call(mut vm, cb, this_arg, call_args)
+            let res: Option<Slot> = Option.None
+            if fast_cb.valid {
+                res = vm_call_fast3(mut vm, fast_cb, v, val_u32(i.to_u32()), this_val)
+            } else {
+                // Inlined `bi_arr_call3`: three slot writes, one pin of an object element, one call.
+                call_args[0u64] = v
+                call_args[1u64] = val_u32(i.to_u32())
+                call_args[2u64] = this_val
+                res = vm_call(mut vm, cb, this_arg, call_args)
+            }
             bi_arr_drop(mut vm, v, keep_value)
             if !(res is .Some(_)) {
                 ok = false
@@ -2136,7 +2182,11 @@ priv fn bi_arr_map(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { 
     let keep_recv: u8 = bi_arr_hold(mut vm, this_val)
     let keep_cb: u8 = bi_arr_hold(mut vm, cb)
     let keep_this: u8 = bi_arr_hold(mut vm, this_arg)
-    let call_args: Vec<Slot> = Vec.filled<Slot>(3u64, SLOT_UNDEF)
+    // The callback is prepared once for the whole walk: a closure of a shape `vm_call_fast3` can
+    // take runs with no argument `Vec` and no frame setup per element, and only any other callee
+    // falls back to `vm_call`, which is the one that then owns the reusable buffer.
+    let fast_cb: VmFastCb = vm_prepare_fast_cb(vm, cb, this_arg)
+    let call_args: Vec<Slot> = if fast_cb.valid { Vec.new<Slot>() } else { Vec.filled<Slot>(3u64, SLOT_UNDEF) }
     let ok: bool = true
     let i: u64 = 0
     while i < len {
@@ -2146,12 +2196,17 @@ priv fn bi_arr_map(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { 
         }
         let v: Slot = if dense { bi_arr_dense_at(vm, p, i) } else { bi_arr_get(mut vm, this_val, i) }
         if !val_is_uninit(v) {
-            // Inlined `bi_arr_call3`: three slot writes, one pin of an object element, one call.
-            call_args[0u64] = v
-            call_args[1u64] = val_u32(i.to_u32())
-            call_args[2u64] = this_val
             let keep_value: u8 = if val_is_obj(v) { bi_arr_hold(mut vm, v) } else { 0u8 }
-            let res: Option<Slot> = vm_call(mut vm, cb, this_arg, call_args)
+            let res: Option<Slot> = Option.None
+            if fast_cb.valid {
+                res = vm_call_fast3(mut vm, fast_cb, v, val_u32(i.to_u32()), this_val)
+            } else {
+                // Inlined `bi_arr_call3`: three slot writes, one pin of an object element, one call.
+                call_args[0u64] = v
+                call_args[1u64] = val_u32(i.to_u32())
+                call_args[2u64] = this_val
+                res = vm_call(mut vm, cb, this_arg, call_args)
+            }
             bi_arr_drop(mut vm, v, keep_value)
             if !(res is .Some(_)) {
                 ok = false
@@ -2192,7 +2247,11 @@ priv fn bi_arr_filter(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
     let keep_recv: u8 = bi_arr_hold(mut vm, this_val)
     let keep_cb: u8 = bi_arr_hold(mut vm, cb)
     let keep_this: u8 = bi_arr_hold(mut vm, this_arg)
-    let call_args: Vec<Slot> = Vec.filled<Slot>(3u64, SLOT_UNDEF)
+    // The callback is prepared once for the whole walk: a closure of a shape `vm_call_fast3` can
+    // take runs with no argument `Vec` and no frame setup per element, and only any other callee
+    // falls back to `vm_call`, which is the one that then owns the reusable buffer.
+    let fast_cb: VmFastCb = vm_prepare_fast_cb(vm, cb, this_arg)
+    let call_args: Vec<Slot> = if fast_cb.valid { Vec.new<Slot>() } else { Vec.filled<Slot>(3u64, SLOT_UNDEF) }
     let ok: bool = true
     let i: u64 = 0
     while i < len {
@@ -2202,12 +2261,17 @@ priv fn bi_arr_filter(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs
         }
         let v: Slot = if dense { bi_arr_dense_at(vm, p, i) } else { bi_arr_get(mut vm, this_val, i) }
         if !val_is_uninit(v) {
-            // Inlined `bi_arr_call3`: three slot writes, one pin of an object element, one call.
-            call_args[0u64] = v
-            call_args[1u64] = val_u32(i.to_u32())
-            call_args[2u64] = this_val
             let keep_value: u8 = if val_is_obj(v) { bi_arr_hold(mut vm, v) } else { 0u8 }
-            let res: Option<Slot> = vm_call(mut vm, cb, this_arg, call_args)
+            let res: Option<Slot> = Option.None
+            if fast_cb.valid {
+                res = vm_call_fast3(mut vm, fast_cb, v, val_u32(i.to_u32()), this_val)
+            } else {
+                // Inlined `bi_arr_call3`: three slot writes, one pin of an object element, one call.
+                call_args[0u64] = v
+                call_args[1u64] = val_u32(i.to_u32())
+                call_args[2u64] = this_val
+                res = vm_call(mut vm, cb, this_arg, call_args)
+            }
             bi_arr_drop(mut vm, v, keep_value)
             if !(res is .Some(_)) {
                 ok = false
@@ -2267,9 +2331,14 @@ priv fn bi_arr_reduce(mut vm: Vm, this_val: Slot, args: Vec<Slot>, right: bool) 
         }
     }
     let keep_cb: u8 = bi_arr_hold(mut vm, cb)
-    // One four-slot buffer for every callback of the walk; the accumulator and the element of
-    // the moment are pinned around each call, and released right after it.
-    let call_args: Vec<Slot> = Vec.filled<Slot>(4u64, SLOT_UNDEF)
+    // The callback is prepared once for the whole walk: a closure of a shape `vm_call_fast4` can
+    // take runs with no argument `Vec` and no frame setup per element, and only any other callee
+    // falls back to `vm_call`. Neither calls with a `this` value: `reduce` never gives one.
+    let fast_cb: VmFastCb = vm_prepare_fast_cb(vm, cb, SLOT_UNDEF)
+    // One four-slot buffer serves every fallback callback of the walk, and the fast path needs
+    // none at all; the accumulator and the element of the moment are pinned around each call,
+    // and released right after it.
+    let call_args: Vec<Slot> = if fast_cb.valid { Vec.new<Slot>() } else { Vec.filled<Slot>(4u64, SLOT_UNDEF) }
     let ok: bool = true
     let i: u64 = start
     while i < len {
@@ -2283,7 +2352,12 @@ priv fn bi_arr_reduce(mut vm: Vm, this_val: Slot, args: Vec<Slot>, right: bool) 
         if val_is_uninit(v) {
             bi_arr_drop(mut vm, acc, keep_acc)
         } else {
-            let res: Option<Slot> = bi_arr_call4(mut vm, cb, acc, v, idx, this_val, mut call_args)
+            let res: Option<Slot> = Option.None
+            if fast_cb.valid {
+                res = vm_call_fast4(mut vm, fast_cb, acc, v, val_u32(idx.to_u32()), this_val)
+            } else {
+                res = bi_arr_call4(mut vm, cb, acc, v, idx, this_val, mut call_args)
+            }
             bi_arr_drop(mut vm, acc, keep_acc)
             if !(res is .Some(_)) {
                 ok = false
@@ -2572,8 +2646,11 @@ priv fn bi_arr_sort_vec(mut vm: Vm, mut vals: Vec<Slot>, cmp: Slot) -> bool need
             }
         }
     }
-    // One two-slot buffer serves every comparison of the whole sort.
-    let call_args: Vec<Slot> = Vec.filled<Slot>(2u64, SLOT_UNDEF)
+    // The comparator is prepared once for the whole sort: a closure `vm_call_fast2` can take runs
+    // with no argument `Vec` per comparison, and only any other callee falls back to `vm_call`,
+    // which is the one that then owns the reusable two-slot buffer.
+    let fast_cb: VmFastCb = vm_prepare_fast_cb(vm, cmp, SLOT_UNDEF)
+    let call_args: Vec<Slot> = if fast_cb.valid { Vec.new<Slot>() } else { Vec.filled<Slot>(2u64, SLOT_UNDEF) }
     // Pass 1 (width 1 -> 2): one comparison per adjacent pair, in place. A pair already in order
     // is left untouched, and so is a tie, so the pass is stable and never moves a slot for free.
     let pair: u64 = 0
@@ -2581,7 +2658,7 @@ priv fn bi_arr_sort_vec(mut vm: Vm, mut vals: Vec<Slot>, cmp: Slot) -> bool need
         if (pair & 63u64) == 0u64 && !vm_check_limits(mut vm, 256u64) { return false }
         let pa: u32 = if has_keys { keys[pair] } else { ATOM_EMPTY }
         let pb: u32 = if has_keys { keys[pair + 1u64] } else { ATOM_EMPTY }
-        let leq: Option<bool> = bi_arr_sort_leq(mut vm, vals[pair], vals[pair + 1u64], cmp, numeric, pa, pb, mut call_args)
+        let leq: Option<bool> = bi_arr_sort_leq(mut vm, vals[pair], vals[pair + 1u64], cmp, numeric, pa, pb, mut call_args, fast_cb)
         if !(leq is .Some(_)) { return false }
         let ordered: bool = false
         if leq is .Some(x) { ordered = x }
@@ -2605,9 +2682,9 @@ priv fn bi_arr_sort_vec(mut vm: Vm, mut vals: Vec<Slot>, cmp: Slot) -> bool need
     let in_scratch: bool = false
     while width < n {
         if in_scratch {
-            if !bi_arr_sort_merge(mut vm, scratch, mut vals, scratch_keys, mut keys, has_keys, cmp, numeric, width, n, mut call_args) { return false }
+            if !bi_arr_sort_merge(mut vm, scratch, mut vals, scratch_keys, mut keys, has_keys, cmp, numeric, width, n, mut call_args, fast_cb) { return false }
         } else {
-            if !bi_arr_sort_merge(mut vm, vals, mut scratch, keys, mut scratch_keys, has_keys, cmp, numeric, width, n, mut call_args) { return false }
+            if !bi_arr_sort_merge(mut vm, vals, mut scratch, keys, mut scratch_keys, has_keys, cmp, numeric, width, n, mut call_args, fast_cb) { return false }
         }
         in_scratch = !in_scratch
         width = width * 2u64
@@ -2629,7 +2706,7 @@ priv fn bi_arr_sort_vec(mut vm: Vm, mut vals: Vec<Slot>, cmp: Slot) -> bool need
 /// with no boundary pre-check, so a merge of two runs costs exactly the comparisons it must. A
 /// run with no partner is copied across with none at all, and on a tie the left run wins, so the
 /// merge is stable.
-priv fn bi_arr_sort_merge(mut vm: Vm, src: Vec<Slot>, mut dst: Vec<Slot>, src_keys: Vec<u32>, mut dst_keys: Vec<u32>, has_keys: bool, cmp: Slot, numeric: bool, width: u64, n: u64, mut call_args: Vec<Slot>) -> bool needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_sort_merge(mut vm: Vm, src: Vec<Slot>, mut dst: Vec<Slot>, src_keys: Vec<u32>, mut dst_keys: Vec<u32>, has_keys: bool, cmp: Slot, numeric: bool, width: u64, n: u64, mut call_args: Vec<Slot>, fast_cb: VmFastCb) -> bool needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     let lo: u64 = 0
     let steps: u64 = 0
     while lo < n {
@@ -2647,7 +2724,7 @@ priv fn bi_arr_sort_merge(mut vm: Vm, src: Vec<Slot>, mut dst: Vec<Slot>, src_ke
             while kk < hi {
                 let take_a: bool = false
                 if ak < mid && bk < hi {
-                    let leq: Option<bool> = bi_arr_sort_leq(mut vm, src[ak], src[bk], cmp, numeric, src_keys[ak], src_keys[bk], mut call_args)
+                    let leq: Option<bool> = bi_arr_sort_leq(mut vm, src[ak], src[bk], cmp, numeric, src_keys[ak], src_keys[bk], mut call_args, fast_cb)
                     if !(leq is .Some(_)) { return false }
                     take_a = if leq is .Some(x) { x } else { true }
                 } else {
@@ -2673,7 +2750,7 @@ priv fn bi_arr_sort_merge(mut vm: Vm, src: Vec<Slot>, mut dst: Vec<Slot>, src_ke
             while k < hi {
                 let take_a: bool = false
                 if a < mid && b < hi {
-                    let leq: Option<bool> = bi_arr_sort_leq(mut vm, src[a], src[b], cmp, numeric, ATOM_EMPTY, ATOM_EMPTY, mut call_args)
+                    let leq: Option<bool> = bi_arr_sort_leq(mut vm, src[a], src[b], cmp, numeric, ATOM_EMPTY, ATOM_EMPTY, mut call_args, fast_cb)
                     if !(leq is .Some(_)) { return false }
                     take_a = if leq is .Some(x) { x } else { true }
                 } else {
@@ -2700,11 +2777,16 @@ priv fn bi_arr_sort_merge(mut vm: Vm, src: Vec<Slot>, mut dst: Vec<Slot>, src_ke
 /// compare of the precomputed keys. The comparator's two-slot buffer belongs to the caller.
 /// Inlined into both sort passes, where it is the innermost call of the whole sort.
 @inline
-priv fn bi_arr_sort_leq(mut vm: Vm, a: Slot, b: Slot, cmp: Slot, numeric: bool, ka: u32, kb: u32, mut call_args: Vec<Slot>) -> Option<bool> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+priv fn bi_arr_sort_leq(mut vm: Vm, a: Slot, b: Slot, cmp: Slot, numeric: bool, ka: u32, kb: u32, mut call_args: Vec<Slot>, fast_cb: VmFastCb) -> Option<bool> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     if !val_is_undef(cmp) {
-        call_args[0u64] = a
-        call_args[1u64] = b
-        let res: Option<Slot> = vm_call(mut vm, cmp, SLOT_UNDEF, call_args)
+        let res: Option<Slot> = Option.None
+        if fast_cb.valid {
+            res = vm_call_fast2(mut vm, fast_cb, a, b)
+        } else {
+            call_args[0u64] = a
+            call_args[1u64] = b
+            res = vm_call(mut vm, cmp, SLOT_UNDEF, call_args)
+        }
         if !(res is .Some(_)) { return Option.None }
         let r: Slot = if res is .Some(x) { x } else { SLOT_UNDEF }
         // The usual comparator answers with a number: compare it as one, with no conversion.

@@ -128,8 +128,11 @@ namespace ps;
 //   OP_MOD_I a=k   [v] -> [v % k]     OP_SUB_I a=k  [v] -> [v - k]
 //   OP_DIV_I a=k   [v] -> [v / k]     OP_MUL_CONST a=const  [v] -> [v * consts[a]]
 //   OP_ADD_LOCAL a=slot          locals[a] = locals[a] + pop()  (add or string append)
+//   OP_ADD_ELEM_LOCAL a=arr | (idx << 16) b=dst
+//                                locals[dst] = locals[dst] + locals[arr][locals[idx]]
 //   OP_LOCAL_SUB_I a=slot b=k    push locals[a] - k
 //   OP_LOCAL_MUL_I a=slot b=k    push locals[a] * k
+//   OP_LOCAL_MUL_CONST a=slot b=const   push locals[a] * consts[b]
 //   OP_ARITH_LOCAL_R a=BC_ARITH_* b=slot   [v] -> [v op locals[slot]]
 //   OP_ARITH_LOCAL_L a=BC_ARITH_* b=slot   [v] -> [locals[slot] op v]
 //   OP_LOCAL_STORE a=BC_LSTORE_* | (dst << 8) | (src1 << 20) b=src2 slot or i32
@@ -148,6 +151,7 @@ namespace ps;
 //   OP_CALL_LOCAL_1 a=slot      [arg] -> [result]   locals[a](arg), this=undefined
 //   OP_CALL_UPVAL_1 a=upvalue   [arg] -> [result]   upvalues[a](arg), this=undefined
 //   OP_RETURN_LOCAL a=slot      return locals[a]
+//   OP_YIELD_LOCAL a=slot       yield locals[a], push the sent value
 //
 // Fused jumps (the target is operand `b`)
 //   OP_JUMP_UNLESS_LOCAL_I a=slot | (BC_CMP_* << 16) | (imm_i8 << 24) b=target
@@ -2220,6 +2224,20 @@ priv fn comp_emit_imm_binop(mut c: Comp, a: AstArena, mut strs: StrTable, op: u8
     true
 }
 
+/// The constant-pool index of `eid` when it is the float literal `OP_MUL_CONST` takes: a
+/// number no exact `i32` (`0.5`, `0.001`) and not a negative zero. The value is appended to
+/// the pool, so only call this when the instruction is about to be emitted.
+priv fn comp_mul_const_idx(mut c: Comp, a: AstArena, eid: u32) -> Option<u32> {
+    if eid == AST_NONE { return .None }
+    if a.exprs[eid].kind != EXPR_NUM { return .None }
+    let x: f64 = a.exprs[eid].num_val
+    if comp_fit_i32(x) is .Some(_) { return .None }
+    if val_is_neg_zero(x) { return .None }
+    let at: u32 = c.prog.consts.len().to_u32()
+    c.prog.consts.push(val_num(x))
+    .Some(at)
+}
+
 // ---------------------------------------------------------------------------
 // Fused operands: plain locals, small constants, element keys and fused jumps
 // ---------------------------------------------------------------------------
@@ -2461,22 +2479,13 @@ priv fn comp_elem_key(c: Comp, a: AstArena, mut strs: StrTable, eid: u32) -> Ele
     }
     if op != TOK_PLUS { return comp_elem_none() }
     let off: u32 = comp_u32_const(c, a, mut strs, r, 65535u32)
-    if off != COMP_NONE {
+    if off != COMP_NONE && off > 0u32 {
         let direct: u32 = comp_small_local(c, a, mut strs, l)
         if direct != COMP_NONE {
             return ElemKey { kind: COMP_ELEM_LOCAL_OFF, slot: direct, scale: 0u32, offset: off, row: 0u32 }
         }
         let scaled: ElemKey = comp_elem_scaled(c, a, mut strs, l, off)
         if scaled.kind != COMP_ELEM_NONE { return scaled }
-    }
-    let off2: u32 = comp_u32_const(c, a, mut strs, l, 65535u32)
-    if off2 != COMP_NONE {
-        let direct2: u32 = comp_small_local(c, a, mut strs, r)
-        if direct2 != COMP_NONE {
-            return ElemKey { kind: COMP_ELEM_LOCAL_OFF, slot: direct2, scale: 0u32, offset: off2, row: 0u32 }
-        }
-        let scaled2: ElemKey = comp_elem_scaled(c, a, mut strs, r, off2)
-        if scaled2.kind != COMP_ELEM_NONE { return scaled2 }
     }
     // `i * stride + j` and `j + i * stride`: two index locals, one of them scaled.
     let row_a: ElemKey = comp_elem_scaled(c, a, mut strs, l, 0u32)
@@ -2936,6 +2945,22 @@ priv fn comp_assign_accum(mut c: Comp, a: AstArena, mut strs: StrTable, val: u32
     true
 }
 
+/// `x += arr[i]` with a discarded value, where `x`, `arr` and `i` are plain locals of
+/// this frame: one `OP_ADD_ELEM_LOCAL` reads `arr[i]` and adds it to `x` in place, where the
+/// long form emits `OP_GET_ELEM_LOCAL_OFF` and `OP_ADD_LOCAL`.
+priv fn comp_assign_elem_add(mut c: Comp, a: AstArena, mut strs: StrTable, val: u32, dst: u32, pos: u32) -> bool {
+    if val == AST_NONE { return false }
+    if a.exprs[val].kind != EXPR_MEMBER { return false }
+    if a.exprs[val].flag_a == false { return false }
+    if a.exprs[val].a != AST_NONE && a.exprs[a.exprs[val].a].kind == EXPR_SUPER { return false }
+    let arr: u32 = comp_small_local(c, a, mut strs, a.exprs[val].a)
+    if arr == COMP_NONE { return false }
+    let idx: u32 = comp_small_local(c, a, mut strs, a.exprs[val].b)
+    if idx == COMP_NONE { return false }
+    comp_emit(mut c, OP_ADD_ELEM_LOCAL, arr | (idx << 16u32), dst, pos)
+    true
+}
+
 /// `x = v`, `x += k`, `x = x + k` with a discarded value, on a plain local of this
 /// frame. `OP_SET_LOCAL` pops, so a store is just the value and the store.
 priv fn comp_assign_drop(mut c: Comp, a: AstArena, mut strs: StrTable, pat: u32, op: u8, val: u32, pos: u32) -> bool {
@@ -2986,6 +3011,12 @@ priv fn comp_assign_drop(mut c: Comp, a: AstArena, mut strs: StrTable, pat: u32,
                 c.fns[hit.level].locals[hit.li].num_ok = false
                 return true
             }
+        }
+        // `x += arr[i]` with the array and the index in plain locals: the element read
+        // and the in-place add become one op, with no value on the stack.
+        if op == TOK_PLUSEQ && comp_assign_elem_add(mut c, a, mut strs, val, lv.slot, pos) {
+            c.fns[hit.level].locals[hit.li].num_ok = false
+            return true
         }
         // `x += expr`: the local read and the store fold away. Safe because a plain
         // local of this frame is not a cell, so `expr` cannot write it, and `expr`
@@ -3495,6 +3526,26 @@ priv fn comp_binary(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
             }
         }
     }
+    // `local * f` with a float constant (`x * 0.5`): the slot read rides in the multiply
+    // itself, where the long form needs `OP_GET_LOCAL` before `OP_MUL_CONST`.
+    if op == TOK_STAR {
+        let slot: u32 = comp_plain_local(c, a, mut strs, l)
+        if slot != COMP_NONE {
+            let at: Option<u32> = comp_mul_const_idx(mut c, a, r)
+            if at is .Some(ci) {
+                comp_emit(mut c, OP_LOCAL_MUL_CONST, slot, ci, pos)
+                return
+            }
+        }
+        let slot_r: u32 = comp_plain_local(c, a, mut strs, r)
+        if slot_r != COMP_NONE {
+            let at: Option<u32> = comp_mul_const_idx(mut c, a, l)
+            if at is .Some(ci) {
+                comp_emit(mut c, OP_LOCAL_MUL_CONST, slot_r, ci, pos)
+                return
+            }
+        }
+    }
     // `k * x` puts the literal first; MUL commutes and a literal has no effect to
     // reorder, so the fused op still applies.
     if op == TOK_STAR {
@@ -3580,6 +3631,17 @@ priv fn comp_seq(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
 priv fn comp_yield(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
     let pos: u32 = a.exprs[eid].pos
     if a.exprs[eid].a != AST_NONE {
+        // `yield local`: the slot read rides in the yield, where the long form needs an
+        // `OP_GET_LOCAL` first. A plain local of this frame cannot be a cell, so nothing can
+        // observe the read moving. `yield*` keeps the long form, since it consumes an
+        // iterable rather than a value.
+        if a.exprs[eid].flag_a == false {
+            let slot: u32 = comp_plain_local(c, a, mut strs, a.exprs[eid].a)
+            if slot != COMP_NONE {
+                comp_emit(mut c, OP_YIELD_LOCAL, slot, 0u32, pos)
+                return
+            }
+        }
         comp_expr(mut c, a, mut strs, a.exprs[eid].a)
     } else {
         comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)

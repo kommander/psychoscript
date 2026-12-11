@@ -346,6 +346,16 @@ const OP_CALL_UPVAL_1: u8 = 168u8
 const OP_CALL_LOCAL_1: u8 = 169u8
 /// `a = const_idx`, `b = 0`: replace TOS with `TOS * const[a]` in place (`i * 0.5`).
 const OP_MUL_CONST: u8 = 170u8
+/// `a = local_slot`, `b = const_idx`: push `local[a] * const[b]`, the local read folded into
+/// the constant multiply (`x * 0.5`, `n * 0.001`).
+const OP_LOCAL_MUL_CONST: u8 = 171u8
+/// `a = local_slot`, `b = 0`: yield `local[a]` directly, skipping the push an `OP_GET_LOCAL`
+/// ahead of `OP_YIELD` costs.
+const OP_YIELD_LOCAL: u8 = 172u8
+/// `a = arr_slot | (idx_slot << 16)`, `b = dst_slot`: `local[dst] = local[dst] +
+/// local[arr][local[idx]]`, the element read and the in-place add of a statement-position
+/// `x += arr[i]` in one dispatch.
+const OP_ADD_ELEM_LOCAL: u8 = 173u8
 
 // Sub-operation kinds, packed into the `a` operand (or the `kind` bits of it) of the fused
 // arithmetic, comparison and local-store opcodes.
@@ -502,7 +512,7 @@ fn bc_assign_ic_slots(mut prog: ProgramData) -> u64 {
 // ---------------------------------------------------------------- disassembly
 
 /// The mnemonic of each opcode, indexed by opcode value.
-priv const BC_OP_NAMES: [str; 171] = [
+priv const BC_OP_NAMES: [str; 174] = [
     "OP_NOP", "OP_POP", "OP_DUP", "OP_DUP2", "OP_SWAP", "OP_ROT3", "OP_UNDEF", "OP_NULL",
     "OP_TRUE", "OP_FALSE", "OP_UNINIT", "OP_INT", "OP_CONST", "OP_STR", "OP_BIGINT", "OP_REGEXP",
     "OP_TEMPLATE",
@@ -538,12 +548,13 @@ priv const BC_OP_NAMES: [str; 171] = [
     "OP_SET_ELEM_DROP", "OP_SET_LOCAL_DROP",
     "OP_GET_ELEM_K", "OP_SET_ELEM_K", "OP_JUMP_UNLESS_LOCAL_I", "OP_LOCAL_SUB_I", "OP_LOCAL_MUL_I",
     "OP_CALL_UPVAL_1", "OP_CALL_LOCAL_1", "OP_MUL_CONST",
+    "OP_LOCAL_MUL_CONST", "OP_YIELD_LOCAL", "OP_ADD_ELEM_LOCAL",
 ]
 
 /// The disassembly mnemonic for an opcode (`"OP_UNKNOWN"` past the defined range), so a trace or a
 /// compiler dump reads `OP_JUMP_IF_FALSE` instead of a bare number.
 fn bc_op_name(op: u8) -> str {
-    if op.to_u32() < 171u32 { BC_OP_NAMES[op.to_u64()] } else { "OP_UNKNOWN" }
+    if op.to_u32() < 174u32 { BC_OP_NAMES[op.to_u64()] } else { "OP_UNKNOWN" }
 }
 
 /// A readable dump of one prototype: its shape, its captures, then one line per instruction with
@@ -567,7 +578,7 @@ fn bc_disasm_proto(proto: FuncProto) -> str {
         let pos: u32 = 0u32
         if i < proto.pos.len() { pos = proto.pos[i] }
         s.push("  ${i}  ${bc_op_name(ins.op)}")
-        if ins.op.to_u32() >= 171u32 { s.push("(${ins.op})") }
+        if ins.op.to_u32() >= 174u32 { s.push("(${ins.op})") }
         s.push("  a=${ins.a} b=${ins.b}  @${pos}\n")
     }
     s

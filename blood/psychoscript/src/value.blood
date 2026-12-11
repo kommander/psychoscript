@@ -54,61 +54,88 @@ const BIG_MAX_BITS: u64 = (1u64 << 20u64) - 64u64
 copy struct Slot { raw: u64 }
 
 /// A number slot. Every NaN (of any payload or sign) becomes the one canonical SLOT_NAN.
+@inline
 fn val_num(x: f64) -> Slot {
     if std.f64.is_nan(x) { SLOT_NAN } else { Slot { raw: x.to_bits() } }
 }
 
 /// An i32 as a JS number slot (numbers are doubles, never small integers).
+@inline
 fn val_int(x: i32) -> Slot { val_num(x.to_f64()) }
 
 /// A u32 as a JS number slot.
+@inline
 fn val_u32(x: u32) -> Slot { val_num(x.to_f64()) }
 
+@inline
 fn val_bool(b: bool) -> Slot { if b { SLOT_TRUE } else { SLOT_FALSE } }
 
+@inline
 fn val_str(id: u32) -> Slot { Slot { raw: (TAG_STR << TAG_SHIFT) | id.to_u64() } }
 
+@inline
 fn val_obj(id: u32) -> Slot { Slot { raw: (TAG_OBJ << TAG_SHIFT) | id.to_u64() } }
 
+@inline
 fn val_sym(id: u32) -> Slot { Slot { raw: (TAG_SYM << TAG_SHIFT) | id.to_u64() } }
 
+@inline
 fn val_big(id: u32) -> Slot { Slot { raw: (TAG_BIG << TAG_SHIFT) | id.to_u64() } }
 
+@inline
 fn val_token(t: u64) -> Slot { Slot { raw: (TAG_TOKEN << TAG_SHIFT) | (t & PAYLOAD_MASK48) } }
 
 /// The tag of a non-number slot, or 0 for a number.
+@inline
 fn val_tag(s: Slot) -> u64 {
     if s.raw >= TAG_BASE { s.raw >> TAG_SHIFT } else { 0u64 }
 }
 
+@inline
 fn val_is_num(s: Slot) -> bool { s.raw < TAG_BASE }
 
+@inline
 fn val_is_undef(s: Slot) -> bool { s.raw == VAL_RAW_UNDEF }
 
+@inline
 fn val_is_null(s: Slot) -> bool { s.raw == VAL_RAW_NULL }
 
+@inline
 fn val_is_nullish(s: Slot) -> bool { val_is_undef(s) || val_is_null(s) }
 
-fn val_is_bool(s: Slot) -> bool { val_is_num(s) == false && val_tag(s) == TAG_BOOL }
+// Every slot's numbers arrive canonicalized (val_num turns any NaN into SLOT_NAN), so a number
+// never has top bits >= 0xfff7 and comparing the shifted high half against a TAG_* is exact.
+@inline
+fn val_is_bool(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_BOOL }
 
-fn val_is_str(s: Slot) -> bool { val_is_num(s) == false && val_tag(s) == TAG_STR }
+@inline
+fn val_is_str(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_STR }
 
-fn val_is_obj(s: Slot) -> bool { val_is_num(s) == false && val_tag(s) == TAG_OBJ }
+@inline
+fn val_is_obj(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_OBJ }
 
-fn val_is_sym(s: Slot) -> bool { val_is_num(s) == false && val_tag(s) == TAG_SYM }
+@inline
+fn val_is_sym(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_SYM }
 
-fn val_is_big(s: Slot) -> bool { val_is_num(s) == false && val_tag(s) == TAG_BIG }
+@inline
+fn val_is_big(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_BIG }
 
-fn val_is_token(s: Slot) -> bool { val_is_num(s) == false && val_tag(s) == TAG_TOKEN }
+@inline
+fn val_is_token(s: Slot) -> bool { (s.raw >> TAG_SHIFT) == TAG_TOKEN }
 
+@inline
 fn val_is_uninit(s: Slot) -> bool { s.raw == VAL_RAW_UNINIT }
 
+@inline
 fn val_as_num(s: Slot) -> f64 { std.f64.from_bits(s.raw) }
 
+@inline
 fn val_as_bool(s: Slot) -> bool { (s.raw & 1u64) != 0u64 }
 
+@inline
 fn val_as_id(s: Slot) -> u32 { (s.raw & PAYLOAD_MASK32).to_u32() }
 
+@inline
 fn val_as_token(s: Slot) -> u64 { s.raw & PAYLOAD_MASK48 }
 
 // ---------------------------------------------------------------------------
@@ -439,6 +466,13 @@ fn val_f64_to_str(x: f64) -> str {
     if x == std.f64.INFINITY { return "Infinity" }
     if x == std.f64.NEG_INFINITY { return "-Infinity" }
     if x == 0.0 { return "0" }
+    // An integer in the i32 range prints as its plain decimal, which is what the shortest
+    // digits plus this layout would produce anyway; skip the formatter for those.
+    if x >= -2147483648.0 && x <= 2147483647.0 && x.trunc() == x {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(11u64)
+        b.push_i64(x.to_i64())
+        return std.text.from_utf8_lossy(b)
+    }
     let a: f64 = if x < 0.0 { -x } else { x }
     let raw: str = std.text.with_capacity(32u64)
     raw.push_f64_shortest(a)
