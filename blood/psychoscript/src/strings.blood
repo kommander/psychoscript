@@ -713,8 +713,12 @@ priv fn str_grow_retire(mut tbl: StrTable, g: u32) {
     tbl.grow_free.push(g)
 }
 
-/// Text bytes held by live entry `id` for heap-limit accounting: UTF-8 + UTF-16 bytes for flat
-/// entries, or the referenced byte slice length for grow-backed ASCII entries.
+/// Text bytes owned outright by live entry `id` for heap-limit accounting: UTF-8 + UTF-16 bytes
+/// for a flat entry, or the referenced byte slice length for a grow-backed one.
+///
+/// A grow-backed entry is only charged its slice here because the buffer behind it outlives the
+/// slice: `str_measured_grow_buf` names that buffer, and the collector charges every live pinned
+/// buffer once at its real length however many short slices share it.
 fn str_measured_text_bytes(tbl: StrTable, id: u32) -> u64 {
     let at: u64 = id.to_u64();
     if at >= tbl.entries.len() || !tbl.entries[at].alive { return 0u64 };
@@ -723,6 +727,13 @@ fn str_measured_text_bytes(tbl: StrTable, id: u32) -> u64 {
         if r.buf_id != STR_NO_GROW { return r.len.to_u64() };
     };
     2u64 * tbl.entries[at].utf16.len() + tbl.entries[at].utf8.len
+}
+
+/// The grow buffer live entry `id` reads its text from, or `STR_NO_GROW` when it stores the text
+/// itself or its ref no longer fits its buffer. Heap-limit accounting marks the buffer through
+/// this id, so a two-byte slice of a multi-megabyte builder charges the bytes the pin list keeps.
+fn str_measured_grow_buf(tbl: StrTable, id: u32) -> u32 {
+    str_grow_buf(tbl, id)
 }
 
 /// Reclaim one swept string slot during GC, clearing its flat buffers, grow reference and

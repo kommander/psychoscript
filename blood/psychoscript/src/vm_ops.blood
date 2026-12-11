@@ -585,7 +585,7 @@ fn ops_get_elem(mut vm: Vm, obj: Slot, key: Slot) -> Option<Slot> needs { PsHost
                 if at is .Some(i) {
                     let got: Option<Slot> = ops_index_read(mut vm, id, i.to_u64())
                     if got is .Some(v) { return .Some(v) }
-                    return .Some(SLOT_UNDEF)
+                    if kind == KIND_TYPED_VIEW { return .Some(SLOT_UNDEF) }
                 }
             }
         }
@@ -1206,6 +1206,10 @@ fn ops_add(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { PsHostAbi, std.
             if la + lb > vm.limits.max_heap_bytes {
                 vm_set_heap_fatal(mut vm)
                 return .None
+            }
+            if gc_meter_charge(mut vm.meter, la + lb) {
+                vm_gc_if_needed(mut vm)
+                if vm.has_fatal { return .None }
             }
         }
         return .Some(val_str(str_concat(mut vm.strs, ia, ib)))
@@ -2808,8 +2812,17 @@ fn ops_array_spread(mut vm: Vm, arr: Slot, iterable: Slot) -> bool needs { PsHos
     let iter_opt: Option<Slot> = iter_get(mut vm, iterable)
     if iter_opt is .None { return false }
     let iter: Slot = if iter_opt is .Some(x) { x } else { return false }
+    if iter_known_array_len(vm, iter) is .Some(rem) {
+        if ops_arr_len(vm, aid) + rem > 10_000_000u64 {
+            vm_throw_range(mut vm, "Invalid array length")
+            return false
+        }
+    }
     let going: bool = true
+    let nsteps: u64 = 0u64
     while going {
+        if (nsteps & 63u64) == 0u64 && !vm_check_limits(mut vm, 64u64) { return false }
+        nsteps += 1u64
         let step: Option<(Slot, bool)> = iter_next(mut vm, iter, SLOT_UNDEF)
         if step is .None { return false }
         if step is .Some(pair) {
@@ -2817,6 +2830,10 @@ fn ops_array_spread(mut vm: Vm, arr: Slot, iterable: Slot) -> bool needs { PsHos
             if done {
                 going = false
             } else {
+                if ops_arr_len(vm, aid) >= 10_000_000u64 {
+                    vm_throw_range(mut vm, "Invalid array length")
+                    return false
+                }
                 ops_dense_push(mut vm, aid, val)
             }
         }

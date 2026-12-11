@@ -173,10 +173,15 @@ copy struct AccessorObj {
 
 /// One entry of an `OrderedMapObj`. A deleted entry stays in `entries` (a tombstone) with
 /// `alive: false` until `omap_compact` rewrites the list, so insertion order never changes.
+///
+/// `seq` is a monotonic insertion sequence number handed out by `OrderedMapObj.next_seq`. Entries
+/// are strictly ascending by it (compaction copies survivors intact), which lets a live iterator
+/// find the next entry after the last one it visited even once compaction has shifted indices.
 copy struct MapEntry {
     key: Slot,
     val: Slot,
     key_hash: u64,
+    seq: u64,
     alive: bool,
 }
 
@@ -185,11 +190,17 @@ copy struct MapEntry {
 /// `buckets` is an open-addressed table of entry indices (power-of-two length, `-1` empty) and
 /// `next_link[i]` is the next entry index in entry `i`'s bucket (`-1` ends the chain). Both are
 /// kept the same length as `entries` (`buckets` is sized by load, `next_link` by entries).
+///
+/// `next_seq` is the sequence number the next appended entry takes. It is monotonic for the life
+/// of the object and is deliberately not reset by `omap_clear`, so entries added after `clear()`
+/// still sort after everything a live iterator has already visited (ES2015 `Map`/`Set`
+/// iteration semantics).
 struct OrderedMapObj {
     entries: Vec<MapEntry>,
     live_count: u64,
     buckets: Vec<i32>,
     next_link: Vec<i32>,
+    next_seq: u64,
 }
 
 /// One job attached to a settled (or settling) promise.
@@ -1219,6 +1230,7 @@ fn omap_new() -> OrderedMapObj {
         live_count: 0u64,
         buckets: Vec.filled(OMAP_INITIAL_BUCKETS, -1i32),
         next_link: [],
+        next_seq: 0u64,
     }
 }
 
@@ -1361,10 +1373,13 @@ fn omap_set_bigints(mut m: OrderedMapObj, strs: StrTable, bigints: Vec<BigIntVal
     }
     omap_grow_if_needed(mut m)
     let idx: u64 = m.entries.len()
+    let seq: u64 = m.next_seq
+    m.next_seq += 1u64
     m.entries.push(MapEntry {
         key: key,
         val: val,
         key_hash: h,
+        seq: seq,
         alive: true,
     })
     m.next_link.push(-1i32)
@@ -1424,7 +1439,8 @@ fn omap_maybe_compact(mut m: OrderedMapObj) {
 }
 
 /// Rewrites `entries` without tombstones, preserving the order of the survivors, and rebuilds
-/// the bucket table at the same size.
+/// the bucket table at the same size. Each survivor is moved whole, so its `seq` is unchanged and
+/// the list stays strictly ascending by it.
 fn omap_compact(mut m: OrderedMapObj) {
     let kept: Vec<MapEntry> = []
     let i: u64 = 0
@@ -1446,6 +1462,29 @@ fn omap_clear(mut m: OrderedMapObj) {
     m.live_count = 0u64
     m.buckets = Vec.filled(OMAP_INITIAL_BUCKETS, -1i32)
     m.next_link.clear()
+    // `next_seq` is not reset: ES2015 says entries added after `clear()` are visited by a live
+    // iterator, which this file's cursor model gets by keeping their seq above everything seen.
+}
+
+/// The smallest entry index whose `seq` is greater than `last_seq`, or `entries.len()` if there is
+/// none. `hint` is the index the caller expects (`last_seq`'s index plus one); it costs one compare
+/// in steady state, and a binary search covers the case where compaction shifted indices.
+fn omap_next_after_seq(m: OrderedMapObj, last_seq: u64, hint: u64) -> u64 {
+    let n: u64 = m.entries.len()
+    if hint > 0u64 && hint <= n && m.entries[hint - 1u64].seq == last_seq {
+        return hint
+    }
+    let at: u64 = 0
+    let end: u64 = n
+    while at < end {
+        let mid: u64 = at + (end - at) / 2u64
+        if m.entries[mid].seq > last_seq {
+            end = mid
+        } else {
+            at = mid + 1u64
+        }
+    }
+    at
 }
 
 /// The number of live entries (a tombstone is not an entry).

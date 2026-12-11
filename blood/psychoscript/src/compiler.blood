@@ -2141,7 +2141,8 @@ priv fn comp_fit_i32(x: f64) -> Option<i32> {
 }
 
 /// The `i32` an expression is as a literal: a number literal (a negated one too), or a
-/// read of a `const` bound to a numeric literal in this frame.
+/// read of a `const` bound to a numeric literal in this frame. A `switch`-body binding is
+/// never folded, because another case can jump over the store that gives it its value.
 priv fn comp_int_lit(c: Comp, a: AstArena, mut strs: StrTable, eid: u32) -> Option<i32> {
     if eid == AST_NONE { return .None }
     let k: u8 = a.exprs[eid].kind
@@ -2159,7 +2160,7 @@ priv fn comp_int_lit(c: Comp, a: AstArena, mut strs: StrTable, eid: u32) -> Opti
     if hit.found == false { return .None }
     if hit.level != c.cur_fn { return .None }
     let lv: LocalVar = c.fns[hit.level].locals[hit.li]
-    if lv.has_const_num == false || lv.is_cell { return .None }
+    if lv.has_const_num == false || lv.is_cell || lv.switch_bound { return .None }
     comp_fit_i32(lv.const_num)
 }
 
@@ -3998,10 +3999,47 @@ priv fn comp_local_exists(c: Comp, slot: u32) -> bool {
     false
 }
 
+/// Adds the binder-time expressions a binding pattern evaluates: a default value, and the
+/// computed key of an object pattern property. Bound names are left out, so the pattern itself
+/// is no read of what it declares.
+priv fn comp_scan_pat_reads(mut c: Comp, a: AstArena, mut strs: StrTable, pid: u32, mut ns: NameTable) {
+    if pid == AST_NONE { return }
+    let k: u8 = a.pats[pid].kind
+    if k == PAT_ARRAY {
+        let start: u32 = a.pats[pid].a
+        let len: u32 = a.pats[pid].b
+        let i: u32 = 0u32
+        while i < len {
+            comp_scan_pat_reads(mut c, a, mut strs, a.id_pool[start + i], mut ns)
+            i = i + 1u32
+        }
+        return
+    }
+    if k == PAT_OBJECT {
+        let start: u32 = a.pats[pid].a
+        let len: u32 = a.pats[pid].b
+        let i: u32 = 0u32
+        while i < len {
+            if a.props[start + i].computed { comp_scan_expr(mut c, a, mut strs, a.props[start + i].key_expr, mut ns) }
+            comp_scan_pat_reads(mut c, a, mut strs, a.props[start + i].val_expr, mut ns)
+            i = i + 1u32
+        }
+        return
+    }
+    if k == PAT_ASSIGN {
+        comp_scan_expr(mut c, a, mut strs, a.pats[pid].b, mut ns)
+        comp_scan_pat_reads(mut c, a, mut strs, a.pats[pid].a, mut ns)
+        return
+    }
+    if k == PAT_REST {
+        comp_scan_pat_reads(mut c, a, mut strs, a.pats[pid].a, mut ns)
+    }
+}
+
 /// Adds the names a statement can read, leaving out the ones it declares: a `var`/`let`/`const`
-/// statement contributes its initialisers only, so `let x = 1` is no read of `x`. Every other
-/// shape contributes whatever the capture scan finds, which can only make a dead zone look
-/// needed when it is not.
+/// statement contributes its initialisers and its binders' default/computed-key expressions only,
+/// so `let x = 1` is no read of `x`. Every other shape contributes whatever the capture scan
+/// finds, which can only make a dead zone look needed when it is not.
 priv fn comp_scan_reads(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, mut ns: NameTable) {
     if sid == AST_NONE { return }
     if a.stmts[sid].kind == STMT_VAR {
@@ -4009,6 +4047,7 @@ priv fn comp_scan_reads(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, 
         let len: u32 = a.stmts[sid].b
         let i: u32 = 0u32
         while i < len {
+            comp_scan_pat_reads(mut c, a, mut strs, a.var_decls[start + i].pat, mut ns)
             if a.var_decls[start + i].init != AST_NONE {
                 comp_scan_expr(mut c, a, mut strs, a.var_decls[start + i].init, mut ns)
             }

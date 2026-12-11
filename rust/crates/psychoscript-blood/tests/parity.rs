@@ -1112,3 +1112,442 @@ fn array_copywithin_shrink_and_simd_typed_roundtrip() {
         }),
     );
 }
+
+#[test]
+fn stage3_limits_nested_short_loops_and_infinite_iterators() {
+    // CRITICAL #1: short nested callback loops must still trip max_steps / timeout_ms.
+    let lim = Limits {
+        max_steps: Some(5_000),
+        ..Limits::default()
+    };
+    let rt = Runtime::new().limits(lim);
+    let out = rt.execute("return Array.from({ length: 50000 }, (_, i) => i + 1).length;");
+    assert!(
+        out.result.is_err(),
+        "nested Array.from callback must hit max_steps"
+    );
+
+    // HIGH #11: infinite Iterator helper chains must hit max_steps cleanly.
+    let out_to_arr = rt.execute(
+        "return Iterator.from({ next() { return { value: 1, done: false }; } }).toArray();",
+    );
+    assert!(
+        out_to_arr.result.is_err(),
+        "infinite Iterator.toArray must hit max_steps"
+    );
+
+    let out_filter = rt.execute(
+        "return Iterator.from({ next() { return { value: 1, done: false }; } }).filter(() => false).toArray();",
+    );
+    assert!(
+        out_filter.result.is_err(),
+        "infinite Iterator.filter must hit max_steps"
+    );
+
+    let out_reduce = rt.execute(
+        "return Iterator.from({ next() { return { value: 1, done: false }; } }).reduce((a, b) => a + b, 0);",
+    );
+    assert!(
+        out_reduce.result.is_err(),
+        "infinite Iterator.reduce must hit max_steps"
+    );
+
+    // MED #16: huge array-like in Function.prototype.apply must hit limits.
+    let out_apply = rt.execute("return ((...xs) => xs.length).apply(null, { length: 100000000 });");
+    assert!(
+        out_apply.result.is_err(),
+        "huge array-like apply must hit max_steps"
+    );
+
+    // MED #22: flatMap inner copy loop must hit limits.
+    let out_flat = rt.execute(
+        "const big = new Array(2000).fill(1); return [1, 2, 3, 4, 5].flatMap(() => big).length;",
+    );
+    assert!(
+        out_flat.result.is_err(),
+        "flatMap inner copy loop must hit max_steps"
+    );
+}
+
+#[test]
+fn stage3_dense_holes_and_sparse_arrays() {
+    let outcome = Runtime::new().execute(
+        r#"
+        // HIGH #2: dense array holes must never leak SLOT_UNINIT through fused OP_GET_ELEM*.
+        const a = [1, , 3];
+        const idx = 1;
+        const holeLocal = a[idx];
+        const holeConst = a[1];
+        const holeDyn = a[0 + 1];
+        const holeSum = (() => { let s = 0; const i = 1; s += a[i]; return Number.isNaN(s); })();
+
+        // Prototype element lookup through a hole.
+        const proto = [10, 20, 30];
+        const child = [1, , 3];
+        Object.setPrototypeOf(child, proto);
+        const ci = 1;
+        const inherited = [child[1], child[ci]];
+
+        // HIGH #3 & MED #15: sparse array behavior across push, map, for..of, JSON.stringify.
+        const sp = [];
+        sp[100000] = 42;
+        const isArr = Array.isArray(sp);
+        const lenBefore = sp.length;
+        const pushedLen = sp.push(99);
+        const spRead = [sp[0] === undefined, sp[100000], sp[100001]];
+
+        const spSmall = [];
+        spSmall[100000] = 1;
+        spSmall.length = 3;
+        spSmall[2] = 7;
+        const spJson = JSON.stringify(spSmall);
+        const spIter = [];
+        for (const v of spSmall) spIter.push(v === undefined ? null : v);
+        const spMapped = spSmall.map((x) => x * 2);
+
+        // Huge sparse arrays must reject spread / Buffer.from / Buffer.concat in O(1) without hanging.
+        const huge = [1, 2];
+        huge[4294967294] = "end";
+        let spreadErr = "ok";
+        try { const _x = [...huge]; } catch (e) { spreadErr = e.name; }
+        let bufFromErr = "ok";
+        try { const a = []; a[50000000] = 1; Buffer.from(a); } catch (e) { bufFromErr = e.name; }
+        let bufConcatErr = "ok";
+        try { const a = []; a[10000000] = Buffer.of(1); Buffer.concat(a); } catch (e) { bufConcatErr = e.name; }
+
+        return {
+            spreadErr,
+            bufFromErr,
+            bufConcatErr,
+            holeLocalUndef: holeLocal === undefined && typeof holeLocal === "undefined",
+            holeConstUndef: holeConst === undefined && typeof holeConst === "undefined",
+            holeDynUndef: holeDyn === undefined && typeof holeDyn === "undefined",
+            holeSum,
+            inherited,
+            isArr,
+            lenBefore,
+            pushedLen,
+            spRead,
+            spJson,
+            spIter,
+            spMappedLen: spMapped.length,
+            spMapped2: spMapped[2],
+            spMapped0Hole: !(0 in spMapped),
+        };
+    "#,
+    );
+
+    assert_same(
+        &value(&outcome),
+        &json!({
+            "spreadErr": "RangeError",
+            "bufFromErr": "RangeError",
+            "bufConcatErr": "RangeError",
+            "holeLocalUndef": true,
+            "holeConstUndef": true,
+            "holeDynUndef": true,
+            "holeSum": true,
+            "inherited": [20, 20],
+            "isArr": true,
+            "lenBefore": 100001,
+            "pushedLen": 100002,
+            "spRead": [true, 42, 99],
+            "spJson": "[null,null,7]",
+            "spIter": [null, null, 7],
+            "spMappedLen": 3,
+            "spMapped2": 14,
+            "spMapped0Hole": true,
+        }),
+    );
+}
+
+#[test]
+fn stage3_compiler_tdz_patterns_and_switch_const() {
+    let outcome = Runtime::new().execute(
+        r#"
+        // HIGH #4: loop-body binding patterns reading a later lexical binding must hit TDZ.
+        let tdzKey = "none";
+        try {
+            for (let i = 0; i < 2; i++) {
+                const { [x]: a } = { 1: 2 };
+                const x = 1;
+                void a;
+            }
+        } catch (e) {
+            tdzKey = e.name;
+        }
+
+        let tdzDefault = "none";
+        try {
+            for (let i = 0; i < 2; i++) {
+                const [a = y] = [];
+                const y = 1;
+                void a;
+            }
+        } catch (e) {
+            tdzDefault = e.name;
+        }
+
+        // MED #14: switch_bound const jumped over must throw ReferenceError, not fold 42.
+        let tdzSwitch = "none";
+        try {
+            switch (1) {
+                case 0:
+                    const c = 42;
+                case 1:
+                    tdzSwitch = "folded:" + c;
+                    break;
+            }
+        } catch (e) {
+            tdzSwitch = e.name;
+        }
+
+        return { tdzKey, tdzDefault, tdzSwitch };
+    "#,
+    );
+
+    assert_same(
+        &value(&outcome),
+        &json!({
+            "tdzKey": "ReferenceError",
+            "tdzDefault": "ReferenceError",
+            "tdzSwitch": "ReferenceError",
+        }),
+    );
+}
+
+#[test]
+fn stage3_gc_lone_surrogates_grow_slice_limit_and_pinning() {
+    // HIGH #5: unreachable lone-surrogate strings must be swept and not exhaust max_heap_bytes.
+    let lim = Limits {
+        max_heap_bytes: Some(256 * 1024),
+        ..Limits::default()
+    };
+    let rt_surr = Runtime::new().limits(lim);
+    let out_surr = rt_surr.execute(
+        r#"
+        const hi = String.fromCharCode(0xD800);
+        let last = 0;
+        for (let i = 0; i < 1500; i++) {
+            const s = hi + "x".repeat(400) + i;
+            last = s.length;
+        }
+        return last;
+    "#,
+    );
+    assert!(
+        out_surr.result.is_ok(),
+        "unreachable lone surrogates should be swept cleanly: {:?}",
+        out_surr.result
+    );
+
+    // HIGH #6: 2-byte slice pinning a huge grow buffer must trip max_heap_bytes.
+    let rt_pin = Runtime::new().limits(lim);
+    let out_pin = rt_pin.execute(
+        r#"
+        const kept = [];
+        for (let i = 0; i < 8; i++) {
+            let big = "a".repeat(200);
+            for (let j = 0; j < 9; j++) big = big + big;
+            kept.push(big.slice(0, 2));
+        }
+        return kept.length;
+    "#,
+    );
+    assert!(
+        out_pin.result.is_err(),
+        "slices pinning multi-MB grow buffers must trip max_heap_bytes"
+    );
+
+    // HIGH #12 & #13: join and Object.groupBy preserve pinned roots across GC inside callbacks.
+    let out_pin_ok = Runtime::new().execute(
+        r#"
+        const arr = [{ toString() { let t = ""; for (let i = 0; i < 200; i++) t += "z"; return "ok" + t.length; } }, "end"];
+        const joined = arr.join("|");
+        const items = [];
+        for (let i = 0; i < 80; i++) items.push({ k: i % 4, v: i });
+        const grouped = Object.groupBy(items, (item) => {
+            const trash = new Array(20).fill(item.v);
+            return "g" + (trash[0] % 4);
+        });
+        return {
+            joined,
+            g0: grouped.g0.length,
+            g3: grouped.g3.length,
+            sample: grouped.g1[0].v,
+        };
+    "#,
+    );
+    assert_same(
+        &value(&out_pin_ok),
+        &json!({
+            "joined": "ok200|end",
+            "g0": 20,
+            "g3": 20,
+            "sample": 1,
+        }),
+    );
+}
+
+#[test]
+fn stage3_map_set_compaction_and_delete_reinsert_cursors() {
+    let outcome = Runtime::new().execute(
+        r#"
+        // (a) 40-entry Map deleting k0..k36 in first iteration must visit k37, k38, k39.
+        const m1 = new Map();
+        const m2 = new Map();
+        for (let i = 0; i < 40; i++) {
+            m1.set("k" + i, i);
+            m2.set("k" + i, i);
+        }
+        const seenForOf = [];
+        for (const [k] of m1) {
+            seenForOf.push(k);
+            if (k === "k0") {
+                for (let i = 0; i <= 36; i++) m1.delete("k" + i);
+            }
+        }
+        const seenForEach = [];
+        m2.forEach((_, k) => {
+            seenForEach.push(k);
+            if (k === "k0") {
+                for (let i = 0; i <= 36; i++) m2.delete("k" + i);
+            }
+        });
+
+        // (b) 100-entry drain via for..of and forEach must leave size === 0 for both Map & Set.
+        const mDrain1 = new Map();
+        const mDrain2 = new Map();
+        const sDrain1 = new Set();
+        const sDrain2 = new Set();
+        for (let i = 0; i < 100; i++) {
+            mDrain1.set("d" + i, i);
+            mDrain2.set("d" + i, i);
+            sDrain1.add(i);
+            sDrain2.add(i);
+        }
+        let c1 = 0, c2 = 0, c3 = 0, c4 = 0;
+        for (const [k] of mDrain1) { mDrain1.delete(k); c1++; }
+        mDrain2.forEach((_, k) => { mDrain2.delete(k); c2++; });
+        for (const v of sDrain1) { sDrain1.delete(v); c3++; }
+        sDrain2.forEach((v) => { sDrain2.delete(v); c4++; });
+
+        // (c) Delete-then-reinsert current key visits remaining entries AND revisits key at end.
+        const mRe1 = new Map([["a", 1], ["b", 2], ["c", 3]]);
+        const re1 = [];
+        let did1 = false;
+        for (const [k] of mRe1) {
+            re1.push(k);
+            if (k === "a" && !did1) {
+                did1 = true;
+                mRe1.delete("a");
+                mRe1.set("a", 99);
+            }
+        }
+        const mRe2 = new Map([["a", 1], ["b", 2], ["c", 3]]);
+        const re2 = [];
+        let did2 = false;
+        mRe2.forEach((_, k) => {
+            re2.push(k);
+            if (k === "a" && !did2) {
+                did2 = true;
+                mRe2.delete("a");
+                mRe2.set("a", 99);
+            }
+        });
+
+        return {
+            seenForOf,
+            seenForEach,
+            drains: [mDrain1.size, mDrain2.size, sDrain1.size, sDrain2.size, c1, c2, c3, c4],
+            re1,
+            re2,
+        };
+    "#,
+    );
+
+    assert_same(
+        &value(&outcome),
+        &json!({
+            "seenForOf": ["k0", "k37", "k38", "k39"],
+            "seenForEach": ["k0", "k37", "k38", "k39"],
+            "drains": [0, 0, 0, 0, 100, 100, 100, 100],
+            "re1": ["a", "b", "c", "a"],
+            "re2": ["a", "b", "c", "a"],
+        }),
+    );
+}
+
+#[test]
+fn stage3_json_stringify_freeze_host_depth_and_array_from() {
+    let outcome = Runtime::new().execute(
+        r#"
+        // HIGH #9: mid-walk delete of earlier key inside getter and child toJSON never skips c.
+        const o1 = { a: 1, get b() { delete o1.a; return 2; }, c: 3 };
+        const s1 = JSON.stringify(o1);
+        const o2 = { a: 1, b: { toJSON() { delete o2.a; return 2; } }, c: 3 };
+        const s2 = JSON.stringify(o2);
+
+        // HIGH #10: callable array element with toJSON invokes toJSON.
+        const fnWithJson = () => {};
+        fnWithJson.toJSON = () => 42;
+        const s3 = JSON.stringify([fnWithJson]);
+
+        // MED #20: mid-walk installation of Object.prototype.toJSON is observed.
+        const o3 = {
+            a: { toJSON() { Object.prototype.toJSON = function () { return "proto"; }; return "first"; } },
+            b: { x: 1 },
+        };
+        let s4 = "";
+        try {
+            s4 = JSON.stringify(o3);
+        } finally {
+            delete Object.prototype.toJSON;
+        }
+
+        // MED #23: Object.freeze on non-empty TypedArray throws TypeError; empty succeeds.
+        let freezeNonEmpty = "ok";
+        try { Object.freeze(new Uint8Array(1)); } catch (e) { freezeNonEmpty = e.name; }
+        const emptyTa = Object.freeze(new Uint8Array(0));
+        const freezeEmpty = Object.isFrozen(emptyTa);
+
+        // LOW #34: Array.from mapper receives exactly 2 args (value, index), not 3.
+        const arities = Array.from([10, 20], function () { return arguments.length; });
+
+        // MED #19: sync-completed async functions in a loop recycle coroutines cleanly.
+        const f = async (n) => n + 1;
+        let pSum = 0;
+        for (let i = 0; i < 200; i++) pSum += await f(i);
+
+        return { s1, s2, s3, s4, freezeNonEmpty, freezeEmpty, arities, pSum };
+    "#,
+    );
+
+    assert_same(
+        &value(&outcome),
+        &json!({
+            "s1": "{\"a\":1,\"b\":2,\"c\":3}",
+            "s2": "{\"a\":1,\"b\":2,\"c\":3}",
+            "s3": "[42]",
+            "s4": "{\"a\":\"first\",\"b\":\"proto\"}",
+            "freezeNonEmpty": "TypeError",
+            "freezeEmpty": true,
+            "arities": [2, 2],
+            "pSum": 20100,
+        }),
+    );
+
+    // MED #24: host_write_fast_json must honor configured max_value_depth.
+    let lim = Limits {
+        max_value_depth: Some(2),
+        ..Limits::default()
+    };
+    let echo = HostFunction::new(|args, _| Ok(args.into_iter().next().unwrap_or(HostValue::Null)));
+    let rt = Runtime::new().limits(lim).host_fn("echo", echo);
+    let deep = rt.execute("return echo({ a: { b: { c: 1 } } });");
+    assert!(
+        deep.result.is_err(),
+        "host call with nesting past max_value_depth=2 must fail: {:?}",
+        deep.result
+    );
+}

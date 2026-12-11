@@ -1017,8 +1017,15 @@ fn bi_typed_collect(mut vm: Vm, src: Slot) -> Option<Vec<Slot>> needs { PsHostAb
         if ops_is_callable(vm, f) {
             let it: Option<Slot> = iter_get(mut vm, src)
             if it is .Some(iter) {
+                if iter_known_array_len(vm, iter) is .Some(rem) {
+                    if rem > MAX_BUFFER_BYTES {
+                        vm_throw_range(mut vm, "Invalid array length")
+                        return .None
+                    }
+                }
                 let going: bool = true
                 while going {
+                    if (out.len() & 63u64) == 0u64 && !vm_check_limits(mut vm, 64u64) { return .None }
                     let st: Option<(Slot, bool)> = iter_next(mut vm, iter, SLOT_UNDEF)
                     if st is .Some(p) {
                         if p.1 { break }

@@ -1024,6 +1024,28 @@ priv fn bi_core_list_from_iterable(mut vm: Vm, s: Slot) -> Option<Vec<Slot>> nee
     .Some(out)
 }
 
+/// Charges `held` bytes of array-like result to the heap meter; `.false` once `maxHeapBytes` is spent.
+///
+/// `out` is a native vector, so a huge array-like (`{ length: 1e9 }`) commits gigabytes the
+/// collector never sees and a measurement of the heap would never call over budget: the byte count
+/// itself is the test, as it is for a string built by `repeat`. The check measures but never
+/// collects, because the source object and the elements already read live in Rust locals, which a
+/// collection running inside this native would free.
+///
+/// Without a `maxHeapBytes` budget there is nothing to compare, so the meter is left alone.
+@inline
+priv fn bi_core_charge_elem(mut vm: Vm, held: u64) -> bool {
+    if !vm.limits.has_max_heap_bytes { return true }
+    if held > vm.limits.max_heap_bytes {
+        vm_set_heap_fatal(mut vm);
+        return false
+    }
+    if gc_meter_charge(mut vm.meter, HEAP_ELEMENT_BYTES) {
+        if !vm_check_heap_limit(mut vm) { return false }
+    }
+    true
+}
+
 /// An array-like's elements: a real array is copied, anything else is read through `length`.
 priv fn bi_core_array_like(mut vm: Vm, s: Slot) -> Option<Vec<Slot>> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     let out: Vec<Slot> = Vec.new<Slot>();
@@ -1031,8 +1053,14 @@ priv fn bi_core_array_like(mut vm: Vm, s: Slot) -> Option<Vec<Slot>> needs { PsH
     if val_is_obj(s) && bi_core_is_indexed(vm, val_as_id(s)) {
         let oid: u32 = val_as_id(s);
         let n: u64 = bi_core_array_len(vm, oid);
+        let held: u64 = 0u64;
         let i: u64 = 0u64;
         while i < n {
+            // One budget check per 64 elements: reading a dense store only touches the heap, so
+            // the clock is read once per batch instead of once per element.
+            if (i & 63u64) == 0u64 && !vm_check_limits(mut vm, 256u64) { return .None }
+            held = held + HEAP_ELEMENT_BYTES;
+            if !bi_core_charge_elem(mut vm, held) { return .None }
             out.push(bi_core_array_get(vm, oid, i));
             i = i + 1u64
         }
@@ -1044,8 +1072,14 @@ priv fn bi_core_array_like(mut vm: Vm, s: Slot) -> Option<Vec<Slot>> needs { PsH
     let num: Option<f64> = ops_to_number(mut vm, lv);
     if num is .None { return .None }
     let n: u64 = val_to_length(if num is .Some(v) { v } else { 0.0 });
+    let held: u64 = 0u64;
     let i: u64 = 0u64;
     while i < n {
+        // A `length` of 1e9 is one number in the source and a billion slots in `out`: the batch
+        // check and the element charge are what stop it before the vectors are committed.
+        if (i & 63u64) == 0u64 && !vm_check_limits(mut vm, 256u64) { return .None }
+        held = held + HEAP_ELEMENT_BYTES;
+        if !bi_core_charge_elem(mut vm, held) { return .None }
         let item: Option<Slot> = ops_get_elem(mut vm, s, val_num(i.to_f64()));
         if item is .Some(v) { out.push(v) } else { out.push(SLOT_UNDEF) }
         i = i + 1u64
@@ -1508,6 +1542,20 @@ priv fn bi_core_integrity(mut vm: Vm, level: u64, value: Slot) -> Slot {
     if !val_is_obj(value) { return value }
     let oid: u32 = val_as_id(value);
     let old: u8 = vm.heap.objs[oid.to_u64()].flags;
+    // A typed array with elements can never be frozen: its indexed properties have no writable
+    // flag to clear, so TestIntegrityLevel would stay false (ECMA-262 7.3.15). A DataView and an
+    // empty view (new Uint8Array(0)) have no elements and remain freezable. The check sits before
+    // the O(1) answers below, so freezing such a view twice still throws.
+    if level == 2u64 && vm.heap.objs[oid.to_u64()].kind == KIND_TYPED_VIEW {
+        let vi: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64();
+        if vi < vm.heap.typed_views.len() {
+            let view: TypedViewObj = vm.heap.typed_views[vi];
+            if view.elem_kind != ELEM_DATA_VIEW && view.elem_len > 0u64 {
+                vm_throw_type(mut vm, "Cannot freeze array buffer views with elements");
+                return SLOT_UNDEF
+            }
+        }
+    }
     // Already at (or past) the requested level: every property was fixed last time, so the
     // walk below would rewrite the same flags. Answer in O(1) instead.
     if level == 1u64 && (old & OBJ_SEALED) != 0u8 { return value }
@@ -2083,6 +2131,12 @@ priv fn bi_core_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { PsHostAbi,
     let out: u32 = bi_core_new_object(mut vm, -1i32);
     let group_keys: Vec<PropKey> = Vec.new<PropKey>();
     let group_arrs: Vec<u32> = Vec.new<u32>();
+    // The callback runs a nested interpreter loop that collects garbage, and while it does, `cb`,
+    // `out` and every group array are only reachable through Rust locals: each one is pinned before
+    // user code can run, and every exit path unpins all of them.
+    let keep_cb: u8 = bi_core_hold(mut vm, cb);
+    let keep_out: u8 = bi_core_hold(mut vm, val_obj(out));
+    let group_pins: Vec<u8> = Vec.new<u8>();
     // One two-slot argument vector for every call: the callback call already copies what it
     // needs, so the per-item vector was pure allocation.
     let cargs: Vec<Slot> = Vec.with_capacity<Slot>(2u64);
@@ -2090,24 +2144,45 @@ priv fn bi_core_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { PsHostAbi,
     cargs.push(SLOT_UNDEF);
     let i: u64 = 0u64;
     while i < items.len() {
-        cargs[0] = items[i];
+        // `items` is a native vector too, so the element is pinned across the whole body: the
+        // callback and the key conversion both run user code.
+        let item: Slot = items[i];
+        let keep_item: u8 = bi_core_hold(mut vm, item);
+        cargs[0] = item;
         cargs[1] = val_num(i.to_f64());
         let r: Option<Slot> = vm_call(mut vm, cb, SLOT_UNDEF, cargs);
-        if r is .None { return SLOT_UNDEF }
+        if r is .None {
+            bi_core_drop(mut vm, item, keep_item);
+            bi_core_release_groups(mut vm, group_arrs, group_pins);
+            bi_core_drop(mut vm, val_obj(out), keep_out);
+            bi_core_drop(mut vm, cb, keep_cb);
+            return SLOT_UNDEF
+        }
         let keyv: Slot = if r is .Some(v) { v } else { SLOT_UNDEF };
         let ko: Option<PropKey> = bi_core_to_key(mut vm, keyv);
-        if ko is .None { return SLOT_UNDEF }
+        if ko is .None {
+            bi_core_drop(mut vm, item, keep_item);
+            bi_core_release_groups(mut vm, group_arrs, group_pins);
+            bi_core_drop(mut vm, val_obj(out), keep_out);
+            bi_core_drop(mut vm, cb, keep_cb);
+            return SLOT_UNDEF
+        }
         let k: PropKey = if ko is .Some(v) { v } else { PropKey { key: ATOM_EMPTY, is_sym: false } };
         let found: i64 = bi_core_find_group(group_keys, k);
         if found < 0i64 {
             let arr: u32 = bi_core_new_array(mut vm);
-            bi_core_array_push(mut vm, arr, items[i]);
+            // A group array is filled by later callbacks, so it is pinned as soon as it exists,
+            // not once the walk is over.
+            let keep_arr: u8 = bi_core_hold(mut vm, val_obj(arr));
+            group_arrs.push(arr);
+            group_pins.push(keep_arr);
             group_keys.push(k);
-            group_arrs.push(arr)
+            bi_core_array_push(mut vm, arr, item)
         } else {
             let at: u64 = found.to_u64();
-            bi_core_array_push(mut vm, group_arrs[at], items[i])
+            bi_core_array_push(mut vm, group_arrs[at], item)
         }
+        bi_core_drop(mut vm, item, keep_item);
         i = i + 1u64
     }
     let j: u64 = 0u64;
@@ -2116,7 +2191,19 @@ priv fn bi_core_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { PsHostAbi,
         bi_core_def_key(mut vm, out, k.key, k.is_sym, val_obj(group_arrs[j]), 3u8);
         j = j + 1u64
     }
+    bi_core_release_groups(mut vm, group_arrs, group_pins);
+    bi_core_drop(mut vm, val_obj(out), keep_out);
+    bi_core_drop(mut vm, cb, keep_cb);
     val_obj(out)
+}
+
+/// Releases the pins `bi_core_group_by` took for each group array it built.
+priv fn bi_core_release_groups(mut vm: Vm, arrs: Vec<u32>, pins: Vec<u8>) {
+    let i: u64 = 0u64;
+    while i < arrs.len() {
+        bi_core_drop(mut vm, val_obj(arrs[i]), pins[i]);
+        i = i + 1u64
+    }
 }
 
 /// The index of `k` in `keys`, or `-1`.

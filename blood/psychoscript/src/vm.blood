@@ -214,6 +214,10 @@ struct Vm {
     suspended: bool
     resumable: bool
     steps: u64
+    /// `steps` at the last budget check. A nested `vm_exec_loop` that never runs a whole batch of
+    /// its own compares its exit against this, so a global step, clock or heap limit still catches
+    /// up instead of being reset by every short loop entered from a native.
+    last_limit_steps: u64
     start_ns: u64
     slice_start_ns: u64
     rng_state: u64
@@ -434,6 +438,7 @@ fn vm_new(limits: Limits, translate: TranslateCfg) -> Vm needs { std.sys.Clock }
         suspended: false
         resumable: false
         steps: 0u64
+        last_limit_steps: 0u64
         start_ns: 0u64
         slice_start_ns: 0u64
         rng_state: seed
@@ -827,7 +832,11 @@ fn vm_take_args_array(mut vm: Vm) -> Vec<Slot> {
     let n: u64 = vm.heap.arrays[payload].len()
     let i: u64 = 0u64
     while i < n {
-        out.push(vm.heap.arrays[payload][i])
+        // A hole in the spread source is one `undefined` argument, never the dense storage's
+        // `SLOT_UNINIT` sentinel: it would otherwise reach a parameter slot as an uninitialised
+        // value the compiler only uses for its own temporaries.
+        let raw: Slot = vm.heap.arrays[payload][i]
+        out.push(if val_is_uninit(raw) { SLOT_UNDEF } else { raw })
         i += 1u64
     }
     out
@@ -1460,6 +1469,20 @@ priv fn vm_call_fast_argc(mut vm: Vm, cb: VmFastCb, argc: u64, a0: Slot, a1: Slo
     // takes the frame over from the very instruction it stopped on for every other shape.
     if !vm_exec_fast_cb(mut vm, stop, at, mark) {
         vm_exec_loop(mut vm, stop)
+    }
+    // The leaf executor charges its own instructions without a batch boundary, and a walk calls it
+    // once per element: a whole interval of steps can pass with no budget check at all. Once that
+    // has happened the budget catches up here, the way a back-edge charge makes it - never per
+    // call, only once every `FUEL_CHECK_INTERVAL` steps.
+    if !vm.has_exception && !vm.has_fatal {
+        if vm.steps < vm.last_limit_steps {
+            vm.last_limit_steps = vm.steps
+        }
+        if vm.steps - vm.last_limit_steps >= FUEL_CHECK_INTERVAL {
+            if !vm_check_limits(mut vm, 0u64) {
+                return .None
+            }
+        }
     }
     if vm.has_exception || vm.has_fatal {
         return .None
@@ -2161,13 +2184,27 @@ fn vm_do_return(mut vm: Vm, value: Slot) needs { PsHostAbi, std.sys.Clock, std.s
         return
     }
     if kind == FRAME_ASYNC {
+        let ci: u64 = aux.to_u64()
+        let known: bool = ci < vm.coroutines.len()
         let pid: i32 = -1i32
-        if aux.to_u64() < vm.coroutines.len() {
-            pid = vm.coroutines[aux.to_u64()].promise_id
+        if known {
+            pid = vm.coroutines[ci].promise_id
+            // The body ran to its `return` without ever suspending at an `await`: nothing can resume
+            // it again, so its coroutine is finished exactly as `prom_after_resume` marks a resumed
+            // one that came back with no frame.
+            vm.coroutines[ci].done = true
         }
         vm_pop_frame(mut vm)
         if pid >= 0i32 {
             prom_resolve(mut vm, pid.to_u32(), value)
+        }
+        // A synchronously completed async function never reaches `prom_after_resume`, so its slot
+        // used to stay in the arena forever. It is handed back here instead. `prom_recycle_coro`
+        // keeps it whenever the promise is still pending (a returned thenable being adopted), and
+        // does nothing for a slot it already recycled, so no path frees the same index twice: a
+        // body that throws leaves through `vm_unwind`/`prom_coro_escape` and never arrives here.
+        if known {
+            prom_recycle_coro(mut vm, ci)
         }
         return
     }
@@ -2329,6 +2366,9 @@ fn vm_call_async_inner(mut vm: Vm, callee: Slot, this_val: Slot, args: Vec<Slot>
         let reason: Slot = vm.exception
         vm.has_exception = false
         prom_reject(mut vm, pid, reason)
+        // The body threw before it ever suspended, so `vm_do_return` never saw its frame and
+        // `prom_after_resume` never runs for it: the slot is finished and goes back now.
+        prom_recycle_coro(mut vm, coro.to_u64())
     }
     .Some(val_obj(pid))
 }
@@ -2433,6 +2473,9 @@ priv fn vm_call_async_1(mut vm: Vm, callee: Slot, payload: u64, proto_id: u32, t
         let reason: Slot = vm.exception
         vm.has_exception = false
         prom_reject(mut vm, pid, reason)
+        // A body that threw before its first suspension left through `vm_unwind`, not through
+        // `vm_do_return`: its coroutine is finished all the same and is handed back here.
+        prom_recycle_coro(mut vm, coro.to_u64())
     }
     vm.native_depth -= 1u32
     val_obj(pid)
@@ -3025,6 +3068,9 @@ fn vm_check_limits(mut vm: Vm, step_cost: u64) -> bool needs { std.sys.Clock } {
     if step_cost > 0u64 {
         vm.steps += step_cost
     }
+    // The watermark a nested loop's exit compares against: every check that sees the counter also
+    // records how far the limits have been enforced, so a catch-up never re-checks the same steps.
+    vm.last_limit_steps = vm.steps
     if vm.limits.has_max_steps {
         if vm.steps > vm.limits.max_steps {
             vm.has_fatal = true
@@ -4417,15 +4463,13 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
             }
             95u8 => { // OP_CONCAT
                 let n: u64 = vm.stack.len()
-                if n >= 2u64 {
+                if n >= 2u64 && !vm.limits.has_max_heap_bytes {
                     let lhs: Slot = vm.stack[n - 2u64]
                     let rhs: Slot = vm.stack[n - 1u64]
                     // The two shapes a string builder spends its time in: two strings joined, and a
                     // string joined with an integer, whose decimal spelling is written straight into
-                    // the grow arena instead of being formed and then copied. Both are exactly what
-                    // `ops_to_string` answers for the two operands, and what `str_concat` then joins,
-                    // so the result - and every allocation the heap budget counts - is the one the
-                    // general path produces.
+                    // the grow arena instead of being formed and then copied. Bounded heaps take the
+                    // cold path so the heap meter accounts for every concatenated grow buffer.
                     if val_is_str(lhs) && val_is_str(rhs) {
                         let joined: u32 = str_concat(mut vm.strs, val_as_id(lhs), val_as_id(rhs))
                         vm.stack[n - 2u64] = val_str(joined)
@@ -5286,13 +5330,13 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
                         vm.stack.truncate(n - 1u64)
                         continue
                     }
-                    if val_is_str(cur) && val_is_str(rhs) {
+                    if !vm.limits.has_max_heap_bytes && val_is_str(cur) && val_is_str(rhs) {
                         let joined: u32 = str_concat(mut vm.strs, val_as_id(cur), val_as_id(rhs))
                         vm.stack[slot] = val_str(joined)
                         vm.stack.truncate(n - 1u64)
                         continue
                     }
-                    if val_is_str(cur) && vm_val_is_num(rhs) {
+                    if !vm.limits.has_max_heap_bytes && val_is_str(cur) && vm_val_is_num(rhs) {
                         let x: f64 = vm_val_as_num(rhs)
                         if x >= -2147483648.0f64 && x <= 2147483647.0f64 && x.trunc() == x {
                             let joined: u32 = str_concat_str_i64(mut vm.strs, val_as_id(cur), x.to_i64())
@@ -6481,6 +6525,26 @@ fn vm_exec_loop(mut vm: Vm, stop: u64) needs { PsHostAbi, std.sys.Clock, std.sys
     // The instructions run since the last settle are charged here, so every exit from the loop
     // leaves `vm.steps` exact: the count a step limit, a snapshot or a host callback sees.
     vm.steps += (fuel_batch - fuel).to_u64()
+    // A loop short enough never to spend a batch of its own - the inner `for` of a nested kernel, a
+    // walk whose every turn returns before 4096 instructions - is entered and left again and again
+    // from a native, and each entry used to restart the batch. Once a whole interval of steps has
+    // gone unchecked, the budgets and the collector catch up here, on the way out: the same checks
+    // the batch boundary makes, at the only place that sees a run leave without stopping on one.
+    // Nothing is compared per instruction, and a run that stops on a batch (the common case) finds
+    // the watermark already at its step count, so this costs two compares per loop exit.
+    if vm.steps < vm.last_limit_steps {
+        // A new session call or a restored snapshot reset the counter: the watermark resets with it.
+        vm.last_limit_steps = vm.steps
+    }
+    if vm.steps - vm.last_limit_steps >= FUEL_CHECK_INTERVAL {
+        let _: bool = vm_check_limits(mut vm, 0u64)
+        if !vm.has_fatal {
+            vm_gc_if_needed(mut vm)
+        }
+        if !vm.has_fatal && (vm.steps >> 16u64) != heap_round {
+            let _: bool = vm_check_heap_limit(mut vm)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6863,7 +6927,13 @@ fn vm_tv_get_cold(mut vm: Vm, mut c: TvCache, arr: Slot, idx: u64) -> Option<Slo
         if vm.heap.objs[at].kind == KIND_ARRAY && (vm.heap.objs[at].flags & OBJ_SPARSE) == 0u8 {
             let payload: u64 = vm.heap.objs[at].payload.to_u64()
             if payload < vm.heap.arrays.len() && idx < vm.heap.arrays[payload].len() {
-                return .Some(vm.heap.arrays[payload][idx])
+                let s: Slot = vm.heap.arrays[payload][idx]
+                // A hole reads as absent, never as the `SLOT_UNINIT` sentinel the dense storage
+                // keeps: the general property path owns it, exactly as `ops_dense_read` answers.
+                if val_is_uninit(s) {
+                    return .None
+                }
+                return .Some(s)
             }
         }
         return .None
@@ -7025,7 +7095,13 @@ fn vm_fast_get_elem_other(vm: Vm, arr: Slot, idx: u64) -> Option<Slot> {
         }
         let payload: u64 = vm.heap.objs[at].payload.to_u64()
         if payload < vm.heap.arrays.len() && idx < vm.heap.arrays[payload].len() {
-            return .Some(vm.heap.arrays[payload][idx])
+            let s: Slot = vm.heap.arrays[payload][idx]
+            // A hole is the dense storage's `SLOT_UNINIT` sentinel and must never reach an operand:
+            // the general path answers it (`ops_dense_read` treats it as absent too).
+            if val_is_uninit(s) {
+                return .None
+            }
+            return .Some(s)
         }
     }
     .None
@@ -7287,7 +7363,10 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { PsHostA
                 let n: u64 = vm.heap.arrays[payload].len()
                 let i: u64 = np
                 while i < n {
-                    out.push(vm.heap.arrays[payload][i])
+                    // A hole among the passed arguments is `undefined` in the rest array, never the
+                    // dense storage's `SLOT_UNINIT` sentinel.
+                    let raw: Slot = vm.heap.arrays[payload][i]
+                    out.push(if val_is_uninit(raw) { SLOT_UNDEF } else { raw })
                     i += 1u64
                 }
             }
@@ -7858,14 +7937,29 @@ fn vm_exec_cold(mut vm: Vm, ins: Inst, fi: u64, base: u64) -> u8 needs { PsHostA
         if slot < vm.stack.len() {
             it = vm.stack[slot]
         }
+        if iter_known_array_len(vm, it) is .Some(rem) {
+            if rem > 10_000_000u64 {
+                vm_throw_range(mut vm, "Invalid array length")
+                return 0u8
+            }
+        }
         let rest: Vec<Slot> = []
         let going: bool = true
+        let rsteps: u64 = 0u64
         while going {
+            if (rsteps & 63u64) == 0u64 && !vm_check_limits(mut vm, 64u64) {
+                return 0u8
+            }
+            rsteps += 1u64
             let stepped: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
             if stepped is .Some(pair) {
                 if pair.1 {
                     going = false
                 } else {
+                    if rest.len() >= 10_000_000u64 {
+                        vm_throw_range(mut vm, "Invalid array length")
+                        return 0u8
+                    }
                     rest.push(pair.0)
                 }
             } else {

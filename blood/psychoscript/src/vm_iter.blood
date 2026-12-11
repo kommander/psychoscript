@@ -12,6 +12,13 @@
 /// generator no one has tampered with is stepped without a `next` call or a `{ value, done }`
 /// result at all (`iter_gen_can_direct_step`, `iter_gen_step`).
 ///
+/// Two invariants keep the loops here safe against untrusted code. Every loop that steps an
+/// iterator meters itself with `vm_check_limits`, so an endless source ends in the ordinary fatal
+/// diagnostic instead of spinning, and `toArray` charges the elements it grows its result by. And
+/// a map or set cursor resumes from the insertion `seq` it last yielded
+/// (`omap_next_after_seq`), so deleting, re-adding or compacting entries between steps can never
+/// skip or repeat a live entry.
+///
 /// Cross-module convention with `vm.blood` (the only other writer of `GenObj`/`SavedFrame`):
 /// `OP_YIELD` saves the generator frame, sets `GenObj.state = GEN_SUSPENDED_YIELD` and leaves the
 /// yielded value in `vm.program_result`; finishing the base frame leaves the return value there
@@ -132,10 +139,42 @@ priv fn iter_new_array(mut vm: Vm) -> u32 {
     heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
 }
 
-/// Appends `v` to the array or `arguments` object `oid`.
-priv fn iter_array_push(mut vm: Vm, oid: u32, v: Slot) {
+/// Charges `bytes` of array growth and reports whether the VM may continue.
+///
+/// Mirrors `builtin_array`'s `bi_arr_charge`: a VM without a `maxHeapBytes` budget never touches
+/// the meter (a charge nothing ever measures would make `vm_gc_if_needed` collect on every push),
+/// and a VM that opted in pays one collection once the charge crosses the meter's slack.
+priv fn iter_charge_growth(mut vm: Vm, bytes: u64) -> bool {
+    if !vm.limits.has_max_heap_bytes { return true }
+    if !gc_meter_charge(mut vm.meter, bytes) { return true }
+    vm_gc_if_needed(mut vm)
+    !vm.has_fatal
+}
+
+/// Keeps `id` reachable while user code runs and answers its previous flags, so `iter_unhold` can
+/// put them back. A step runs a nested interpreter loop that collects garbage, and a native's
+/// temporaries -- the array `toArray` is filling -- are only Rust locals then.
+priv fn iter_hold(mut vm: Vm, id: u32) -> u8 {
+    let at: u64 = id.to_u64()
+    let old: u8 = vm.heap.objs[at].flags
+    vm.heap.objs[at].flags = old | OBJ_BUILTIN
+    old
+}
+
+/// Drops the hold `iter_hold` took.
+priv fn iter_unhold(mut vm: Vm, id: u32, old: u8) {
+    vm.heap.objs[id.to_u64()].flags = old
+}
+
+/// Appends `v` to the array or `arguments` object `oid`, charging the slot it grows the element
+/// list by. `.false` means the charge tripped `maxHeapBytes`.
+///
+/// The push comes first on purpose: the charge can collect, and a collection must reach `v` through
+/// the result array itself (`toArray` holds it) rather than through a native local alone.
+priv fn iter_array_push(mut vm: Vm, oid: u32, v: Slot) -> bool {
     let idx: u64 = vm.heap.objs[oid.to_u64()].payload.to_u64()
     vm.heap.arrays[idx].push(v)
+    iter_charge_growth(mut vm, HEAP_ELEMENT_BYTES)
 }
 
 /// The length of an array's element list.
@@ -575,6 +614,28 @@ priv fn iter_seen_has(vm: Vm, seen: Vec<u32>, key: u32) -> bool {
 
 // -- built-in cursors ----------------------------------------------------------------------
 
+/// If `iter` is a built-in `ITER_ARRAY` cursor over a live `KIND_ARRAY`, returns that array's
+/// remaining length from the current cursor position (or full length when at index 0), so bulk
+/// array/buffer consumers can reject > 10,000,000-element sparse arrays in O(1).
+fn iter_known_array_len(vm: Vm, iter: Slot) -> Option<u64> {
+    if !val_is_obj(iter) { return .None }
+    let oid: u32 = val_as_id(iter)
+    if oid.to_u64() >= vm.heap.objs.len() || !vm.heap.objs[oid.to_u64()].alive { return .None }
+    if vm.heap.objs[oid.to_u64()].kind != KIND_ITER { return .None }
+    let p: u64 = iter_payload(vm, oid)
+    if p >= vm.heap.iters.len() { return .None }
+    if vm.heap.iters[p].kind != ITER_ARRAY || vm.heap.iters[p].done { return .None }
+    let target: Slot = vm.heap.iters[p].target
+    if !val_is_obj(target) { return .None }
+    let tid: u32 = val_as_id(target)
+    if tid.to_u64() >= vm.heap.objs.len() || !vm.heap.objs[tid.to_u64()].alive { return .None }
+    if vm.heap.objs[tid.to_u64()].kind != KIND_ARRAY { return .None }
+    let n: u64 = ops_arr_len(vm, tid)
+    let i: u64 = vm.heap.iters[p].index
+    if i >= n { return .Some(0u64) }
+    .Some(n - i)
+}
+
 /// Whether `oid` is a `KIND_ITER` cursor that `iter_next` can step without a method call.
 priv fn iter_is_plain_cursor(vm: Vm, oid: u32) -> bool {
     if oid.to_u64() >= vm.heap.objs.len() { return false }
@@ -587,7 +648,7 @@ priv fn iter_is_plain_cursor(vm: Vm, oid: u32) -> bool {
 }
 
 /// One step of a built-in cursor.
-priv fn iter_plain_step(mut vm: Vm, it_id: u32) -> Option<(Slot, bool)> {
+priv fn iter_plain_step(mut vm: Vm, it_id: u32) -> Option<(Slot, bool)> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     let p: u64 = iter_payload(vm, it_id)
     if p >= vm.heap.iters.len() { return .None }
     if vm.heap.iters[p].done { return .Some((SLOT_UNDEF, true)) }
@@ -618,8 +679,14 @@ priv fn iter_yield_item(mut vm: Vm, sub: u8, key: Slot, val: Slot) -> Slot {
     val
 }
 
-/// An array cursor reads the live element list on every step, as the reference does.
-priv fn iter_step_array(mut vm: Vm, p: u64) -> Option<(Slot, bool)> {
+/// An array cursor reads the live length and the live element on every step, as the reference does.
+///
+/// A sparse array (`OBJ_SPARSE`) keeps its indices as own decimal-string properties, so both the
+/// length and the element are reads of the object: `ops_arr_len` answers `length` and
+/// `ops_get_elem` finds an own index, a prototype index or a getter exactly as `a[i]` would, with
+/// a throwing getter propagating as `.None`. A dense array keeps the fast path over its element
+/// list, and a hole (`SLOT_UNINIT`) takes the same read so the hole marker never leaks as a value.
+priv fn iter_step_array(mut vm: Vm, p: u64) -> Option<(Slot, bool)> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     let target: Slot = vm.heap.iters[p].target
     if !val_is_obj(target) {
         vm.heap.iters[p].done = true
@@ -627,14 +694,22 @@ priv fn iter_step_array(mut vm: Vm, p: u64) -> Option<(Slot, bool)> {
     }
     let oid: u32 = val_as_id(target)
     let i: u64 = vm.heap.iters[p].index
-    let n: u64 = iter_array_len(vm, oid)
+    let sparse: bool = (vm.heap.objs[oid.to_u64()].flags & OBJ_SPARSE) != 0u8
+    let n: u64 = if sparse { ops_arr_len(vm, oid) } else { iter_array_len(vm, oid) }
     if i >= n {
         vm.heap.iters[p].done = true
         return .Some((SLOT_UNDEF, true))
     }
-    let val: Slot = iter_array_get(vm, oid, i)
     let sub: u8 = vm.heap.iters[p].sub_kind
+    let val: Slot = if sparse { SLOT_UNDEF } else { iter_array_get(vm, oid, i) }
+    // The index advances before the read, exactly as an array iterator's does, so a getter that
+    // throws still leaves the cursor past the element it failed on.
     vm.heap.iters[p].index = i + 1u64
+    if sparse || val_is_uninit(val) {
+        let got: Option<Slot> = ops_get_elem(mut vm, target, val_num(i.to_f64()))
+        if got is .None { return .None }
+        val = if got is .Some(x) { x } else { SLOT_UNDEF }
+    }
     let out: Slot = iter_yield_item(mut vm, sub, val_num(i.to_f64()), val)
     .Some((out, false))
 }
@@ -667,12 +742,17 @@ priv fn iter_step_string(mut vm: Vm, p: u64) -> Option<(Slot, bool)> {
     .Some((out, false))
 }
 
-/// A map or set cursor resumes at the entry after the one it last yielded, so deleting entries the
-/// cursor has already passed (or that lie ahead) never skips a live entry: a delete in place only
-/// turns the entry into a tombstone, and a key that is added again appends a new entry the cursor
-/// still reaches. `index` is that resume position, still `0` exactly until the first yield (so a
-/// real `undefined` key is not mistaken for "not started"), and `callback` keeps the last yielded
-/// key so the position survives the compaction the heap runs after a burst of deletes.
+/// A map or set cursor resumes at the first entry whose insertion sequence number is greater than
+/// the one it last yielded, so deleting entries the cursor has already passed (or that lie ahead)
+/// never skips a live entry, and neither does `clear()` followed by fresh inserts: `seq` is
+/// monotonic for the life of the map, the entries are strictly ascending by it, and a tombstone
+/// keeps it. A delete in place, a delete of the entry just yielded and a key that is added again
+/// all stay coherent because position is derived from `seq`, never from an index.
+///
+/// `index` is the resume hint, still `0` exactly until the first yield, and `limit` is the
+/// `seq` last yielded. `omap_next_after_seq` answers the hint in one compare in the steady state
+/// and only binary-searches the list after `omap_compact` shifted entries; `callback` keeps the
+/// last yielded key so a restored snapshot still describes the cursor.
 priv fn iter_step_map(mut vm: Vm, p: u64, is_set: bool) -> Option<(Slot, bool)> {
     let target: Slot = vm.heap.iters[p].target
     if !val_is_obj(target) {
@@ -685,17 +765,19 @@ priv fn iter_step_map(mut vm: Vm, p: u64, is_set: bool) -> Option<(Slot, bool)> 
         vm.heap.iters[p].done = true
         return .Some((SLOT_UNDEF, true))
     }
-    let last: Slot = vm.heap.iters[p].callback
-    let fallback: u64 = vm.heap.iters[p].index
+    let last_seq: u64 = vm.heap.iters[p].limit
+    let hint: u64 = vm.heap.iters[p].index
     let n: u64 = vm.heap.maps[mi].entries.len()
-    let start: u64 = if fallback == 0u64 { 0u64 } else { iter_find_entry(vm, mi, last, fallback) }
+    let start: u64 = if hint == 0u64 { 0u64 } else { omap_next_after_seq(vm.heap.maps[mi], last_seq, hint) }
     let j: u64 = start
     while j < n {
         if vm.heap.maps[mi].entries[j].alive {
             let key: Slot = vm.heap.maps[mi].entries[j].key
             let val: Slot = if is_set { key } else { vm.heap.maps[mi].entries[j].val }
+            let seq: u64 = vm.heap.maps[mi].entries[j].seq
             let sub: u8 = vm.heap.iters[p].sub_kind
             vm.heap.iters[p].index = j + 1u64
+            vm.heap.iters[p].limit = seq
             vm.heap.iters[p].callback = key
             let out: Slot = iter_yield_item(mut vm, sub, key, val)
             return .Some((out, false))
@@ -704,39 +786,6 @@ priv fn iter_step_map(mut vm: Vm, p: u64, is_set: bool) -> Option<(Slot, bool)> 
     }
     vm.heap.iters[p].done = true
     .Some((SLOT_UNDEF, true))
-}
-
-/// The position a map cursor that last yielded `key` resumes at, given the `fallback` position it
-/// recorded. Steady-state iteration is O(1): the entry sits exactly where the cursor left it, alive,
-/// or as the tombstone of a delete in place that kept its key, so `fallback` is already the right
-/// answer. Only a compaction that shifted entries needs the linear search that re-anchors the key.
-@inline
-priv fn iter_find_entry(vm: Vm, mi: u64, key: Slot, fallback: u64) -> u64 {
-    let n: u64 = vm.heap.maps[mi].entries.len()
-    if fallback > 0u64 && fallback <= n {
-        let prev: u64 = fallback - 1u64
-        if iter_slot_same(vm, vm.heap.maps[mi].entries[prev].key, key) { return fallback }
-    }
-    let j: u64 = 0u64
-    while j < n {
-        if vm.heap.maps[mi].entries[j].alive && iter_slot_same(vm, vm.heap.maps[mi].entries[j].key, key) { return j + 1u64 }
-        j += 1u64
-    }
-    if fallback < n { fallback } else { n }
-}
-
-/// SameValueZero for map keys: raw bit equality, plus the NaN case that raw equality misses and two
-/// string ids that name the same text.
-@inline
-priv fn iter_slot_same(vm: Vm, a: Slot, b: Slot) -> bool {
-    if a.raw == b.raw { return true }
-    if val_is_num(a) && val_is_num(b) {
-        let x: f64 = val_as_num(a)
-        let y: f64 = val_as_num(b)
-        return x == y || (x != x && y != y)
-    }
-    if val_is_str(a) && val_is_str(b) { return str_eq(vm.strs, val_as_id(a), val_as_id(b)) }
-    false
 }
 
 /// A typed-array cursor reads each element through the typed-array module.
@@ -947,20 +996,41 @@ priv fn iter_method_flat_map(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slo
 }
 
 /// `Iterator.prototype.toArray`.
+///
+/// The drain is a loop over somebody else's `next`, so it meters itself: every 64 steps charge 64
+/// steps' worth of budget (an infinite iterator then ends in the ordinary fatal diagnostic instead
+/// of running forever), and every element charges the slot it grows the result by. The result is a
+/// native local while the source steps, so it is held for the whole drain.
 priv fn iter_method_to_array(mut vm: Vm, this_val: Slot) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     if !iter_direct_ok(mut vm, this_val, "Iterator.prototype.toArray") { return SLOT_UNDEF }
     let arr: u32 = iter_new_array(mut vm)
+    let keep: u8 = iter_hold(mut vm, arr)
+    let steps: u64 = 0u64
     let running: bool = true
+    let ok: bool = true
     while running {
-        let step: Option<(Slot, bool)> = iter_next(mut vm, this_val, SLOT_UNDEF)
-        if step is .None { return SLOT_UNDEF }
-        let (v, d): (Slot, bool) = if step is .Some(pair) { pair } else { (SLOT_UNDEF, true) }
-        if d {
+        steps += 1u64
+        if (steps & 63u64) == 0u64 && !vm_check_limits(mut vm, 64u64) {
             running = false
+            ok = false
         } else {
-            iter_array_push(mut vm, arr, v)
+            let step: Option<(Slot, bool)> = iter_next(mut vm, this_val, SLOT_UNDEF)
+            if step is .None {
+                running = false
+                ok = false
+            } else {
+                let (v, d): (Slot, bool) = if step is .Some(pair) { pair } else { (SLOT_UNDEF, true) }
+                if d {
+                    running = false
+                } else if !iter_array_push(mut vm, arr, v) {
+                    running = false
+                    ok = false
+                }
+            }
         }
     }
+    iter_unhold(mut vm, arr, keep)
+    if !ok { return SLOT_UNDEF }
     val_obj(arr)
 }
 
@@ -972,8 +1042,11 @@ priv fn iter_method_reduce(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot 
     let has: bool = args.len() > 1u64
     let acc: Slot = if has { args[1u64] } else { SLOT_UNDEF }
     let index: u64 = 0u64
+    let steps: u64 = 0u64
     let running: bool = true
     while running {
+        steps += 1u64
+        if (steps & 63u64) == 0u64 && !vm_check_limits(mut vm, 64u64) { return SLOT_UNDEF }
         let step: Option<(Slot, bool)> = iter_next(mut vm, this_val, SLOT_UNDEF)
         if step is .None { return SLOT_UNDEF }
         let (v, d): (Slot, bool) = if step is .Some(pair) { pair } else { (SLOT_UNDEF, true) }
@@ -1007,8 +1080,11 @@ priv fn iter_method_test(mut vm: Vm, this_val: Slot, args: Vec<Slot>, mode: u8, 
     let cb: Slot = iter_need_callback(mut vm, args, name)
     if !ops_is_callable(vm, cb) { return SLOT_UNDEF }
     let index: u64 = 0u64
+    let steps: u64 = 0u64
     let running: bool = true
     while running {
+        steps += 1u64
+        if (steps & 63u64) == 0u64 && !vm_check_limits(mut vm, 64u64) { return SLOT_UNDEF }
         let step: Option<(Slot, bool)> = iter_next(mut vm, this_val, SLOT_UNDEF)
         if step is .None { return SLOT_UNDEF }
         let (v, d): (Slot, bool) = if step is .Some(pair) { pair } else { (SLOT_UNDEF, true) }
@@ -1113,8 +1189,11 @@ priv fn iter_helper_map(mut vm: Vm, p: u64) -> Option<(Slot, bool)> needs { PsHo
 /// `filter`: source steps until the predicate says yes.
 priv fn iter_helper_filter(mut vm: Vm, p: u64) -> Option<(Slot, bool)> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     let src: Slot = vm.heap.iters[p].target
+    let steps: u64 = 0u64
     let running: bool = true
     while running {
+        steps += 1u64
+        if (steps & 63u64) == 0u64 && !vm_check_limits(mut vm, 64u64) { return .None }
         let step: Option<(Slot, bool)> = iter_next(mut vm, src, SLOT_UNDEF)
         if step is .None { return .None }
         let (v, d): (Slot, bool) = if step is .Some(pair) { pair } else { (SLOT_UNDEF, true) }
@@ -1160,7 +1239,10 @@ priv fn iter_helper_take(mut vm: Vm, p: u64) -> Option<(Slot, bool)> needs { PsH
 /// `drop`: discard `limit` values, then pass the rest through.
 priv fn iter_helper_drop(mut vm: Vm, p: u64) -> Option<(Slot, bool)> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     let src: Slot = vm.heap.iters[p].target
+    let steps: u64 = 0u64
     while vm.heap.iters[p].limit > 0u64 {
+        steps += 1u64
+        if (steps & 63u64) == 0u64 && !vm_check_limits(mut vm, 64u64) { return .None }
         let step: Option<(Slot, bool)> = iter_next(mut vm, src, SLOT_UNDEF)
         if step is .None { return .None }
         let (_, skipped): (Slot, bool) = if step is .Some(pair) { pair } else { (SLOT_UNDEF, true) }
@@ -1184,8 +1266,11 @@ priv fn iter_helper_drop(mut vm: Vm, p: u64) -> Option<(Slot, bool)> needs { PsH
 /// value is pulled.
 priv fn iter_helper_flat_map(mut vm: Vm, p: u64) -> Option<(Slot, bool)> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     let src: Slot = vm.heap.iters[p].target
+    let steps: u64 = 0u64
     let running: bool = true
     while running {
+        steps += 1u64
+        if (steps & 63u64) == 0u64 && !vm_check_limits(mut vm, 64u64) { return .None }
         let inner: Slot = vm.heap.iters[p].inner_iter
         if val_is_obj(inner) {
             let step: Option<(Slot, bool)> = iter_next(mut vm, inner, SLOT_UNDEF)

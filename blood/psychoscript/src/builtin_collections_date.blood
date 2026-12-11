@@ -562,53 +562,6 @@ priv fn bi_col_key_hash(vm: Vm, key: Slot) -> u64 {
     omap_key_hash_bigints(vm.strs, vm.heap.bigints, key)
 }
 
-/// The first live entry index of map `mi` at or after `from`, or the entry count when there is none.
-priv fn bi_col_next_alive(vm: Vm, mi: u64, from: u64) -> u64 {
-    let n: u64 = vm.heap.maps[mi].entries.len()
-    let k: u64 = from
-    while k < n {
-        if vm.heap.maps[mi].entries[k].alive { return k }
-        k += 1u64
-    }
-    n
-}
-
-/// The O(1) cursor step of a dense forEach: `true` when entry `i` is still the live entry that
-/// holds `key`, so the walk resumes at `i + 1` without scanning the entry list for it.
-priv fn bi_col_cursor_at(vm: Vm, mi: u64, i: u64, n: u64, key: Slot) -> bool {
-    if i >= n { return false }
-    if !vm.heap.maps[mi].entries[i].alive { return false }
-    let ek: Slot = vm.heap.maps[mi].entries[i].key
-    ek.raw == key.raw
-}
-
-/// SameValueZero for map keys: raw bit equality plus the NaN case raw equality misses.
-priv fn bi_col_same_key(a: Slot, b: Slot) -> bool {
-    if a.raw == b.raw { return true }
-    if val_is_num(a) && val_is_num(b) {
-        let x: f64 = val_as_num(a)
-        let y: f64 = val_as_num(b)
-        return x == y || (x != x && y != y)
-    }
-    false
-}
-
-/// The index just past `key` in the entry list of map `mi`, or `fallback` when no live entry holds
-/// it: exactly `iter_find_entry`'s rule, so a dense forEach resumes where the iterator protocol
-/// would after a callback deleted, re-inserted or compacted entries.
-priv fn bi_col_find_after(vm: Vm, mi: u64, key: Slot, fallback: u64) -> u64 {
-    let n: u64 = vm.heap.maps[mi].entries.len()
-    let i: u64 = 0u64
-    while i < n {
-        if vm.heap.maps[mi].entries[i].alive && bi_col_same_key(vm.heap.maps[mi].entries[i].key, key) {
-            return i + 1u64
-        }
-        i += 1u64
-    }
-    if fallback < n { return fallback }
-    n
-}
-
 /// Whether `h`'s bucket chain holds an entry for `key` whose liveness is `want`. A tombstone stays
 /// chained until a rehash drops it, so this finds both twins of a delete-then-re-insert.
 priv fn bi_col_chain_twin(vm: Vm, mi: u64, h: u64, key: Slot, want: bool) -> bool {
@@ -744,7 +697,11 @@ priv fn bi_col_omap_put_hash(mut vm: Vm, mi: u64, key: Slot, val: Slot, h: u64) 
     }
     omap_grow_if_needed(mut vm.heap.maps[mi])
     let idx: u64 = vm.heap.maps[mi].entries.len()
-    vm.heap.maps[mi].entries.push(MapEntry { key: key, val: val, key_hash: h, alive: true })
+    // The monotonic insertion sequence numbers this entry, so a dense forEach can resume after the
+    // last entry it visited even once compaction has shifted the indices under it.
+    let seq: u64 = vm.heap.maps[mi].next_seq
+    vm.heap.maps[mi].next_seq += 1u64
+    vm.heap.maps[mi].entries.push(MapEntry { key: key, val: val, key_hash: h, seq: seq, alive: true })
     vm.heap.maps[mi].next_link.push(-1i32)
     omap_link(mut vm.heap.maps[mi], idx, h)
     vm.heap.maps[mi].live_count += 1u64
@@ -993,8 +950,9 @@ priv fn bi_col_map_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot>) -
 }
 
 /// `Map.prototype.forEach(callback, thisArg)`, visiting live keys with a dense walk: one array
-/// read per visit instead of an iterator object and a hash probe, and a cursor that resumes exactly
-/// where `iter_find_entry` would after a callback deleted, re-inserted or compacted entries.
+/// read per visit instead of an iterator object and a hash probe, and a `seq` cursor that resumes
+/// exactly where the iterator protocol would after a callback deleted, re-inserted or compacted
+/// entries, because a sequence number survives every index shift.
 priv fn bi_col_map_for_each(mut vm: Vm, mp: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     let cb: Slot = bi_col_arg(args, 0u64)
     if !bi_col_check_cb(mut vm, cb, "Map.forEach") { return SLOT_UNDEF }
@@ -1010,31 +968,31 @@ priv fn bi_col_map_for_each(mut vm: Vm, mp: u32, this_val: Slot, args: Vec<Slot>
     let keep_cb: u8 = if pin_cb { bi_col_hold(mut vm, cb) } else { 0u8 }
     let keep_arg: u8 = if pin_arg { bi_col_hold(mut vm, this_arg) } else { 0u8 }
     let call_args: Vec<Slot> = [SLOT_UNDEF, SLOT_UNDEF, this_val]
-    let j: u64 = 0u64
-    let first: bool = true
-    let last_key: Slot = SLOT_UNDEF
-    let fallback: u64 = 0u64
+    // The cursor is the `seq` of the entry last visited, not its key or index: a callback that
+    // deletes, re-inserts or compacts entries leaves every `seq` intact, so the walk resumes after
+    // exactly the entry ES2015 says it must and never revisits an entry it already saw.
+    let has_last: bool = false
+    let last_seq: u64 = 0u64
+    let next_hint: u64 = 0u64
     let step: u64 = 0u64
     let done: bool = false
     while !done {
         let n: u64 = vm.heap.maps[mi].entries.len()
-        let start: u64 = if first {
+        let start: u64 = if !has_last {
             0u64
-        } else if j > 0u64 && bi_col_cursor_at(vm, mi, j - 1u64, n, last_key) {
-            j
         } else {
-            bi_col_find_after(vm, mi, last_key, fallback)
+            omap_next_after_seq(vm.heap.maps[mi], last_seq, next_hint)
         }
-        let k: u64 = bi_col_next_alive(vm, mi, start)
+        let k: u64 = start
+        while k < n && !vm.heap.maps[mi].entries[k].alive { k += 1u64 }
         if k >= n {
             done = true
         } else {
             let ek: Slot = vm.heap.maps[mi].entries[k].key
             let ev: Slot = vm.heap.maps[mi].entries[k].val
-            j = k + 1u64
-            first = false
-            last_key = ek
-            fallback = k
+            last_seq = vm.heap.maps[mi].entries[k].seq
+            has_last = true
+            next_hint = k + 1u64
             call_args[0] = ev
             call_args[1] = ek
             call_args[2] = this_val
@@ -1249,7 +1207,7 @@ priv fn bi_col_set_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot>) -
 }
 
 /// `Set.prototype.forEach(callback, thisArg)`, visiting live values with the dense walk
-/// `bi_col_map_for_each` uses: one array read per visit and the same cursor rule.
+/// `bi_col_map_for_each` uses: one array read per visit and the same `seq` cursor rule.
 priv fn bi_col_set_for_each(mut vm: Vm, sp: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     let cb: Slot = bi_col_arg(args, 0u64)
     if !bi_col_check_cb(mut vm, cb, "Set.forEach") { return SLOT_UNDEF }
@@ -1265,30 +1223,30 @@ priv fn bi_col_set_for_each(mut vm: Vm, sp: u32, this_val: Slot, args: Vec<Slot>
     let keep_cb: u8 = if pin_cb { bi_col_hold(mut vm, cb) } else { 0u8 }
     let keep_arg: u8 = if pin_arg { bi_col_hold(mut vm, this_arg) } else { 0u8 }
     let call_args: Vec<Slot> = [SLOT_UNDEF, SLOT_UNDEF, this_val]
-    let j: u64 = 0u64
-    let first: bool = true
-    let last_key: Slot = SLOT_UNDEF
-    let fallback: u64 = 0u64
+    // The cursor is the `seq` of the entry last visited, not its key or index: a callback that
+    // deletes, re-inserts or compacts entries leaves every `seq` intact, so the walk resumes after
+    // exactly the entry ES2015 says it must and never revisits an entry it already saw.
+    let has_last: bool = false
+    let last_seq: u64 = 0u64
+    let next_hint: u64 = 0u64
     let step: u64 = 0u64
     let done: bool = false
     while !done {
         let n: u64 = vm.heap.maps[mi].entries.len()
-        let start: u64 = if first {
+        let start: u64 = if !has_last {
             0u64
-        } else if j > 0u64 && bi_col_cursor_at(vm, mi, j - 1u64, n, last_key) {
-            j
         } else {
-            bi_col_find_after(vm, mi, last_key, fallback)
+            omap_next_after_seq(vm.heap.maps[mi], last_seq, next_hint)
         }
-        let k: u64 = bi_col_next_alive(vm, mi, start)
+        let k: u64 = start
+        while k < n && !vm.heap.maps[mi].entries[k].alive { k += 1u64 }
         if k >= n {
             done = true
         } else {
             let ek: Slot = vm.heap.maps[mi].entries[k].key
-            j = k + 1u64
-            first = false
-            last_key = ek
-            fallback = k
+            last_seq = vm.heap.maps[mi].entries[k].seq
+            has_last = true
+            next_hint = k + 1u64
             call_args[0] = ek
             call_args[1] = ek
             call_args[2] = this_val

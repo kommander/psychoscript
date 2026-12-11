@@ -88,11 +88,15 @@ const HOST_SUM_SIMD_CHUNK: u64 = 16_384u64
 // -- direct JSON bounds ---------------------------------------------------------------------
 
 /// How deep [[host_fast_json]] reads a nested object or array before it hands the document to the
-/// parser: a deep document is rare and its byte reader would only repeat what the parser does.
+/// parser: a deep document is rare and its byte reader would only repeat what the parser does. The
+/// reader takes the run's value depth limit when that is the smaller of the two, so its cap is
+/// never above `vm.limits.max_value_depth`.
 const HOST_FAST_JSON_DEPTH: u32 = 8u32
 
 /// How deep [[host_write_fast_json]] writes a nested plain object before it hands the value to the
-/// serializer: an argument is a flat record or a list, never a deep tree.
+/// serializer: an argument is a flat record or a list, never a deep tree. It also stops at the
+/// run's value depth limit (the `max_depth` [[host_args_json]] passes in), so no record at or past
+/// `vm.limits.max_value_depth` is ever written here and the serializer still reports that limit.
 const HOST_FAST_WRITE_DEPTH: u32 = 4u32
 
 /// How many own properties a plain object may hold and still be written by
@@ -536,7 +540,7 @@ fn host_finish_value(mut vm: Vm, text: str, code: i64, is_async: bool) -> Slot n
 /// straight into the heap from the bytes, with no copy and no parser state, which is what most host
 /// calls answer. Anything else is decoded once and handed to [[host_finish_value]], exactly as before.
 priv fn host_finish_out(mut vm: Vm, nbytes: u64, is_async: bool) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
-    let fast: Option<Slot> = host_fast_json(mut vm.heap, mut vm.strs, vm.protos.object_proto.to_i32(), vm.protos.array_proto.to_i32(), vm.host_out.view_of()[0u64..nbytes])
+    let fast: Option<Slot> = host_fast_json(mut vm.heap, mut vm.strs, vm.protos.object_proto.to_i32(), vm.protos.array_proto.to_i32(), vm.limits.max_value_depth, vm.host_out.view_of()[0u64..nbytes])
     if fast is .Some(v) {
         if !is_async { return v }
         let pid: u32 = prom_new(mut vm)
@@ -557,11 +561,12 @@ priv fn host_finish_out(mut vm: Vm, nbytes: u64, is_async: bool) -> Slot needs {
 /// The reader is deliberately narrow, so that every document it answers is exactly what
 /// `JSON.parse` builds: a backslash escape, a byte at or above 0x80, a control byte below 0x20, a
 /// number that is not a plain integer, the key `__proto__`, a repeated key, and nesting deeper than
-/// [[HOST_FAST_JSON_DEPTH]] all answer `.None`. `.None` means the document is anything else, and it
-/// goes through the parser instead.
-priv fn host_fast_json(mut heap: Heap, mut strs: StrTable, object_proto: i32, array_proto: i32, b: [u8]) -> Option<Slot> {
+/// [[HOST_FAST_JSON_DEPTH]], or than the run's value depth limit when that is smaller, all answer
+/// `.None`. `.None` means the document is anything else, and it goes through the parser instead.
+priv fn host_fast_json(mut heap: Heap, mut strs: StrTable, object_proto: i32, array_proto: i32, max_depth: u32, b: [u8]) -> Option<Slot> {
     let stop: u64 = host_json_trim(b)
-    let (ok, v, next): (bool, Slot, u64) = host_fast_value(mut heap, mut strs, object_proto, array_proto, b, 0u64, 0u32)
+    let cap: u32 = if HOST_FAST_JSON_DEPTH < max_depth { HOST_FAST_JSON_DEPTH } else { max_depth }
+    let (ok, v, next): (bool, Slot, u64) = host_fast_value(mut heap, mut strs, object_proto, array_proto, b, 0u64, 0u32, cap)
     if !ok { return .None }
     let end: u64 = perf_json_skip_ws(b, next, b.len)
     if end != stop { return .None }
@@ -573,7 +578,7 @@ priv fn host_fast_json(mut heap: Heap, mut strs: StrTable, object_proto: i32, ar
 /// Answers `(ok, value, next)`, with `next` just past the value so the caller checks the separator
 /// its own grammar expects. `ok` false means the bytes hold something [[host_fast_json]] does not
 /// read, and the document goes to the parser instead.
-priv fn host_fast_value(mut heap: Heap, mut strs: StrTable, object_proto: i32, array_proto: i32, b: [u8], pos: u64, depth: u32) -> (bool, Slot, u64) {
+priv fn host_fast_value(mut heap: Heap, mut strs: StrTable, object_proto: i32, array_proto: i32, b: [u8], pos: u64, depth: u32, cap: u32) -> (bool, Slot, u64) {
     let n: u64 = b.len
     let at: u64 = perf_json_skip_ws(b, pos, n)
     if at >= n { return (false, SLOT_UNDEF, pos) }
@@ -584,8 +589,8 @@ priv fn host_fast_value(mut heap: Heap, mut strs: StrTable, object_proto: i32, a
         let id: u32 = str_alloc_from_ascii_bytes(mut strs, b[from..to])
         return (true, val_str(id), to + 1u64)
     }
-    if c == 0x7bu8 { return host_fast_object(mut heap, mut strs, object_proto, array_proto, b, at, depth) }
-    if c == 0x5bu8 { return host_fast_array(mut heap, mut strs, object_proto, array_proto, b, at, depth) }
+    if c == 0x7bu8 { return host_fast_object(mut heap, mut strs, object_proto, array_proto, b, at, depth, cap) }
+    if c == 0x5bu8 { return host_fast_array(mut heap, mut strs, object_proto, array_proto, b, at, depth, cap) }
     if c == 0x74u8 {
         let true_txt: [u8] = "true"
         if at + 4u64 <= n && std.bytes.eq(b[at..at + 4u64], true_txt) { return (true, val_bool(true), at + 4u64) }
@@ -624,8 +629,8 @@ priv fn host_fast_string(b: [u8], at: u64) -> (bool, u64, u64) {
 
 /// One JSON object of clean ASCII at `at` (its `{`), defined straight into a heap object in document
 /// order with the flags `JSON.parse` gives, so the result is the one the parser would build.
-priv fn host_fast_object(mut heap: Heap, mut strs: StrTable, object_proto: i32, array_proto: i32, b: [u8], at: u64, depth: u32) -> (bool, Slot, u64) {
-    if depth > HOST_FAST_JSON_DEPTH { return (false, SLOT_UNDEF, at) }
+priv fn host_fast_object(mut heap: Heap, mut strs: StrTable, object_proto: i32, array_proto: i32, b: [u8], at: u64, depth: u32, cap: u32) -> (bool, Slot, u64) {
+    if depth > cap { return (false, SLOT_UNDEF, at) }
     let n: u64 = b.len
     let proto_txt: [u8] = "__proto__"
     let oid: u32 = heap_alloc_obj(mut heap, KIND_ORDINARY, object_proto, 0u32)
@@ -643,7 +648,7 @@ priv fn host_fast_object(mut heap: Heap, mut strs: StrTable, object_proto: i32, 
         if dup is .Some(_) { return (false, SLOT_UNDEF, at) }
         let colon: u64 = perf_json_skip_ws(b, kto + 1u64, n)
         if colon >= n || b[colon] != 0x3au8 { return (false, SLOT_UNDEF, at) }
-        let (vok, v, next): (bool, Slot, u64) = host_fast_value(mut heap, mut strs, object_proto, array_proto, b, colon + 1u64, depth + 1u32)
+        let (vok, v, next): (bool, Slot, u64) = host_fast_value(mut heap, mut strs, object_proto, array_proto, b, colon + 1u64, depth + 1u32, cap)
         if !vok { return (false, SLOT_UNDEF, at) }
         obj_define_prop(mut heap, oid, key, false, v, PROP_DEFAULT)
         let sep: u64 = perf_json_skip_ws(b, next, n)
@@ -657,8 +662,8 @@ priv fn host_fast_object(mut heap: Heap, mut strs: StrTable, object_proto: i32, 
 
 /// One JSON array of clean ASCII at `at` (its `[`), appended straight into a heap array, so the
 /// result is the one the parser would build.
-priv fn host_fast_array(mut heap: Heap, mut strs: StrTable, object_proto: i32, array_proto: i32, b: [u8], at: u64, depth: u32) -> (bool, Slot, u64) {
-    if depth > HOST_FAST_JSON_DEPTH { return (false, SLOT_UNDEF, at) }
+priv fn host_fast_array(mut heap: Heap, mut strs: StrTable, object_proto: i32, array_proto: i32, b: [u8], at: u64, depth: u32, cap: u32) -> (bool, Slot, u64) {
+    if depth > cap { return (false, SLOT_UNDEF, at) }
     let n: u64 = b.len
     let aid: u32 = heap_alloc_array(mut heap, array_proto)
     let payload: u32 = heap.objs[aid.to_u64()].payload
@@ -667,7 +672,7 @@ priv fn host_fast_array(mut heap: Heap, mut strs: StrTable, object_proto: i32, a
     if p >= n { return (false, SLOT_UNDEF, at) }
     if b[p] == 0x5du8 { return (true, val_obj(aid), p + 1u64) }
     loop {
-        let (vok, v, next): (bool, Slot, u64) = host_fast_value(mut heap, mut strs, object_proto, array_proto, b, p, depth + 1u32)
+        let (vok, v, next): (bool, Slot, u64) = host_fast_value(mut heap, mut strs, object_proto, array_proto, b, p, depth + 1u32, cap)
         if !vok { return (false, SLOT_UNDEF, at) }
         heap.arrays[payload.to_u64()].push(v)
         let sep: u64 = perf_json_skip_ws(b, next, n)
@@ -863,9 +868,11 @@ priv fn host_arg_failed(mut vm: Vm, is_async: bool) -> Slot needs { std.sys.Cloc
 ///
 /// Each argument is written straight into the array by [[host_write_fast_json]] when it is a
 /// primitive, a clean ASCII string or a small plain record, which is what most calls pass; anything
-/// else is truncated off and written by [[ops_value_to_json]], byte for byte what it wrote before.
+/// else is truncated off and written by [[ops_value_to_json]], byte for byte what it wrote before,
+/// the run's value depth limit included: a record at or past `vm.limits.max_value_depth` is never
+/// taken by the fast writer, so the serializer reports that limit exactly as it always has.
 fn host_args_json(mut vm: Vm, args: Vec<Slot>) -> Option<std.bytes.Bytes> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
-    let depth: u32 = vm.limits.max_value_depth
+    let max_depth: u32 = vm.limits.max_value_depth
     let n: u64 = args.len()
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
     out.push_byte(0x5bu8)
@@ -873,9 +880,9 @@ fn host_args_json(mut vm: Vm, args: Vec<Slot>) -> Option<std.bytes.Bytes> needs 
     while i < n {
         if i > 0u64 { out.push_byte(0x2cu8) }
         let from: u64 = out.len()
-        if !host_write_fast_json(vm, args[i], 0u32, mut out) {
+        if !host_write_fast_json(vm, args[i], 0u32, max_depth, mut out) {
             out.truncate(from)
-            let r: Result<str, Diagnostic> = ops_value_to_json(mut vm, args[i], depth)
+            let r: Result<str, Diagnostic> = ops_value_to_json(mut vm, args[i], max_depth)
             if r is .Err(e) {
                 vm_throw_type(mut vm, e.message.clone())
                 return .None
@@ -897,11 +904,15 @@ fn host_args_json(mut vm: Vm, args: Vec<Slot>) -> Option<std.bytes.Bytes> needs 
 /// a live ordinary one, at most [[HOST_FAST_WRITE_PROPS]] own properties deep, every one of them an
 /// enumerable, non-accessor, non-symbol data property with a plain non-index ASCII key, no `toJSON`
 /// anywhere on its prototype chain, and no nesting deeper than [[HOST_FAST_WRITE_DEPTH]]: anything
-/// else is left to the serializer, which reads every property the spec's way. Every case taken
+/// else is left to the serializer, which reads every property the spec's way. It is also never taken
+/// at or past the run's value depth limit, `max_depth`: [[ops_value_to_json]] walks a
+/// container at `depth` with its members at `depth + 1` and refuses one past `max_depth`, so a
+/// record at `depth >= max_depth` could hold a member the serializer would refuse, and this writer
+/// answers `false` there for the serializer to report it. Every case taken
 /// writes exactly the bytes the serializer writes - `val_f64_to_str` for a number, and
 /// [[str_push_json_quoted]] for a string, which both have the same ASCII spelling - so the two
 /// paths cannot disagree.
-priv fn host_write_fast_json(vm: Vm, s: Slot, depth: u32, mut out: std.bytes.Bytes) -> bool {
+priv fn host_write_fast_json(vm: Vm, s: Slot, depth: u32, max_depth: u32, mut out: std.bytes.Bytes) -> bool {
     if val_is_undef(s) {
         out.push_str("null")
         return true
@@ -927,7 +938,7 @@ priv fn host_write_fast_json(vm: Vm, s: Slot, depth: u32, mut out: std.bytes.Byt
     let id: u32 = val_as_id(s)
     if !ops_obj_live(vm, id) { return false }
     if ops_obj_kind(vm, id) != KIND_ORDINARY { return false }
-    if depth > HOST_FAST_WRITE_DEPTH { return false }
+    if depth > HOST_FAST_WRITE_DEPTH || depth >= max_depth { return false }
     if host_json_has_to_json(vm, id) { return false }
     let nprops: u64 = vm.heap.objs[id.to_u64()].props.len()
     if nprops > HOST_FAST_WRITE_PROPS { return false }
@@ -948,7 +959,7 @@ priv fn host_write_fast_json(vm: Vm, s: Slot, depth: u32, mut out: std.bytes.Byt
             if !first { out.push_byte(0x2cu8) }
             if !str_push_json_quoted(vm.strs, prop.key, mut out) { return false }
             out.push_byte(0x3au8)
-            if !host_write_fast_json(vm, prop.val, depth + 1u32, mut out) { return false }
+            if !host_write_fast_json(vm, prop.val, depth + 1u32, max_depth, mut out) { return false }
             first = false
         }
         k = k + 1u64

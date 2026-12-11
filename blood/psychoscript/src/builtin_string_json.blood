@@ -238,11 +238,16 @@ priv fn bi_str_new_array(mut vm: Vm) -> u32 {
     heap_alloc_array(mut vm.heap, proto)
 }
 
-/// The number of dense elements of array object `id`.
+/// The number of elements of array object `id`.
+///
+/// A sparse array released its element list when it was rewritten: its length is then only its own
+/// `length` property, which `ops_arr_len` reads, and the slot store is empty, so it must never be
+/// measured or indexed here.
 priv fn bi_str_array_len(vm: Vm, id: u32) -> u64 {
     if id.to_u64() >= vm.heap.objs.len() { return 0u64 };
     let kind: u8 = vm.heap.objs[id.to_u64()].kind;
     if kind != KIND_ARRAY && kind != KIND_ARGUMENTS { return 0u64 };
+    if (vm.heap.objs[id.to_u64()].flags & OBJ_SPARSE) != 0u8 { return ops_arr_len(vm, id) };
     let payload: u32 = vm.heap.objs[id.to_u64()].payload;
     vm.heap.arrays[payload.to_u64()].len()
 }
@@ -252,6 +257,22 @@ priv fn bi_str_array_get(vm: Vm, id: u32, i: u64) -> Slot {
     if id.to_u64() >= vm.heap.objs.len() { return SLOT_UNDEF };
     let kind: u8 = vm.heap.objs[id.to_u64()].kind;
     if kind != KIND_ARRAY && kind != KIND_ARGUMENTS { return SLOT_UNDEF };
+    if (vm.heap.objs[id.to_u64()].flags & OBJ_SPARSE) != 0u8 {
+        // A sparse array keeps every element as an own property named by its decimal index, so a
+        // slot read would answer `undefined` for all of them; a hole has no property at all.
+        let nprops: u64 = vm.heap.objs[id.to_u64()].props.len();
+        let k: u64 = 0u64;
+        while k < nprops {
+            let p: Prop = vm.heap.objs[id.to_u64()].props[k];
+            if !p.is_sym && (p.flags & PROP_ACCESSOR) == 0u8 {
+                if str_parse_array_index(vm.strs, p.key) is .Some(idx) {
+                    if idx.to_u64() == i { return p.val };
+                };
+            };
+            k = k + 1u64;
+        };
+        return SLOT_UNDEF;
+    };
     let payload: u32 = vm.heap.objs[id.to_u64()].payload;
     if i >= vm.heap.arrays[payload.to_u64()].len() { return SLOT_UNDEF };
     vm.heap.arrays[payload.to_u64()][i]
@@ -2600,10 +2621,19 @@ priv fn bi_json_get(mut vm: Vm, holder: Slot, key: u32) -> Option<Slot> needs { 
             let kind: u8 = vm.heap.objs[id.to_u64()].kind;
             if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
                 if str_parse_array_index(vm.strs, key) is .Some(i) {
+                    // A sparse array holds its elements as own properties and keeps only its
+                    // length, so its slot store must not be indexed at all: the read goes through
+                    // the property table, where a hole falls to the prototype chain just as
+                    // `[[Get]]` does and an absent index answers `undefined`.
+                    if (vm.heap.objs[id.to_u64()].flags & OBJ_SPARSE) != 0u8 {
+                        return ops_get_prop(mut vm, holder, key, false);
+                    };
                     let n: u64 = bi_str_array_len(vm, id);
                     if i.to_u64() < n {
                         let payload: u32 = vm.heap.objs[id.to_u64()].payload;
-                        return .Some(vm.heap.arrays[payload.to_u64()][i.to_u64()]);
+                        let elem: Slot = vm.heap.arrays[payload.to_u64()][i.to_u64()];
+                        if val_is_uninit(elem) { return ops_get_prop(mut vm, holder, key, false) };
+                        return .Some(elem);
                     };
                     return .Some(SLOT_UNDEF);
                 };
@@ -2619,7 +2649,10 @@ priv fn bi_json_set(mut vm: Vm, holder: Slot, key: u32, val: Slot) {
     let id: u32 = val_as_id(holder);
     if id.to_u64() >= vm.heap.objs.len() { return };
     let kind: u8 = vm.heap.objs[id.to_u64()].kind;
-    if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
+    // A sparse array's elements are own properties and its slot store is empty: an index write
+    // belongs to the ordinary property path below, never to the element list.
+    if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS)
+        && (vm.heap.objs[id.to_u64()].flags & OBJ_SPARSE) == 0u8 {
         if str_parse_array_index(vm.strs, key) is .Some(i) {
             let payload: u32 = vm.heap.objs[id.to_u64()].payload;
             if i.to_u64() < vm.heap.arrays[payload.to_u64()].len() {
@@ -2638,7 +2671,10 @@ priv fn bi_json_delete(mut vm: Vm, holder: Slot, key: u32) {
     let id: u32 = val_as_id(holder);
     if id.to_u64() >= vm.heap.objs.len() { return };
     let kind: u8 = vm.heap.objs[id.to_u64()].kind;
-    if kind == KIND_ARRAY || kind == KIND_ARGUMENTS {
+    // A sparse array element is an own property: it is removed by the property delete below, not
+    // by poking a hole into an element list that no longer exists.
+    if (kind == KIND_ARRAY || kind == KIND_ARGUMENTS)
+        && (vm.heap.objs[id.to_u64()].flags & OBJ_SPARSE) == 0u8 {
         if str_parse_array_index(vm.strs, key) is .Some(i) {
             let payload: u32 = vm.heap.objs[id.to_u64()].payload;
             if i.to_u64() < vm.heap.arrays[payload.to_u64()].len() {
@@ -2713,6 +2749,11 @@ struct BiJsonEmitState {
     fast_mode: bool,
     plain_obj_no_tojson: bool,
     plain_arr_no_tojson: bool,
+    /// How many times user code has run during the walk: a getter, a `toJSON` or a replacer.
+    /// Every such call can install `Object.prototype.toJSON` or `Array.prototype.toJSON`, recycle
+    /// a string id the clean-key cache still holds, or rewrite a property list under the walk, so
+    /// the writers compare it around each member and redo every entry-time answer when it moved.
+    user_calls: u64,
     /// A direct-mapped table of object keys already verified to be flat, escape-free ASCII text.
     /// A key indexed by `key & BI_JSON_CLEAN_KEY_MASK` that is still the same id is written as the
     /// quote, its bytes and `":` with no scan, no escape test and no second copy.
@@ -2781,6 +2822,74 @@ priv fn bi_json_to_json_free(vm: Vm, id: u32, plain_obj: bool, plain_arr: bool) 
         if plain_obj && proto == vm.protos.object_proto.to_i32() { return true };
         if plain_arr && proto == vm.protos.array_proto.to_i32() { return true };
         at = proto.to_u64();
+        guard = guard + 1u32;
+    };
+    false
+}
+
+/// Records that user code ran while the document was being built, so nothing decided before that
+/// call may be trusted any more.
+///
+/// A getter, a `toJSON` or the replacer can install `Object.prototype.toJSON` or
+/// `Array.prototype.toJSON` (the entry-time walk is then answered again, which is why both
+/// `plain_*` flags are dropped), and a collection it triggers can recycle a string id that the
+/// clean-key cache still maps to bytes: every slot drops back to the "no cached key" marker so a
+/// recycled id can never write bytes that no longer belong to it.
+priv fn bi_json_note_user_call(mut st: BiJsonEmitState) {
+    st.user_calls = st.user_calls + 1u64;
+    st.plain_obj_no_tojson = false;
+    st.plain_arr_no_tojson = false;
+    let n: u64 = st.clean_keys.len();
+    let i: u64 = 0u64;
+    while i < n {
+        st.clean_keys[i] = BI_JSON_CLEAN_KEY_EMPTY;
+        st.clean_key_lens[i] = 0u8;
+        i = i + 1u64;
+    };
+}
+
+/// Where a walk that resumes after user code picks up again.
+///
+/// `key` was the member just written and `from` the index it was read from. If the key is still
+/// in the live property list it is found again and the walk resumes just past it, so a child's
+/// `toJSON` that deleted the key itself, or any key before it, never skips a property and never
+/// writes one twice. A key that is gone leaves the walk exactly where that member stood, which is
+/// where the properties that followed it have shifted to, clamped to what remains.
+priv fn bi_json_resume_after(vm: Vm, id: u32, key: u32, from: u64) -> u64 {
+    let at: u64 = id.to_u64();
+    if at >= vm.heap.objs.len() { return from };
+    let n: u64 = vm.heap.objs[at].props.len();
+    let i: u64 = 0u64;
+    while i < n {
+        if vm.heap.objs[at].props[i].key == key { return i + 1u64 };
+        i = i + 1u64;
+    };
+    if from < n { from } else { n }
+}
+
+/// Whether reading `key` from `holder` runs user code, because the property it answers is an
+/// accessor somewhere on the chain. Such a read is observable exactly like a `toJSON` call.
+priv fn bi_json_read_runs_user(vm: Vm, holder: Slot, key: u32) -> bool {
+    let cur: i32 = -1i32;
+    if val_is_obj(holder) {
+        let id: u32 = val_as_id(holder);
+        if id.to_u64() >= vm.heap.objs.len() { return false };
+        cur = id.to_i32();
+    } else {
+        // A primitive's member may still come from a getter on its own prototype.
+        if val_is_nullish(holder) { return false };
+        cur = ops_prim_proto(vm, holder);
+    };
+    let guard: u32 = 0u32;
+    while cur >= 0i32 && guard < 64u32 {
+        let at: u64 = cur.to_u64();
+        if at >= vm.heap.objs.len() { return false };
+        if !vm.heap.objs[at].alive { return false };
+        let got: Option<Prop> = obj_get_own(vm.heap, cur.to_u32(), key, false);
+        if got is .Some(p) {
+            if p.key == key { return (p.flags & PROP_ACCESSOR) != 0u8 };
+        };
+        cur = vm.heap.objs[at].proto;
         guard = guard + 1u32;
     };
     false
@@ -3012,6 +3121,9 @@ priv fn bi_json_obj_keys(vm: Vm, id: u32) -> Vec<u32> {
 
 /// Reads the value at key, then prepares it like every other member.
 priv fn bi_json_prepare(mut vm: Vm, mut st: BiJsonEmitState, holder: Slot, key: u32) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    // A member read is user code when the property it answers is an accessor; the value alone
+    // cannot say so afterwards, and every earlier answer has to be redone once one ran.
+    if bi_json_read_runs_user(vm, holder, key) { bi_json_note_user_call(mut st) };
     let got: Option<Slot> = bi_json_get(mut vm, holder, key);
     let value: Slot = match got { .Some(v) => v, .None => return .None };
     bi_json_prepare_value(mut vm, mut st, holder, value, key)
@@ -3023,17 +3135,21 @@ priv fn bi_json_prepare(mut vm: Vm, mut st: BiJsonEmitState, holder: Slot, key: 
 priv fn bi_json_prepare_value(mut vm: Vm, mut st: BiJsonEmitState, holder: Slot, value: Slot, key: u32) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     let cur: Slot = value;
     if val_is_obj(cur) || val_is_big(cur) {
+        // A `toJSON` behind a getter is user code even when it is not the `toJSON` that runs.
+        if bi_json_read_runs_user(vm, cur, ATOM_TO_JSON) { bi_json_note_user_call(mut st) };
         let tj: Option<Slot> = ops_get_prop(mut vm, cur, ATOM_TO_JSON, false);
         let tojson: Slot = match tj { .Some(v) => v, .None => return .None };
         if ops_is_callable(vm, tojson) {
             let call_args: Vec<Slot> = [val_str(key)];
             let called: Option<Slot> = vm_call(mut vm, tojson, cur, call_args);
+            bi_json_note_user_call(mut st);
             cur = match called { .Some(v) => v, .None => return .None };
         };
     };
     if st.has_replacer {
         let call_args: Vec<Slot> = [val_str(key), cur];
         let called: Option<Slot> = vm_call(mut vm, st.replacer, holder, call_args);
+        bi_json_note_user_call(mut st);
         cur = match called { .Some(v) => v, .None => return .None };
     };
     if val_is_obj(cur) {
@@ -3074,7 +3190,10 @@ priv fn bi_json_obj_plain_direct(vm: Vm, id: u32) -> bool {
 }
 
 /// Whether writing `v` as a member cannot observe its key: a primitive, or an object with no
-/// reachable toJSON, no boxed primitive to unbox and no call. Those cases need no index string.
+/// reachable toJSON and no boxed primitive to unbox. Those cases need no index string.
+///
+/// A callable is an object like any other here: `fn.toJSON` is reached and called exactly as an
+/// object's is, so a function is keyless only when the same walk finds no `toJSON` for it.
 priv fn bi_json_elem_keyless(vm: Vm, plain_obj: bool, plain_arr: bool, v: Slot) -> bool {
     if val_is_num(v) || val_is_str(v) || val_is_bool(v) || val_is_null(v) { return true };
     if val_is_big(v) { return false };
@@ -3082,7 +3201,6 @@ priv fn bi_json_elem_keyless(vm: Vm, plain_obj: bool, plain_arr: bool, v: Slot) 
     let id: u32 = val_as_id(v);
     if id.to_u64() >= vm.heap.objs.len() { return false };
     if vm.heap.objs[id.to_u64()].kind == KIND_BOXED_PRIM { return false };
-    if ops_is_callable(vm, v) { return true };
     bi_json_to_json_free(vm, id, plain_obj, plain_arr)
 }
 
@@ -3207,14 +3325,18 @@ priv fn bi_json_write(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, depth: u
     let direct: bool = st.fast_mode && st.plain_obj_no_tojson && kind == KIND_ORDINARY
         && vm.heap.objs[id.to_u64()].proto == vm.protos.object_proto.to_i32()
         && bi_json_obj_plain_direct(vm, id);
+    // The walk here reads `vm.heap.objs[id].props` itself, with no key list taken up front, which
+    // is only sound while no member can run user code under it: `bi_json_obj_plain_direct` refuses
+    // the object when any own property is an accessor (and when any key would reorder), so a
+    // getter is what a rejected object gets — the canonical `bi_json_obj_keys` walk below.
     if direct {
         st.out.push_byte(0x7bu8);
         let first: bool = true;
         let nprops: u64 = vm.heap.objs[id.to_u64()].props.len();
         let pi: u64 = 0u64;
         while pi < nprops {
-            // A member's getter or `toJSON` can delete a property under the walk, so the live
-            // list length is re-read before every index.
+            // A child's `toJSON` can delete a property under the walk, so the live list length is
+            // re-read before every index.
             if pi >= vm.heap.objs[id.to_u64()].props.len() { break };
             let p: Prop = vm.heap.objs[id.to_u64()].props[pi];
             pi = pi + 1u64;
@@ -3223,12 +3345,21 @@ priv fn bi_json_write(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, depth: u
             if val_is_undef(v) { continue };
             if val_is_uninit(v) { continue };
             if val_is_sym(v) { continue };
+            let calls_before: u64 = st.user_calls;
             let prep: Option<Slot> = bi_json_resolve_member(mut vm, mut st, v, p.key);
             let item: Slot = match prep { .Some(x) => x, .None => return .None };
-            if val_is_undef(item) { continue };
+            if val_is_undef(item) {
+                // The member is dropped, but user code may still have run for it: the key just
+                // visited is relocated before the walk moves on.
+                if st.user_calls != calls_before { pi = bi_json_resume_after(vm, id, p.key, pi - 1u64) };
+                continue;
+            };
             bi_json_member_prefix(mut st, first, p.key, depth, vm.strs);
             let wrote: Option<bool> = bi_json_write(mut vm, mut st, item, depth + 1u32);
             if wrote is .None { return .None };
+            // A child's `toJSON` may also have rewritten this object: find the key just written
+            // again and resume past it, so no property is skipped and none is written twice.
+            if st.user_calls != calls_before { pi = bi_json_resume_after(vm, id, p.key, pi - 1u64) };
             first = false;
         };
         if !first { bi_json_newline(mut st, depth) };
@@ -3452,8 +3583,8 @@ priv fn bi_json_write_fast(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, dep
         let emitted: u64 = 0u64;
         let pi: u64 = 0u64;
         while pi < nprops {
-            // A member's getter or `toJSON` can delete a property under the walk, so the live list
-            // length is re-read before every index; the count taken above only bounds the visit.
+            // A child's `toJSON` can delete a property under the walk, so the live list length is
+            // re-read before every index; the count taken above only bounds the visit.
             if pi >= vm.heap.objs[at].props.len() { break };
             let p: Prop = vm.heap.objs[at].props[pi];
             pi = pi + 1u64;
@@ -3461,11 +3592,17 @@ priv fn bi_json_write_fast(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, dep
             let raw: Slot = p.val;
             if raw.raw == SLOT_UNDEF.raw || raw.raw == SLOT_UNINIT.raw { continue };
             if val_is_sym(raw) { continue };
+            let calls_before: u64 = st.user_calls;
             let item: Slot = raw;
             if !(val_is_num(raw) || val_is_str(raw) || val_is_bool(raw) || val_is_null(raw)) {
                 let prep: Option<Slot> = bi_json_resolve_member(mut vm, mut st, raw, p.key);
                 let got: Slot = match prep { .Some(v) => v, .None => return false };
-                if val_is_undef(got) { continue };
+                if val_is_undef(got) {
+                    // The member is dropped, but user code may still have run for it: the key
+                    // just visited is relocated before the walk moves on.
+                    if st.user_calls != calls_before { pi = bi_json_resume_after(vm, id, p.key, pi - 1u64) };
+                    continue;
+                };
                 item = got;
             };
             if emitted > 0u64 { st.out.push_byte(0x2cu8) };
@@ -3522,6 +3659,9 @@ priv fn bi_json_write_fast(mut vm: Vm, mut st: BiJsonEmitState, value: Slot, dep
                 st.out.push_byte(0x3au8);
             };
             if !bi_json_write_fast(mut vm, mut st, item, depth + 1u32) { return false };
+            // This member's value could have run user code that rewrote the object's property
+            // list: find the key again and resume past it, so nothing is skipped or repeated.
+            if st.user_calls != calls_before { pi = bi_json_resume_after(vm, id, p.key, pi - 1u64) };
             emitted = emitted + 1u64;
         };
         st.out.push_byte(0x7du8);
@@ -3595,6 +3735,7 @@ priv fn bi_json_stringify_value(mut vm: Vm, val: Slot, replacer: Slot, has_repla
         fast_mode: fast_mode,
         plain_obj_no_tojson: obj_no_json,
         plain_arr_no_tojson: arr_no_json,
+        user_calls: 0u64,
         clean_keys: clean,
         clean_key_words: clean_words,
         clean_key_lens: clean_lens,
@@ -3644,7 +3785,18 @@ priv fn bi_json_property_list(mut vm: Vm, replacer: Slot) -> Vec<u32> {
     let n: u64 = bi_str_array_len(vm, id);
     let i: u64 = 0u64;
     while i < n {
-        let e: Slot = bi_str_array_get(vm, id, i);
+        // A sparse replacer array keeps its elements as own properties named by their index, so
+        // the element is the index's own property; its slot store is empty and must not be read.
+        let e: Slot = SLOT_UNDEF;
+        if (vm.heap.objs[id.to_u64()].flags & OBJ_SPARSE) != 0u8 {
+            let k: u32 = str_from_u32(mut vm.strs, i.to_u32());
+            let own: Option<Prop> = obj_get_own(vm.heap, id, k, false);
+            if own is .Some(p) {
+                if (p.flags & PROP_ACCESSOR) == 0u8 { e = p.val };
+            };
+        } else {
+            e = bi_str_array_get(vm, id, i);
+        };
         let key: u32 = 0u32;
         let has: bool = false;
         if val_is_str(e) {

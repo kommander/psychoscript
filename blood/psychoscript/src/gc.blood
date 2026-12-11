@@ -166,6 +166,8 @@ fn gc_collect(mut gc: GcState, mut heap: Heap, mut strs: StrTable, cells: Vec<Sl
 /// * its kind's side arena: elements, entries, or a shared `BytesStorage`;
 /// * each shared `BytesStorage` byte exactly once, however many typed-array views alias it;
 /// * each live non-base `StrId` exactly once: `HEAP_STRING_BYTES + utf8 bytes + 2 * utf16_units`;
+/// * each grow buffer a live pinned string still reads exactly once, at its whole length, because
+///   the pin list keeps every byte of it alive however short the slice that reaches it;
 /// * every bigint in the bigint arena whose limbs are wider than the inline value: its
 ///   `heap_bigint_bytes`. The arena has no free list, so a dead bigint still occupies memory and
 ///   must still count, or dead-BigInt churn would never respect `max_heap_bytes`.
@@ -202,11 +204,27 @@ fn gc_measure_bytes(heap: Heap, strs: StrTable, cells: Vec<Slot>, roots: Vec<Slo
         let payload: u64 = heap.objs[oid].payload.to_u64()
         total += gc_kind_bytes(heap, kind, payload, mut counted)
     }
+    // A grow-backed string is a window into a buffer the pin list keeps alive, so its slice length
+    // says nothing about the bytes it holds down: a live two-byte slice of a 4 MB builder must
+    // charge 4 MB. The entry pays only its header here and `buf_counted` records the buffer, which
+    // is charged once at its real length below, so 100 slices of one 4 KB arena block cost 4 KB.
+    let buf_counted: std.bytes.Bytes = std.bytes.Bytes.zeroed(strs.grow_bufs.len())
     for i in strs.base_count.to_u64()..strs.entries.len() {
         if !strs.entries[i].alive { continue }
         if marks.str_marked[i] != GC_BLACK { continue }
-        let text_bytes: u64 = str_measured_text_bytes(strs, i.to_u32())
-        total = gc_add_saturating(total, HEAP_STRING_BYTES + text_bytes)
+        let b: u32 = str_measured_grow_buf(strs, i.to_u32())
+        if b != STR_NO_GROW {
+            total = gc_add_saturating(total, HEAP_STRING_BYTES)
+            if b.to_u64() < strs.grow_bufs.len() { buf_counted.set(b.to_u64(), 1u8) }
+        } else {
+            let text_bytes: u64 = str_measured_text_bytes(strs, i.to_u32())
+            total = gc_add_saturating(total, HEAP_STRING_BYTES + text_bytes)
+        }
+    }
+    for g in 0..strs.grow_bufs.len() {
+        if buf_counted.byte(g) != 0u8 {
+            total = gc_add_saturating(total, strs.grow_bufs[g].len())
+        }
     }
     for i in 0..big_count {
         let bytes: u64 = heap_bigint_bytes(heap.bigints[i])
@@ -980,14 +998,10 @@ priv fn gc_sweep_strs(mut gc: GcState, mut strs: StrTable) {
     for i in strs.base_count.to_u64()..n {
         if !strs.entries[i].alive { continue }
         if gc.str_marked[i] != GC_WHITE { continue }
-        // A lone surrogate is never a key, so a wide literal or a slice of one is the only string
-        // the intern table cannot speak for. Those are rare and tiny, and keeping them is what
-        // stops a bytecode constant from being recycled under a program that mixes a wide literal
-        // with the well-formed spelling of the same lossy text.
-        if strs.entries[i].has_lone_surrogates {
-            gc.str_marked[i] = GC_BLACK
-            continue
-        }
+        // A lone surrogate is never a key, so the intern table cannot speak for a wide literal or a
+        // slice of one; it stays alive through the roots instead, because `vm_collect_roots` packs
+        // every `vm.program.consts` slot. An unreachable lone-surrogate string built at runtime
+        // owns nothing but its own buffers, so it is swept like any other dead string.
         if str_gc_sweep_release(mut strs, i.to_u32()) { freed_grow = true }
     }
     if freed_grow { str_gc_after_sweep(mut strs) }
