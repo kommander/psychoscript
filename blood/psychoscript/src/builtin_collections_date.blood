@@ -283,23 +283,25 @@ priv fn bi_col_setup_date(mut vm: Vm) {
 // ---------------------------------------------------------------------------
 
 fn bi_col_dispatch(mut vm: Vm, native_id: u32, data: i64, this_val: Slot, args: Vec<Slot>, is_ctor: bool) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    // `Map.prototype` and `Set.prototype` come first: `map.set`/`map.get`/`set.add` run in tight
+    // loops, so they are one compare away instead of nineteen.
+    if native_id == BI_MAP_PROTO {
+        return bi_col_map_proto(mut vm, data.to_u64(), this_val, args)
+    }
+    if native_id == BI_SET_PROTO {
+        return bi_col_set_proto(mut vm, data.to_u64(), this_val, args)
+    }
     if native_id == BI_MAP_CTOR {
         return bi_col_map_construct(mut vm, args, is_ctor)
     }
     if native_id == BI_MAP_STATIC {
         return bi_col_map_group_by(mut vm, args)
     }
-    if native_id == BI_MAP_PROTO {
-        return bi_col_map_proto(mut vm, data.to_u64(), this_val, args)
-    }
     if native_id == BI_MAP_SIZE {
         return bi_col_map_size(mut vm, this_val)
     }
     if native_id == BI_SET_CTOR {
         return bi_col_set_construct(mut vm, args, is_ctor)
-    }
-    if native_id == BI_SET_PROTO {
-        return bi_col_set_proto(mut vm, data.to_u64(), this_val, args)
     }
     if native_id == BI_SET_SIZE {
         return bi_col_set_size(mut vm, this_val)
@@ -356,6 +358,7 @@ priv fn bi_col_arg(args: Vec<Slot>, i: u64) -> Slot {
 }
 
 /// A `Map`/`Set` key with `-0` folded to `+0`, as the specification stores it.
+@inline
 priv fn bi_col_canon(key: Slot) -> Slot {
     if val_is_num(key) && val_as_num(key) == 0.0 { return SLOT_ZERO }
     key
@@ -516,29 +519,253 @@ priv fn bi_col_set_op_name(op: u64) -> str {
     "Set.prototype.${bi_col_set_short_name(op)}"
 }
 
-/// Drop the tombstones an ordered map or set carries, so the key a live cursor remembers still
-/// names the one entry a program can see. A delete leaves a tombstone behind and a later insert of
-/// the same key appends a second entry, which a cursor finds first and then steps backwards from.
-priv fn bi_col_omap_tidy(mut vm: Vm, mp: u32) {
-    let at: u64 = mp.to_u64()
-    if at >= vm.heap.maps.len() { return }
-    if vm.heap.maps[at].entries.len() > vm.heap.maps[at].live_count {
-        omap_compact(mut vm.heap.maps[at])
+/// Keeps `s` reachable while user code runs and answers the object's previous flags, so
+/// `bi_col_drop` can put them back. The receiver and the callback of a running native are only host
+/// locals then, and a callback runs a nested interpreter loop that collects garbage.
+priv fn bi_col_hold(mut vm: Vm, s: Slot) -> u8 {
+    if !val_is_obj(s) { return 0u8 }
+    let at: u64 = val_as_id(s).to_u64()
+    if at >= vm.heap.objs.len() { return 0u8 }
+    let old: u8 = vm.heap.objs[at].flags
+    vm.heap.objs[at].flags = old | OBJ_BUILTIN
+    old
+}
+
+/// Drops the temporary pin `bi_col_hold` took.
+priv fn bi_col_drop(mut vm: Vm, s: Slot, old: u8) {
+    if !val_is_obj(s) { return }
+    let at: u64 = val_as_id(s).to_u64()
+    if at >= vm.heap.objs.len() { return }
+    if (old & OBJ_BUILTIN) == 0u8 { vm.heap.objs[at].flags = vm.heap.objs[at].flags & 0x7fu8 }
+}
+
+/// The SameValueZero hash of a numeric key: the number branch of `omap_key_hash_bigints`, bit for
+/// bit, so an inline hash probes the bucket the shared helper would.
+@inline
+priv fn bi_col_num_hash(x: f64) -> u64 {
+    let bits: u64 = if x != x {
+        0x7ff8_0000_0000_0000u64
+    } else if x == 0.0f64 {
+        0u64
+    } else {
+        x.to_bits()
     }
+    omap_mix(bits ^ 0x2545_f491_4f6c_dd1du64)
+}
+
+/// The hash `omap_key_hash_bigints` gives `key`, with the two kinds a hot loop passes (numbers
+/// and strings) hashed inline: same bits, no call.
+@inline
+priv fn bi_col_key_hash(vm: Vm, key: Slot) -> u64 {
+    if val_is_num(key) { return bi_col_num_hash(val_as_num(key)) }
+    if val_is_str(key) { return omap_mix(str_hash(vm.strs, val_as_id(key)) ^ 0x9e37_79b9_7f4a_7c15u64) }
+    omap_key_hash_bigints(vm.strs, vm.heap.bigints, key)
+}
+
+/// The first live entry index of map `mi` at or after `from`, or the entry count when there is none.
+priv fn bi_col_next_alive(vm: Vm, mi: u64, from: u64) -> u64 {
+    let n: u64 = vm.heap.maps[mi].entries.len()
+    let k: u64 = from
+    while k < n {
+        if vm.heap.maps[mi].entries[k].alive { return k }
+        k += 1u64
+    }
+    n
+}
+
+/// The O(1) cursor step of a dense forEach: `true` when entry `i` is still the live entry that
+/// holds `key`, so the walk resumes at `i + 1` without scanning the entry list for it.
+priv fn bi_col_cursor_at(vm: Vm, mi: u64, i: u64, n: u64, key: Slot) -> bool {
+    if i >= n { return false }
+    if !vm.heap.maps[mi].entries[i].alive { return false }
+    let ek: Slot = vm.heap.maps[mi].entries[i].key
+    ek.raw == key.raw
+}
+
+/// SameValueZero for map keys: raw bit equality plus the NaN case raw equality misses.
+priv fn bi_col_same_key(a: Slot, b: Slot) -> bool {
+    if a.raw == b.raw { return true }
+    if val_is_num(a) && val_is_num(b) {
+        let x: f64 = val_as_num(a)
+        let y: f64 = val_as_num(b)
+        return x == y || (x != x && y != y)
+    }
+    false
+}
+
+/// The index just past `key` in the entry list of map `mi`, or `fallback` when no live entry holds
+/// it: exactly `iter_find_entry`'s rule, so a dense forEach resumes where the iterator protocol
+/// would after a callback deleted, re-inserted or compacted entries.
+priv fn bi_col_find_after(vm: Vm, mi: u64, key: Slot, fallback: u64) -> u64 {
+    let n: u64 = vm.heap.maps[mi].entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if vm.heap.maps[mi].entries[i].alive && bi_col_same_key(vm.heap.maps[mi].entries[i].key, key) {
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    if fallback < n { return fallback }
+    n
+}
+
+/// Whether `h`'s bucket chain holds an entry for `key` whose liveness is `want`. A tombstone stays
+/// chained until a rehash drops it, so this finds both twins of a delete-then-re-insert.
+priv fn bi_col_chain_twin(vm: Vm, mi: u64, h: u64, key: Slot, want: bool) -> bool {
+    let nb: u64 = vm.heap.maps[mi].buckets.len()
+    if nb == 0u64 { return false }
+    let at: i32 = vm.heap.maps[mi].buckets[h & (nb - 1u64)]
+    while at >= 0i32 {
+        let ci: u64 = at.to_u64()
+        if ci >= vm.heap.maps[mi].entries.len() || ci >= vm.heap.maps[mi].next_link.len() { return false }
+        if vm.heap.maps[mi].entries[ci].alive == want && vm.heap.maps[mi].entries[ci].key_hash == h {
+            let ek: Slot = vm.heap.maps[mi].entries[ci].key
+            if omap_key_eq_bigints(vm.strs, vm.heap.bigints, ek, key) { return true }
+        }
+        at = vm.heap.maps[mi].next_link[ci]
+    }
+    false
+}
+
+/// After a set/add of `key` whose hash is `h`: a tombstone list is worth rewriting only when this
+/// insert left a dead twin of the same key behind, so the key a live cursor remembers still names
+/// the one entry a program can see. With no tombstone at all this costs one compare.
+priv fn bi_col_omap_tidy_hash(mut vm: Vm, mi: u64, key: Slot, h: u64) {
+    if mi >= vm.heap.maps.len() { return }
+    if vm.heap.maps[mi].entries.len() <= vm.heap.maps[mi].live_count { return }
+    if bi_col_chain_twin(vm, mi, h, key, false) { omap_compact(mut vm.heap.maps[mi]) }
+}
+
+/// The entry index of `key` (whose hash is `h`) in the omap `mi`, or `-1`: the bucket-chain probe
+/// of `omap_find_slot` inlined, with the key compare picked once per call by the key's kind, so a
+/// numeric chain costs one integer compare per entry and a string chain one id compare before any
+/// content compare. Tombstones are stepped over exactly as the shared helper steps over them.
+@inline
+priv fn bi_col_omap_find_fast(vm: Vm, mi: u64, h: u64, key: Slot) -> i64 {
+    let b_len: u64 = vm.heap.maps[mi].buckets.len()
+    if b_len == 0u64 { return -1i64 }
+    let mask: u64 = b_len - 1u64
+    let at: i32 = vm.heap.maps[mi].buckets[h & mask]
+    if val_is_num(key) {
+        // `-0` is already `+0` (bi_col_canon), so identical bits are the whole story but NaN's.
+        let nan_key: bool = std.f64.is_nan(val_as_num(key))
+        while at >= 0i32 {
+            let idx: u64 = at.to_u64()
+            let e: MapEntry = vm.heap.maps[mi].entries[idx]
+            if e.alive && e.key_hash == h {
+                let ek: Slot = e.key
+                let hit: bool = if nan_key {
+                    val_is_num(ek) && std.f64.is_nan(val_as_num(ek))
+                } else {
+                    ek.raw == key.raw
+                }
+                if hit { return at.to_i64() }
+            }
+            at = vm.heap.maps[mi].next_link[idx]
+        }
+        return -1i64
+    }
+    if val_is_str(key) {
+        let kid: u32 = val_as_id(key)
+        while at >= 0i32 {
+            let idx: u64 = at.to_u64()
+            let e: MapEntry = vm.heap.maps[mi].entries[idx]
+            if e.alive && e.key_hash == h {
+                let ek: Slot = e.key
+                if val_is_str(ek) {
+                    let eid: u32 = val_as_id(ek)
+                    if eid == kid || str_eq(vm.strs, eid, kid) { return at.to_i64() }
+                }
+            }
+            at = vm.heap.maps[mi].next_link[idx]
+        }
+        return -1i64
+    }
+    while at >= 0i32 {
+        let idx: u64 = at.to_u64()
+        let e: MapEntry = vm.heap.maps[mi].entries[idx]
+        if e.alive && e.key_hash == h && omap_key_eq_bigints(vm.strs, vm.heap.bigints, e.key, key) {
+            return at.to_i64()
+        }
+        at = vm.heap.maps[mi].next_link[idx]
+    }
+    -1i64
+}
+
+/// Inserts `key` with the already-computed hash `h`, or overwrites the live entry `h` probes to.
+/// The append mirrors `omap_set_bigints` exactly, minus a second hash of `key`.
+priv fn bi_col_omap_put_hash(mut vm: Vm, mi: u64, key: Slot, val: Slot, h: u64) {
+    let found: i64 = bi_col_omap_find_fast(vm, mi, h, key)
+    if found >= 0i64 {
+        vm.heap.maps[mi].entries[found.to_u64()].val = val
+        return
+    }
+    omap_grow_if_needed(mut vm.heap.maps[mi])
+    let idx: u64 = vm.heap.maps[mi].entries.len()
+    vm.heap.maps[mi].entries.push(MapEntry { key: key, val: val, key_hash: h, alive: true })
+    vm.heap.maps[mi].next_link.push(-1i32)
+    omap_link(mut vm.heap.maps[mi], idx, h)
+    vm.heap.maps[mi].live_count += 1u64
+}
+
+/// Sets `key` to `val` in the omap `mp` with one hash and one probe, then tidies tombstones.
+priv fn bi_col_omap_set_fast(mut vm: Vm, mp: u32, key: Slot, val: Slot) {
+    let mi: u64 = mp.to_u64()
+    if mi >= vm.heap.maps.len() { return }
+    let h: u64 = bi_col_key_hash(vm, key)
+    bi_col_omap_put_hash(mut vm, mi, key, val, h)
+    // Tidy is only worth a call when an insert left a tombstone behind: with none, this compare is
+    // the whole cost. `bi_col_omap_tidy_hash` checks the same thing again once entered.
+    if vm.heap.maps[mi].entries.len() != vm.heap.maps[mi].live_count {
+        bi_col_omap_tidy_hash(mut vm, mi, key, h)
+    }
+}
+
+/// The value stored for `key` in the omap `mp`, or `.None`, with one hash and one probe.
+priv fn bi_col_omap_get_fast(vm: Vm, mp: u32, key: Slot) -> Option<Slot> {
+    let mi: u64 = mp.to_u64()
+    if mi >= vm.heap.maps.len() { return .None }
+    let h: u64 = bi_col_key_hash(vm, key)
+    let found: i64 = bi_col_omap_find_fast(vm, mi, h, key)
+    if found >= 0i64 { return .Some(vm.heap.maps[mi].entries[found.to_u64()].val) }
+    .None
+}
+
+/// Whether `key` is live in the omap `mp`, with one hash and one probe.
+priv fn bi_col_omap_has_fast(vm: Vm, mp: u32, key: Slot) -> bool {
+    let mi: u64 = mp.to_u64()
+    if mi >= vm.heap.maps.len() { return false }
+    let h: u64 = bi_col_key_hash(vm, key)
+    bi_col_omap_find_fast(vm, mi, h, key) >= 0i64
+}
+
+/// Deletes `key` from the omap `mp` with ONE hash and ONE probe (the old pair hashed twice), then
+/// compacts only when a live twin of the key survives in `h`'s chain, or the tombstone slack is spent.
+priv fn bi_col_omap_delete_fast(mut vm: Vm, mp: u32, key: Slot) -> bool {
+    let mi: u64 = mp.to_u64()
+    if mi >= vm.heap.maps.len() { return false }
+    let h: u64 = bi_col_key_hash(vm, key)
+    let slot: i64 = bi_col_omap_find_fast(vm, mi, h, key)
+    if slot < 0i64 { return false }
+    let idx: u64 = slot.to_u64()
+    vm.heap.maps[mi].entries[idx].alive = false
+    vm.heap.maps[mi].live_count -= 1u64
+    if bi_col_chain_twin(vm, mi, h, key, true) {
+        omap_compact(mut vm.heap.maps[mi])
+    } else {
+        omap_maybe_compact(mut vm.heap.maps[mi])
+    }
+    true
 }
 
 /// Add `item` to the Set in `sp`'s `omap` payload.
 priv fn bi_col_set_add(mut vm: Vm, sp: u32, item: Slot) {
-    omap_heap_set(mut vm.heap, sp, vm.strs, bi_col_canon(item), SLOT_UNDEF)
-    bi_col_omap_tidy(mut vm, sp)
+    bi_col_omap_set_fast(mut vm, sp, bi_col_canon(item), SLOT_UNDEF)
 }
 
 /// Remove `item` from the Set in `sp`'s `omap` payload.
 priv fn bi_col_set_del(mut vm: Vm, sp: u32, item: Slot) -> bool {
-    let key: Slot = bi_col_canon(item)
-    let gone: bool = omap_heap_delete(mut vm.heap, sp, vm.strs, key)
-    if gone && omap_heap_has(vm.heap, sp, vm.strs, key) { bi_col_omap_tidy(mut vm, sp) }
-    return gone
+    bi_col_omap_delete_fast(mut vm, sp, bi_col_canon(item))
 }
 
 // ---------------------------------------------------------------------------
@@ -616,40 +843,50 @@ priv fn bi_col_map_size(mut vm: Vm, this_val: Slot) -> Slot {
     val_num(omap_heap_size(vm.heap, mp).to_f64())
 }
 
-/// One `Map.prototype` method that reads its receiver directly.
+/// One `Map.prototype` method that reads its receiver directly. `set`, `get`, `has` and `delete`
+/// answer first: they are the methods a program calls in a loop.
 priv fn bi_col_map_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot>) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
-    let p: Option<u32> = bi_col_map_payload(this_val, vm)
-    if p is .None {
+    if !val_is_obj(this_val) {
         bi_col_bad_receiver(mut vm, bi_col_map_op_name(op))
         return SLOT_UNDEF
     }
-    let mp: u32 = if p is .Some(v) { v } else { 0u32 }
+    let oid: u64 = val_as_id(this_val).to_u64()
+    if oid >= vm.heap.objs.len() || !vm.heap.objs[oid].alive || vm.heap.objs[oid].kind != KIND_MAP {
+        bi_col_bad_receiver(mut vm, bi_col_map_op_name(op))
+        return SLOT_UNDEF
+    }
+    let mp: u32 = vm.heap.objs[oid].payload
+    if op == BI_MP_SET {
+        // The hot insert reads its two slots directly; `bi_col_arg` is only an argument-past-the-end
+        // check, so the same `undefined` is spelled out here without a call.
+        let key: Slot = if args.len() >= 1u64 { bi_col_canon(args[0]) } else { SLOT_UNDEF }
+        let val: Slot = if args.len() >= 2u64 { args[1] } else { SLOT_UNDEF }
+        bi_col_omap_set_fast(mut vm, mp, key, val)
+        return this_val
+    }
     if op == BI_MP_GET {
-        let found: Option<Slot> = omap_heap_get(vm.heap, mp, vm.strs, bi_col_canon(bi_col_arg(args, 0u64)))
-        return found ?? SLOT_UNDEF
+        let key: Slot = bi_col_canon(bi_col_arg(args, 0u64))
+        let found: Option<Slot> = bi_col_omap_get_fast(vm, mp, key)
+        if found is .Some(v) { return v }
+        return SLOT_UNDEF
     }
     if op == BI_MP_HAS {
-        return val_bool(omap_heap_has(vm.heap, mp, vm.strs, bi_col_canon(bi_col_arg(args, 0u64))))
+        return val_bool(bi_col_omap_has_fast(vm, mp, bi_col_canon(bi_col_arg(args, 0u64))))
     }
-    if op == BI_MP_SET {
-        let key: Slot = bi_col_canon(bi_col_arg(args, 0u64))
-        let val: Slot = bi_col_arg(args, 1u64)
-        omap_heap_set(mut vm.heap, mp, vm.strs, key, val)
-        bi_col_omap_tidy(mut vm, mp)
-        return this_val
+    if op == BI_MP_DELETE {
+        return val_bool(bi_col_omap_delete_fast(mut vm, mp, bi_col_canon(bi_col_arg(args, 0u64))))
     }
     if op == BI_MP_GET_OR_INSERT {
         let key: Slot = bi_col_canon(bi_col_arg(args, 0u64))
-        let found: Option<Slot> = omap_heap_get(vm.heap, mp, vm.strs, key)
+        let found: Option<Slot> = bi_col_omap_get_fast(vm, mp, key)
         if found is .Some(v) { return v }
         let val: Slot = bi_col_arg(args, 1u64)
-        omap_heap_set(mut vm.heap, mp, vm.strs, key, val)
-        bi_col_omap_tidy(mut vm, mp)
+        bi_col_omap_set_fast(mut vm, mp, key, val)
         return val
     }
     if op == BI_MP_GET_OR_INSERT_COMPUTED {
         let key: Slot = bi_col_canon(bi_col_arg(args, 0u64))
-        let found: Option<Slot> = omap_heap_get(vm.heap, mp, vm.strs, key)
+        let found: Option<Slot> = bi_col_omap_get_fast(vm, mp, key)
         if found is .Some(v) { return v }
         let cb: Slot = bi_col_arg(args, 1u64)
         if !bi_col_check_cb(mut vm, cb, "Map.getOrInsertComputed") { return SLOT_UNDEF }
@@ -658,15 +895,8 @@ priv fn bi_col_map_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot>) -
         let r: Option<Slot> = vm_call(mut vm, cb, SLOT_UNDEF, call_args)
         if r is .None { return SLOT_UNDEF }
         let v: Slot = if r is .Some(x) { x } else { SLOT_UNDEF }
-        omap_heap_set(mut vm.heap, mp, vm.strs, key, v)
-        bi_col_omap_tidy(mut vm, mp)
+        bi_col_omap_set_fast(mut vm, mp, key, v)
         return v
-    }
-    if op == BI_MP_DELETE {
-        let key: Slot = bi_col_canon(bi_col_arg(args, 0u64))
-        let gone: bool = omap_heap_delete(mut vm.heap, mp, vm.strs, key)
-        if gone && omap_heap_has(vm.heap, mp, vm.strs, key) { bi_col_omap_tidy(mut vm, mp) }
-        return val_bool(gone)
     }
     if op == BI_MP_CLEAR {
         omap_heap_clear(mut vm.heap, mp)
@@ -684,30 +914,73 @@ priv fn bi_col_map_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot>) -
     bi_col_map_for_each(mut vm, mp, this_val, args)
 }
 
-/// `Map.prototype.forEach(callback, thisArg)`, visiting live keys.
+/// `Map.prototype.forEach(callback, thisArg)`, visiting live keys with a dense walk: one array
+/// read per visit instead of an iterator object and a hash probe, and a cursor that resumes exactly
+/// where `iter_find_entry` would after a callback deleted, re-inserted or compacted entries.
 priv fn bi_col_map_for_each(mut vm: Vm, mp: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     let cb: Slot = bi_col_arg(args, 0u64)
     if !bi_col_check_cb(mut vm, cb, "Map.forEach") { return SLOT_UNDEF }
     let this_arg: Slot = bi_col_arg(args, 1u64)
-    let it: Slot = bi_col_make_iter(mut vm, this_val, ITER_MAP, 1u8)
+    let mi: u64 = mp.to_u64()
+    if mi >= vm.heap.maps.len() { return SLOT_UNDEF }
+    // A pin exists only for an object: `undefined`, a number or a string thisArg never enters the
+    // helper, so the common call takes no pin work at all.
+    let pin_this: bool = val_is_obj(this_val)
+    let pin_cb: bool = val_is_obj(cb)
+    let pin_arg: bool = val_is_obj(this_arg)
+    let keep_this: u8 = if pin_this { bi_col_hold(mut vm, this_val) } else { 0u8 }
+    let keep_cb: u8 = if pin_cb { bi_col_hold(mut vm, cb) } else { 0u8 }
+    let keep_arg: u8 = if pin_arg { bi_col_hold(mut vm, this_arg) } else { 0u8 }
+    let call_args: Vec<Slot> = [SLOT_UNDEF, SLOT_UNDEF, this_val]
+    let j: u64 = 0u64
+    let first: bool = true
+    let last_key: Slot = SLOT_UNDEF
+    let fallback: u64 = 0u64
+    let step: u64 = 0u64
     let done: bool = false
     while !done {
-        let key_opt: Option<Slot> = bi_col_step(mut vm, it)
-        if key_opt is .None {
+        let n: u64 = vm.heap.maps[mi].entries.len()
+        let start: u64 = if first {
+            0u64
+        } else if j > 0u64 && bi_col_cursor_at(vm, mi, j - 1u64, n, last_key) {
+            j
+        } else {
+            bi_col_find_after(vm, mi, last_key, fallback)
+        }
+        let k: u64 = bi_col_next_alive(vm, mi, start)
+        if k >= n {
             done = true
         } else {
-            let key: Slot = if key_opt is .Some(v) { v } else { SLOT_UNDEF }
-            let found: Option<Slot> = omap_heap_get(vm.heap, mp, vm.strs, key)
-            let val: Slot = found ?? SLOT_UNDEF
-            let call_args: Vec<Slot> = []
-            call_args.push(val)
-            call_args.push(key)
-            call_args.push(this_val)
+            let ek: Slot = vm.heap.maps[mi].entries[k].key
+            let ev: Slot = vm.heap.maps[mi].entries[k].val
+            j = k + 1u64
+            first = false
+            last_key = ek
+            fallback = k
+            call_args[0] = ev
+            call_args[1] = ek
+            call_args[2] = this_val
             let r: Option<Slot> = vm_call(mut vm, cb, this_arg, call_args)
-            if r is .None { return SLOT_UNDEF }
-            if !vm_check_limits(mut vm, 8u64) { return SLOT_UNDEF }
+            if r is .None {
+                if pin_arg { bi_col_drop(mut vm, this_arg, keep_arg) }
+                if pin_cb { bi_col_drop(mut vm, cb, keep_cb) }
+                if pin_this { bi_col_drop(mut vm, this_val, keep_this) }
+                return SLOT_UNDEF
+            }
+            if (step & 63u64) == 0u64 {
+                if !vm_check_limits(mut vm, 512u64) {
+                    if pin_arg { bi_col_drop(mut vm, this_arg, keep_arg) }
+                    if pin_cb { bi_col_drop(mut vm, cb, keep_cb) }
+                    if pin_this { bi_col_drop(mut vm, this_val, keep_this) }
+                    return SLOT_UNDEF
+                }
+            }
+            step += 1u64
         }
     }
+    if pin_arg { bi_col_drop(mut vm, this_arg, keep_arg) }
+    if pin_cb { bi_col_drop(mut vm, cb, keep_cb) }
+    if pin_this { bi_col_drop(mut vm, this_val, keep_this) }
     SLOT_UNDEF
 }
 
@@ -726,6 +999,9 @@ priv fn bi_col_map_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { PsHostA
     if got is .None { return SLOT_UNDEF }
     let it: Slot = if got is .Some(v) { v } else { SLOT_UNDEF }
     let index: u64 = 0u64
+    // One 2-slot argument vector for the whole walk: the callback pair (item, index) only changes
+    // in place, so the loop never allocates one per item.
+    let call_args: Vec<Slot> = [SLOT_UNDEF, SLOT_UNDEF]
     let done: bool = false
     while !done {
         let step: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
@@ -737,9 +1013,8 @@ priv fn bi_col_map_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { PsHostA
         if finished {
             done = true
         } else {
-            let call_args: Vec<Slot> = []
-            call_args.push(item)
-            call_args.push(val_num(index.to_f64()))
+            call_args[0] = item
+            call_args[1] = val_num(index.to_f64())
             let r: Option<Slot> = vm_call(mut vm, cb, SLOT_UNDEF, call_args)
             if r is .None {
                 iter_close(mut vm, it)
@@ -760,7 +1035,7 @@ priv fn bi_col_map_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { PsHostA
 
 /// Appends `item` to the array for `key` in the group Map `mp`, creating it when absent.
 priv fn bi_col_group_add(mut vm: Vm, mp: u32, key: Slot, item: Slot) {
-    let found: Option<Slot> = omap_heap_get(vm.heap, mp, vm.strs, key)
+    let found: Option<Slot> = bi_col_omap_get_fast(vm, mp, key)
     if found is .Some(slot) {
         let aid: u32 = val_as_id(slot)
         let ap: u64 = vm.heap.objs[aid.to_u64()].payload.to_u64()
@@ -770,8 +1045,7 @@ priv fn bi_col_group_add(mut vm: Vm, mp: u32, key: Slot, item: Slot) {
     let arr: u32 = heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
     let ap: u64 = vm.heap.objs[arr.to_u64()].payload.to_u64()
     vm.heap.arrays[ap].push(item)
-    omap_heap_set(mut vm.heap, mp, vm.strs, key, val_obj(arr))
-    bi_col_omap_tidy(mut vm, mp)
+    bi_col_omap_set_fast(mut vm, mp, key, val_obj(arr))
 }
 
 // ---------------------------------------------------------------------------
@@ -828,23 +1102,30 @@ priv fn bi_col_set_size(mut vm: Vm, this_val: Slot) -> Slot {
     val_num(omap_heap_size(vm.heap, sp).to_f64())
 }
 
-/// One `Set.prototype` method that reads its receiver directly.
+/// One `Set.prototype` method that reads its receiver directly. `add`, `has` and `delete` answer
+/// first: they are the methods a program calls in a loop.
 priv fn bi_col_set_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot>) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
-    let p: Option<u32> = bi_col_set_payload(this_val, vm)
-    if p is .None {
+    if !val_is_obj(this_val) {
         bi_col_bad_receiver(mut vm, bi_col_set_op_name(op))
         return SLOT_UNDEF
     }
-    let sp: u32 = if p is .Some(v) { v } else { 0u32 }
-    if op == BI_SP_HAS {
-        return val_bool(omap_heap_has(vm.heap, sp, vm.strs, bi_col_canon(bi_col_arg(args, 0u64))))
+    let oid: u64 = val_as_id(this_val).to_u64()
+    if oid >= vm.heap.objs.len() || !vm.heap.objs[oid].alive || vm.heap.objs[oid].kind != KIND_SET {
+        bi_col_bad_receiver(mut vm, bi_col_set_op_name(op))
+        return SLOT_UNDEF
     }
+    let sp: u32 = vm.heap.objs[oid].payload
     if op == BI_SP_ADD {
-        bi_col_set_add(mut vm, sp, bi_col_arg(args, 0u64))
+        // The hot insert reads its slot directly; a missing one is `undefined`, as `bi_col_arg` says.
+        let item: Slot = if args.len() >= 1u64 { bi_col_canon(args[0]) } else { SLOT_UNDEF }
+        bi_col_omap_set_fast(mut vm, sp, item, SLOT_UNDEF)
         return this_val
     }
+    if op == BI_SP_HAS {
+        return val_bool(bi_col_omap_has_fast(vm, sp, bi_col_canon(bi_col_arg(args, 0u64))))
+    }
     if op == BI_SP_DELETE {
-        return val_bool(bi_col_set_del(mut vm, sp, bi_col_arg(args, 0u64)))
+        return val_bool(bi_col_omap_delete_fast(mut vm, sp, bi_col_canon(bi_col_arg(args, 0u64))))
     }
     if op == BI_SP_CLEAR {
         omap_heap_clear(mut vm.heap, sp)
@@ -857,46 +1138,93 @@ priv fn bi_col_set_proto(mut vm: Vm, op: u64, this_val: Slot, args: Vec<Slot>) -
         return bi_col_make_iter(mut vm, this_val, ITER_SET, 2u8)
     }
     if op == BI_SP_FOR_EACH {
-        return bi_col_set_for_each(mut vm, this_val, args)
+        return bi_col_set_for_each(mut vm, sp, this_val, args)
     }
     bi_col_set_method(mut vm, op, this_val, sp, args)
 }
 
-/// `Set.prototype.forEach(callback, thisArg)`, visiting live values.
-priv fn bi_col_set_for_each(mut vm: Vm, this_val: Slot, args: Vec<Slot>) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+/// `Set.prototype.forEach(callback, thisArg)`, visiting live values with the dense walk
+/// `bi_col_map_for_each` uses: one array read per visit and the same cursor rule.
+priv fn bi_col_set_for_each(mut vm: Vm, sp: u32, this_val: Slot, args: Vec<Slot>) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     let cb: Slot = bi_col_arg(args, 0u64)
     if !bi_col_check_cb(mut vm, cb, "Set.forEach") { return SLOT_UNDEF }
     let this_arg: Slot = bi_col_arg(args, 1u64)
-    let it: Slot = bi_col_make_iter(mut vm, this_val, ITER_SET, 0u8)
+    let mi: u64 = sp.to_u64()
+    if mi >= vm.heap.maps.len() { return SLOT_UNDEF }
+    // A pin exists only for an object: `undefined`, a number or a string thisArg never enters the
+    // helper, so the common call takes no pin work at all.
+    let pin_this: bool = val_is_obj(this_val)
+    let pin_cb: bool = val_is_obj(cb)
+    let pin_arg: bool = val_is_obj(this_arg)
+    let keep_this: u8 = if pin_this { bi_col_hold(mut vm, this_val) } else { 0u8 }
+    let keep_cb: u8 = if pin_cb { bi_col_hold(mut vm, cb) } else { 0u8 }
+    let keep_arg: u8 = if pin_arg { bi_col_hold(mut vm, this_arg) } else { 0u8 }
+    let call_args: Vec<Slot> = [SLOT_UNDEF, SLOT_UNDEF, this_val]
+    let j: u64 = 0u64
+    let first: bool = true
+    let last_key: Slot = SLOT_UNDEF
+    let fallback: u64 = 0u64
+    let step: u64 = 0u64
     let done: bool = false
     while !done {
-        let value: Option<Slot> = bi_col_step(mut vm, it)
-        if value is .None {
+        let n: u64 = vm.heap.maps[mi].entries.len()
+        let start: u64 = if first {
+            0u64
+        } else if j > 0u64 && bi_col_cursor_at(vm, mi, j - 1u64, n, last_key) {
+            j
+        } else {
+            bi_col_find_after(vm, mi, last_key, fallback)
+        }
+        let k: u64 = bi_col_next_alive(vm, mi, start)
+        if k >= n {
             done = true
         } else {
-            let item: Slot = if value is .Some(v) { v } else { SLOT_UNDEF }
-            let call_args: Vec<Slot> = []
-            call_args.push(item)
-            call_args.push(item)
-            call_args.push(this_val)
+            let ek: Slot = vm.heap.maps[mi].entries[k].key
+            j = k + 1u64
+            first = false
+            last_key = ek
+            fallback = k
+            call_args[0] = ek
+            call_args[1] = ek
+            call_args[2] = this_val
             let r: Option<Slot> = vm_call(mut vm, cb, this_arg, call_args)
-            if r is .None { return SLOT_UNDEF }
-            if !vm_check_limits(mut vm, 8u64) { return SLOT_UNDEF }
+            if r is .None {
+                if pin_arg { bi_col_drop(mut vm, this_arg, keep_arg) }
+                if pin_cb { bi_col_drop(mut vm, cb, keep_cb) }
+                if pin_this { bi_col_drop(mut vm, this_val, keep_this) }
+                return SLOT_UNDEF
+            }
+            if (step & 63u64) == 0u64 {
+                if !vm_check_limits(mut vm, 512u64) {
+                    if pin_arg { bi_col_drop(mut vm, this_arg, keep_arg) }
+                    if pin_cb { bi_col_drop(mut vm, cb, keep_cb) }
+                    if pin_this { bi_col_drop(mut vm, this_val, keep_this) }
+                    return SLOT_UNDEF
+                }
+            }
+            step += 1u64
         }
     }
+    if pin_arg { bi_col_drop(mut vm, this_arg, keep_arg) }
+    if pin_cb { bi_col_drop(mut vm, cb, keep_cb) }
+    if pin_this { bi_col_drop(mut vm, this_val, keep_this) }
     SLOT_UNDEF
 }
 
-/// A copy of the Set in `sp`'s `omap` payload.
+/// A copy of the Set in `sp`'s `omap` payload, with room for every live key reserved up front.
 priv fn bi_col_set_copy(mut vm: Vm, sp: u32) -> u32 {
     let nid: u32 = heap_alloc_set(mut vm.heap, vm.protos.set_proto.to_i32())
     let np: u32 = vm.heap.objs[nid.to_u64()].payload
-    let n: u64 = vm.heap.maps[sp.to_u64()].entries.len()
+    let si: u64 = sp.to_u64()
+    let n: u64 = vm.heap.maps[si].entries.len()
+    let live: u64 = vm.heap.maps[si].live_count
+    vm.heap.maps[np.to_u64()].entries.reserve(live)
+    vm.heap.maps[np.to_u64()].next_link.reserve(live)
     let i: u64 = 0u64
     while i < n {
-        if vm.heap.maps[sp.to_u64()].entries[i].alive {
-            let k: Slot = vm.heap.maps[sp.to_u64()].entries[i].key
-            omap_heap_set(mut vm.heap, np, vm.strs, k, SLOT_UNDEF)
+        if vm.heap.maps[si].entries[i].alive {
+            let k: Slot = vm.heap.maps[si].entries[i].key
+            bi_col_omap_set_fast(mut vm, np, k, SLOT_UNDEF)
         }
         i += 1u64
     }
@@ -951,6 +1279,9 @@ priv fn bi_col_set_method(mut vm: Vm, op: u64, this_val: Slot, sp: u32, args: Ve
     if asks {
         let src: Slot = if op == BI_SP_DIFFERENCE { val_obj(res) } else { this_val }
         let it: Slot = bi_col_make_iter(mut vm, src, ITER_SET, 0u8)
+        // One 1-slot argument vector for the whole walk: 'has' is called once per item.
+        let call_args: Vec<Slot> = []
+        call_args.push(SLOT_UNDEF)
         let done: bool = false
         while !done {
             let item_opt: Option<Slot> = bi_col_step(mut vm, it)
@@ -958,8 +1289,7 @@ priv fn bi_col_set_method(mut vm: Vm, op: u64, this_val: Slot, sp: u32, args: Ve
                 done = true
             } else {
                 let item: Slot = if item_opt is .Some(v) { v } else { SLOT_UNDEF }
-                let call_args: Vec<Slot> = []
-                call_args.push(item)
+                call_args[0] = item
                 let found_opt: Option<Slot> = vm_call(mut vm, has_fn, other, call_args)
                 if found_opt is .None { return SLOT_UNDEF }
                 let found_slot: Slot = if found_opt is .Some(v) { v } else { SLOT_UNDEF }

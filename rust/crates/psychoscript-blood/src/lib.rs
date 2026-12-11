@@ -33,12 +33,17 @@ pub use serde_json::{self, Map, Value as Json};
 
 use std::cell::RefCell;
 use std::future::Future;
+use std::io;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::ser::{SerializeMap, SerializeSeq};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// The ABI version the linked `libpsychoscript_blood` implements.
 pub fn abi_version() -> u32 {
@@ -155,18 +160,25 @@ impl Diagnostic {
             Some(fields) => fields,
             None => return Diagnostic::new("ExecutionFailure", value.to_string()),
         };
-        let kind = fields
-            .get("kind")
-            .and_then(Json::as_str)
-            .unwrap_or("ExecutionFailure")
-            .to_owned();
-        let message = fields
-            .get("message")
-            .and_then(Json::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let line = fields.get("line").and_then(Json::as_u64).unwrap_or(0);
-        let col = fields.get("col").and_then(Json::as_u64).unwrap_or(0);
+        Self::located(
+            fields
+                .get("kind")
+                .and_then(Json::as_str)
+                .unwrap_or("ExecutionFailure")
+                .to_owned(),
+            fields
+                .get("message")
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            fields.get("line").and_then(Json::as_u64).unwrap_or(0),
+            fields.get("col").and_then(Json::as_u64).unwrap_or(0),
+        )
+    }
+
+    /// A diagnostic a kind, a message and the 1-based line and column it happened at name; a line or
+    /// a column below 1 leaves it unlocated.
+    fn located(kind: String, message: String, line: u64, col: u64) -> Self {
         let location = if line >= 1 && col >= 1 {
             Some((line as u32, col as u32))
         } else {
@@ -419,6 +431,226 @@ impl HostValue {
     }
 }
 
+/// Reads a host value straight from its JSON, with no intermediate `serde_json::Value` tree: an
+/// argument array Blood passes is one visit per byte it holds, and every string is built once.
+impl<'de> Deserialize<'de> for HostValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct HostValueVisitor;
+
+        impl<'de> Visitor<'de> for HostValueVisitor {
+            type Value = HostValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a PsychoScript value")
+            }
+
+            fn visit_unit<E>(self) -> Result<HostValue, E> {
+                Ok(HostValue::Null)
+            }
+
+            fn visit_none<E>(self) -> Result<HostValue, E> {
+                Ok(HostValue::Null)
+            }
+
+            fn visit_some<D>(self, deserializer: D) -> Result<HostValue, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                HostValue::deserialize(deserializer)
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<HostValue, E> {
+                Ok(HostValue::Bool(value))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<HostValue, E> {
+                Ok(HostValue::Number(value as f64))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<HostValue, E> {
+                Ok(HostValue::Number(value as f64))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<HostValue, E> {
+                Ok(HostValue::Number(value))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<HostValue, E> {
+                Ok(HostValue::String(value.to_owned()))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<HostValue, E> {
+                Ok(HostValue::String(value))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<HostValue, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(64));
+                while let Some(item) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(HostValue::Array(items))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<HostValue, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut fields = Vec::with_capacity(map.size_hint().unwrap_or(0).min(64));
+                while let Some((key, value)) = map.next_entry::<String, HostValue>()? {
+                    fields.push((key, value));
+                }
+                Ok(typed_or_object(fields))
+            }
+        }
+
+        deserializer.deserialize_any(HostValueVisitor)
+    }
+}
+
+/// Writes a host value as the JSON its `to_json` names, without building a `serde_json::Value` tree
+/// first, so one answer crosses straight into the buffer Blood owns.
+impl Serialize for HostValue {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            HostValue::Null => serializer.serialize_unit(),
+            HostValue::Bool(value) => serializer.serialize_bool(*value),
+            HostValue::Number(number) => JsonNumber(*number).serialize(serializer),
+            HostValue::String(text) => serializer.serialize_str(text),
+            HostValue::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(item)?;
+                }
+                seq.end()
+            }
+            HostValue::Object(fields) => {
+                let mut map = serializer.serialize_map(Some(fields.len()))?;
+                for (key, value) in fields {
+                    map.serialize_entry(key, value)?;
+                }
+                map.end()
+            }
+            HostValue::TypedBytes { elem_kind, bytes } => {
+                if *elem_kind == ffi::ELEM_ARRAY_BUFFER || *elem_kind == ffi::ELEM_DATA_VIEW {
+                    let mut seq = serializer.serialize_seq(Some(bytes.len()))?;
+                    for byte in bytes {
+                        seq.serialize_element(byte)?;
+                    }
+                    return seq.end();
+                }
+                let width = elem_width(*elem_kind).max(1);
+                let count = bytes.len() / width;
+                let mut map = serializer.serialize_map(Some(count))?;
+                for index in 0..count {
+                    let chunk = &bytes[index * width..(index + 1) * width];
+                    map.serialize_entry(
+                        &IndexKey(index),
+                        &JsonNumber(read_elem(*elem_kind, chunk)),
+                    )?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
+/// A number as the JSON writes it: a non-finite one is `null`, as the program's own
+/// `JSON.stringify` writes it.
+struct JsonNumber(f64);
+
+impl Serialize for JsonNumber {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if self.0.is_finite() {
+            serializer.serialize_f64(self.0)
+        } else {
+            serializer.serialize_unit()
+        }
+    }
+}
+
+/// A typed array's index, as an object key: written without allocating a `String` per element.
+struct IndexKey(usize);
+
+impl std::fmt::Display for IndexKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+impl Serialize for IndexKey {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_str(self)
+    }
+}
+
+/// The value an object's fields name: the typed-array marker when they are exactly that, else the
+/// object itself.
+fn typed_or_object(fields: Vec<(String, HostValue)>) -> HostValue {
+    if fields.len() == 1 {
+        let (key, value) = &fields[0];
+        if (key == "$typed" || key == "typed")
+            && let Some((elem_kind, bytes)) = typed_marker_value(value)
+        {
+            return HostValue::TypedBytes { elem_kind, bytes };
+        }
+    }
+    HostValue::Object(fields)
+}
+
+/// The typed-array marker's elements (`[<kind>, [<values>]]`), from a value rather than a map.
+fn typed_marker_value(value: &HostValue) -> Option<(u32, Vec<u8>)> {
+    let HostValue::Array(pair) = value else {
+        return None;
+    };
+    if pair.len() != 2 {
+        return None;
+    }
+    let kind = elem_kind_of_value(&pair[0])?;
+    let HostValue::Array(values) = &pair[1] else {
+        return None;
+    };
+    let mut bytes = Vec::with_capacity(values.len() * elem_width(kind));
+    for value in values {
+        let HostValue::Number(number) = value else {
+            return None;
+        };
+        push_elem(&mut bytes, kind, *number);
+    }
+    Some((kind, bytes))
+}
+
+/// The element kind a value names, as `elem_kind_of` reads it from JSON.
+fn elem_kind_of_value(value: &HostValue) -> Option<u32> {
+    match value {
+        HostValue::Number(number) => {
+            let number = *number;
+            if !number.is_finite() || number < 0.0 || number.fract() != 0.0 {
+                return None;
+            }
+            u32::try_from(number as u64)
+                .ok()
+                .filter(|kind| *kind <= ffi::ELEM_BIG_U64)
+        }
+        HostValue::String(name) => elem_kind_of_name(name),
+        _ => None,
+    }
+}
+
 impl From<()> for HostValue {
     fn from(_: ()) -> Self {
         HostValue::Null
@@ -636,6 +868,11 @@ pub struct Namespace {
     pub keys: NamespaceKeys,
     /// The call at a path. A synchronous call lends a typed array's bytes, like [`HostFunction::new`].
     pub call: NamespaceCall,
+    /// Whether every synchronous call reads a lent typed array only through [`TypedArray`] and never
+    /// through its arguments. When set, a call skips copying the borrowed bytes into `args[0]`; a
+    /// general callback leaves it false and still sees the typed array as a [`HostValue::TypedBytes`]
+    /// copy.
+    skip_lend_copy: bool,
 }
 
 impl Namespace {
@@ -651,7 +888,15 @@ impl Namespace {
         Self {
             keys: Box::new(keys),
             call: Box::new(call),
+            skip_lend_copy: false,
         }
+    }
+
+    /// Marks the namespace as reading a lent typed array only through [`TypedArray`]: a synchronous
+    /// call then skips copying the bytes into `args[0]`.
+    fn lend_only(mut self) -> Self {
+        self.skip_lend_copy = true;
+        self
     }
 }
 
@@ -662,6 +907,10 @@ impl Namespace {
 /// The output buffer a call starts with; a larger outcome asks for the real size and reads the last
 /// outcome again rather than running anything twice.
 const OUT_BUF_INITIAL: usize = 64 * 1024;
+/// The size a handle's scratch outcome buffer starts at. It is small on purpose: a 64 KiB buffer is
+/// a large-zone allocation on macOS (a fresh `madvise` per run), and most outcomes fit in a page,
+/// so the buffer grows only when an outcome asks for more.
+const OUT_BUF_SCRATCH: usize = 4 * 1024;
 /// How many times a buffer too small is grown before the call gives up.
 const GROW_ATTEMPTS: usize = 4;
 
@@ -675,7 +924,23 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// What a callback's oversized answer is cached as, so Blood's retry with a bigger buffer reads the
 /// answer instead of running the host body a second time: the call it answered, and its JSON bytes.
-type AnswerCache = Mutex<Option<(u64, Vec<u8>)>>;
+struct AnswerCache {
+    /// The call an oversized answer was given for, and the answer's JSON bytes.
+    slot: Mutex<Option<(u64, Vec<u8>)>>,
+    /// Whether `slot` may hold an answer. A callback's calls almost always find the cache empty, and
+    /// this flag lets them skip the mutex entirely on that path.
+    non_empty: AtomicBool,
+}
+
+impl AnswerCache {
+    /// An empty cache.
+    const fn new() -> Self {
+        Self {
+            slot: Mutex::new(None),
+            non_empty: AtomicBool::new(false),
+        }
+    }
+}
 
 struct HostBinding {
     function: HostFunction,
@@ -706,6 +971,9 @@ struct Handle {
     /// The run's `timeout_ms` budget in milliseconds, `0` for none, shared with every binding so an
     /// async host call parks against the same deadline the Blood VM enforces.
     timeout_ms: Arc<AtomicU64>,
+    /// The outcome buffer every eval, compiled run and session call reuses, so a run never allocates
+    /// a fresh 64 KiB buffer. It grows when an outcome asks for more room and keeps that room.
+    scratch: RefCell<Vec<u8>>,
 }
 
 impl Drop for Handle {
@@ -765,6 +1033,7 @@ impl Runtime {
                 host_fns: RefCell::new(Vec::new()),
                 namespaces: RefCell::new(Vec::new()),
                 timeout_ms: Arc::new(AtomicU64::new(0)),
+                scratch: RefCell::new(vec![0u8; OUT_BUF_SCRATCH]),
             }),
         })
     }
@@ -886,7 +1155,7 @@ impl Runtime {
         let length = function.length;
         let binding = Box::new(HostBinding {
             function,
-            cache: Mutex::new(None),
+            cache: AnswerCache::new(),
             timeout_ms: Arc::clone(&self.handle.timeout_ms),
         });
         let user_data = (&*binding as *const HostBinding) as usize as u64;
@@ -923,7 +1192,7 @@ impl Runtime {
         let binding = Box::new(NamespaceBinding {
             name: name.to_owned(),
             namespace,
-            cache: Mutex::new(None),
+            cache: AnswerCache::new(),
         });
         let user_data = (&*binding as *const NamespaceBinding) as usize as u64;
         let keys = ns_keys_trampoline as *const () as usize as u64;
@@ -1057,7 +1326,7 @@ impl Runtime {
             ),
             Err(error) => (
                 1u32,
-                error.kind.clone(),
+                error.kind,
                 serde_json::to_string(&error.message).unwrap_or_default(),
             ),
         };
@@ -1131,53 +1400,86 @@ impl Runtime {
         self.eval_outcome(|out, len| unsafe { ffi::ps_runtime_last_outcome(self.raw(), out, len) })
     }
 
-    /// Calls `op` with a buffer and parses the outcome envelope it wrote, growing once through
-    /// `ps_runtime_last_outcome` when the buffer was too small (never running anything twice).
-    fn eval_outcome<F>(&self, mut op: F) -> Result<Outcome, String>
+    /// Calls `op` with the handle's scratch buffer and parses the outcome envelope it wrote, growing
+    /// once through `ps_runtime_last_outcome` when the buffer was too small (never running anything
+    /// twice). The buffer is reused across calls, so an execute allocates none.
+    fn eval_outcome<F>(&self, op: F) -> Result<Outcome, String>
     where
         F: FnMut(*mut u8, usize) -> i64,
     {
-        let mut buffer = vec![0u8; OUT_BUF_INITIAL];
-        let mut code = op(buffer.as_mut_ptr(), buffer.len());
-        for _ in 0..GROW_ATTEMPTS {
-            if code < 0 {
-                return Err(abi_message(code));
-            }
-            if (code as usize) <= buffer.len() {
-                break;
-            }
-            buffer.resize(code as usize, 0);
-            code = unsafe {
-                ffi::ps_runtime_last_outcome(self.raw(), buffer.as_mut_ptr(), buffer.len())
-            };
-        }
-        if code < 0 {
-            return Err(abi_message(code));
-        }
-        let len = (code as usize).min(buffer.len());
-        parse_envelope(&buffer[..len])
+        eval_outcome_on(&self.handle, op)
     }
 
     /// Runs `op`, growing its output buffer until everything fits.
-    fn read_bytes<F>(&self, mut op: F) -> Result<Vec<u8>, String>
+    fn read_bytes<F>(&self, op: F) -> Result<Vec<u8>, String>
     where
         F: FnMut(*mut u8, usize) -> i64,
     {
-        let mut buffer = vec![0u8; OUT_BUF_INITIAL];
-        for _ in 0..GROW_ATTEMPTS {
-            let code = op(buffer.as_mut_ptr(), buffer.len());
-            if code < 0 {
-                return Err(abi_message(code));
-            }
-            let needed = code as usize;
-            if needed <= buffer.len() {
-                buffer.truncate(needed);
-                return Ok(buffer);
-            }
-            buffer.resize(needed, 0);
-        }
-        Err("the output did not fit in its buffer".to_owned())
+        read_bytes_growing(op)
     }
+}
+
+/// Calls `op` with `handle`'s scratch buffer and parses the outcome envelope it wrote. The buffer
+/// belongs to the handle, so a run reuses the room the run before it asked for.
+fn eval_outcome_on<F>(handle: &Handle, op: F) -> Result<Outcome, String>
+where
+    F: FnMut(*mut u8, usize) -> i64,
+{
+    match handle.scratch.try_borrow_mut() {
+        Ok(mut scratch) => eval_outcome_with(handle.rt, &mut scratch, op),
+        // A host callback re-entered the runtime on this thread and holds the scratch buffer: run
+        // with a buffer of its own rather than panic on the double borrow.
+        Err(_) => eval_outcome_with(handle.rt, &mut Vec::new(), op),
+    }
+}
+
+/// Runs `op`, growing its output buffer until everything fits, and answers the bytes it wrote.
+fn read_bytes_growing<F>(mut op: F) -> Result<Vec<u8>, String>
+where
+    F: FnMut(*mut u8, usize) -> i64,
+{
+    let mut buffer = vec![0u8; OUT_BUF_INITIAL];
+    for _ in 0..GROW_ATTEMPTS {
+        let code = op(buffer.as_mut_ptr(), buffer.len());
+        if code < 0 {
+            return Err(abi_message(code));
+        }
+        let needed = code as usize;
+        if needed <= buffer.len() {
+            buffer.truncate(needed);
+            return Ok(buffer);
+        }
+        buffer.resize(needed, 0);
+    }
+    Err("the output did not fit in its buffer".to_owned())
+}
+
+/// Runs `op` with `buffer`, growing it through `ps_runtime_last_outcome` until the outcome fits, and
+/// parses the envelope it wrote. `buffer` keeps the room a large outcome asked for, so the next
+/// call starts where this one ended.
+fn eval_outcome_with<F>(rt: u64, buffer: &mut Vec<u8>, mut op: F) -> Result<Outcome, String>
+where
+    F: FnMut(*mut u8, usize) -> i64,
+{
+    if buffer.len() < OUT_BUF_SCRATCH {
+        buffer.resize(OUT_BUF_SCRATCH, 0);
+    }
+    let mut code = op(buffer.as_mut_ptr(), buffer.len());
+    for _ in 0..GROW_ATTEMPTS {
+        if code < 0 {
+            return Err(abi_message(code));
+        }
+        if (code as usize) <= buffer.len() {
+            break;
+        }
+        buffer.resize(code as usize, 0);
+        code = unsafe { ffi::ps_runtime_last_outcome(rt, buffer.as_mut_ptr(), buffer.len()) };
+    }
+    if code < 0 {
+        return Err(abi_message(code));
+    }
+    let len = (code as usize).min(buffer.len());
+    parse_envelope(&buffer[..len])
 }
 
 /// A compiled program image, from [`Runtime::compile`]. It belongs to the runtime that compiled it.
@@ -1291,20 +1593,14 @@ impl Session {
     where
         F: FnMut(*mut u8, usize) -> i64,
     {
-        let runtime = Runtime {
-            handle: Rc::clone(&self.handle),
-        };
-        runtime.eval_outcome(op)
+        eval_outcome_on(&self.handle, op)
     }
 
     fn read_bytes<F>(&self, op: F) -> Result<Vec<u8>, String>
     where
         F: FnMut(*mut u8, usize) -> i64,
     {
-        let runtime = Runtime {
-            handle: Rc::clone(&self.handle),
-        };
-        runtime.read_bytes(op)
+        read_bytes_growing(op)
     }
 }
 
@@ -1367,6 +1663,9 @@ pub fn reference_tools_namespace() -> Namespace {
             ))),
         },
     )
+    // `upload` reads a lent typed array in place and never looks at `args[0]`, so a call of this
+    // namespace skips copying the borrowed bytes into the arguments.
+    .lend_only()
 }
 
 /// `tools.upload`'s sum: a lent typed array's bytes in place, else a typed-array copy, else a plain
@@ -1481,7 +1780,7 @@ unsafe extern "C" fn host_invoke_trampoline(
                 ffi::PS_CB_SUSPEND
             }
             Ok(HostAnswer::Value(value)) => {
-                write_cached_json_out(out, &binding.cache, call_id, &value.to_json())
+                write_cached_json_out(out, &binding.cache, call_id, &value)
             }
             Err(error) => {
                 clear_cached(&binding.cache);
@@ -1515,12 +1814,7 @@ unsafe extern "C" fn ns_keys_trampoline(
             return write_out(out, &bytes, false);
         }
         match (binding.namespace.keys)(path) {
-            Ok(keys) => write_cached_json_out(
-                out,
-                &binding.cache,
-                key,
-                &Json::Array(keys.into_iter().map(Json::String).collect()),
-            ),
+            Ok(keys) => write_cached_json_out(out, &binding.cache, key, &keys),
             Err(error) => {
                 clear_cached(&binding.cache);
                 write_host_error(out, &error)
@@ -1559,7 +1853,11 @@ unsafe extern "C" fn ns_call_trampoline(
         let path = relative_path(&binding.name, &raw_text).to_owned();
         let mut values = parse_host_args(args);
         let lent = lend(lent_ptr, lent_len, lent_elem_kind);
-        if let Some(typed) = lent {
+        // A namespace that reads a lent typed array only through `TypedArray` never looks at
+        // `args[0]`, so it skips copying the borrowed bytes into the arguments.
+        if let Some(typed) = lent
+            && !binding.namespace.skip_lend_copy
+        {
             let copy = HostValue::TypedBytes {
                 elem_kind: typed.elem_kind,
                 bytes: typed.bytes.to_vec(),
@@ -1571,7 +1869,7 @@ unsafe extern "C" fn ns_call_trampoline(
             }
         }
         match (binding.namespace.call)(&path, values, lent) {
-            Ok(value) => write_cached_json_out(out, &binding.cache, call_id, &value.to_json()),
+            Ok(value) => write_cached_json_out(out, &binding.cache, call_id, &value),
             Err(error) => {
                 clear_cached(&binding.cache);
                 write_host_error(out, &error)
@@ -1595,11 +1893,15 @@ fn lend<'a>(ptr: *const u8, len: usize, elem_kind: u32) -> Option<TypedArray<'a>
     Some(TypedArray::new(elem_kind, bytes))
 }
 
-/// The arguments a callback received, as host values. A malformed array is no arguments.
+/// The arguments a callback received, as host values read straight from their JSON, with no
+/// `serde_json::Value` tree in between. The two shapes a call almost always has — no arguments and
+/// a single `null` — are answered without reading any JSON at all. A malformed array is no
+/// arguments.
 fn parse_host_args(bytes: &[u8]) -> Vec<HostValue> {
-    match serde_json::from_slice::<Json>(bytes) {
-        Ok(Json::Array(items)) => items.iter().map(HostValue::from_json).collect(),
-        _ => Vec::new(),
+    match bytes {
+        b"[]" => Vec::new(),
+        b"[null]" => vec![HostValue::Null],
+        _ => serde_json::from_slice::<Vec<HostValue>>(bytes).unwrap_or_default(),
     }
 }
 
@@ -1641,31 +1943,105 @@ fn keys_cache_key(path: &[u8]) -> u64 {
 }
 
 /// Returns and removes a cached oversized response when `key` matches and `out_len` is big enough.
+/// An empty cache costs one atomic load and takes no lock, which is every call but a retry.
 fn take_cached(cache: &AnswerCache, key: u64, out_len: usize) -> Option<Vec<u8>> {
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if !cache.non_empty.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut guard = cache.slot.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((cached_key, bytes)) = guard.as_ref()
         && *cached_key == key
         && bytes.len() <= out_len
     {
-        return guard.take().map(|(_, b)| b);
+        let taken = guard.take().map(|(_, b)| b);
+        cache.non_empty.store(false, Ordering::Release);
+        return taken;
     }
     None
 }
 
+/// Drops a cached answer, if the cache holds one. Like `take_cached`, an empty cache takes no lock.
 fn clear_cached(cache: &AnswerCache) {
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if !cache.non_empty.load(Ordering::Acquire) {
+        return;
+    }
+    let mut guard = cache.slot.lock().unwrap_or_else(|e| e.into_inner());
     *guard = None;
+    cache.non_empty.store(false, Ordering::Release);
 }
 
-/// Serializes `value` as JSON; if it overflows `out`, caches it under `key` so a retry avoids
-/// double-executing the host closure.
-fn write_cached_json_out(out: &mut [u8], cache: &AnswerCache, key: u64, value: &Json) -> i64 {
+/// Caches `bytes` as `key`'s answer, for Blood's retry with room for it.
+fn store_cached(cache: &AnswerCache, key: u64, bytes: Vec<u8>) {
+    let mut guard = cache.slot.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((key, bytes));
+    cache.non_empty.store(true, Ordering::Release);
+}
+
+/// The output buffer Blood owns, as a `std::io::Write`: it fills the buffer in place and allocates
+/// nothing. An answer bigger than the buffer sets `overflowed` and fails the write instead of
+/// truncating, so the caller can size the answer and let Blood repeat the call with that room.
+struct SliceWriter<'a> {
+    buf: &'a mut [u8],
+    written: usize,
+    overflowed: bool,
+}
+
+impl<'a> SliceWriter<'a> {
+    fn new(buf: &'a mut [u8]) -> Self {
+        Self {
+            buf,
+            written: 0,
+            overflowed: false,
+        }
+    }
+}
+
+impl io::Write for SliceWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.write_all(data)?;
+        Ok(data.len())
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        if data.len() > self.buf.len() - self.written {
+            self.overflowed = true;
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "the answer is bigger than the output buffer",
+            ));
+        }
+        self.buf[self.written..self.written + data.len()].copy_from_slice(data);
+        self.written += data.len();
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Serializes `value` as JSON straight into `out`: no `serde_json::Value` tree, no intermediate
+/// buffer, and when the answer fits, no allocation at all. An answer too big for `out` is cached
+/// under `key` (when it can be) so Blood's retry with the room it asked for reads it instead of
+/// running the host body twice.
+fn write_cached_json_out<T>(out: &mut [u8], cache: &AnswerCache, key: u64, value: &T) -> i64
+where
+    T: Serialize + ?Sized,
+{
+    let mut writer = SliceWriter::new(out);
+    if serde_json::to_writer(&mut writer, value).is_ok() {
+        clear_cached(cache);
+        return writer.written as i64;
+    }
+    // Either the answer is bigger than the buffer or the value could not be serialized at all:
+    // `to_vec` sizes it, which is the length Blood needs to retry with, and tells the two apart.
     let text = serde_json::to_vec(value).unwrap_or_else(|_| b"null".to_vec());
-    if text.len() > out.len() {
+    if writer.overflowed && text.len() > out.len() {
         let len = text.len() as i64;
         if text.len() <= CACHE_MAX_BYTES {
-            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = Some((key, text));
+            store_cached(cache, key, text);
+        } else {
+            clear_cached(cache);
         }
         return len;
     }
@@ -1726,9 +2102,16 @@ fn block_on_with_timeout<F: Future>(
     }
 }
 
-/// Writes a value's JSON into `out`, answers the whole length it needed.
+/// Writes a value's JSON into `out` in one pass, answers the whole length it needed.
 #[allow(dead_code)]
-fn write_json_out(out: &mut [u8], value: &Json) -> i64 {
+fn write_json_out<T>(out: &mut [u8], value: &T) -> i64
+where
+    T: Serialize + ?Sized,
+{
+    let mut writer = SliceWriter::new(out);
+    if serde_json::to_writer(&mut writer, value).is_ok() {
+        return writer.written as i64;
+    }
     let text = serde_json::to_vec(value).unwrap_or_else(|_| b"null".to_vec());
     write_out(out, &text, false)
 }
@@ -1827,53 +2210,190 @@ fn block_on<F: Future>(future: F) -> F::Output {
 // JSON helpers
 // ---------------------------------------------------------------------------
 
-/// The outcome envelope `runtime.blood` writes, read back into an [`Outcome`].
+/// The outcome envelope `runtime.blood` writes, read straight into the fields of a [`RawOutcome`]
+/// and from there into an [`Outcome`].
 fn parse_envelope(bytes: &[u8]) -> Result<Outcome, String> {
     if bytes.is_empty() {
         return Err("the runtime wrote no outcome".to_owned());
     }
-    let json: Json = serde_json::from_slice(bytes)
+    let raw: RawOutcome = serde_json::from_slice(bytes)
         .map_err(|error| format!("the outcome is not JSON: {error}"))?;
-    let object = json
-        .as_object()
-        .ok_or_else(|| "the outcome is not a JSON object".to_owned())?;
-    let ok = object.get("ok").and_then(Json::as_bool).unwrap_or(false);
-    let suspended = object
-        .get("suspended")
-        .and_then(Json::as_bool)
-        .unwrap_or(false);
-    let logs = match object.get("logs") {
-        Some(Json::Array(items)) => items
-            .iter()
-            .filter_map(Json::as_str)
-            .map(str::to_owned)
-            .collect(),
-        _ => Vec::new(),
-    };
-    let warnings = match object.get("warnings") {
-        Some(Json::Array(items)) => items.iter().map(Diagnostic::from_json).collect(),
-        _ => Vec::new(),
-    };
-    let truncated = object
-        .get("truncated")
-        .and_then(Json::as_bool)
-        .unwrap_or(false);
-    let metadata = object.get("metadata").cloned().unwrap_or(Json::Null);
-    let pending = object.get("pending").and_then(parse_pending);
-    let result = if ok {
-        Ok(object.get("value").cloned().unwrap_or(Json::Null))
-    } else {
-        Err(Diagnostic::from_json(&json))
-    };
-    Ok(Outcome {
-        result,
-        logs,
-        warnings,
-        truncated,
-        metadata,
-        suspended,
-        pending,
-    })
+    Ok(raw.into_outcome())
+}
+
+/// The outcome envelope `runtime.blood` writes, as the fields it holds:
+/// `{"ok":..,"value":..,"logs":[..],"warnings":[..],"truncated":..,"metadata":..}`, with the
+/// failure's `kind`, `message`, `line` and `col` in place of `value`, and `suspended` and
+/// `pending` when the run stopped on a durable host call.
+///
+/// Every field is optional here, so a field the envelope left out is the default it always had, and
+/// reading the envelope into this shape keeps its bytes out of an intermediate
+/// `serde_json::Value` tree: a log line is built once, and a value or a metadata object moves into
+/// the outcome rather than being cloned out of a map.
+#[derive(Deserialize)]
+struct RawOutcome {
+    /// Whether the run produced a value.
+    ok: Option<bool>,
+    /// The program's value, on success.
+    value: Option<Json>,
+    /// The failure's kind name: `"ParseError"`, `"StepExceeded"`, a host failure's kind, ...
+    kind: Option<String>,
+    /// The failure's message, which for a thrown error carries its stack.
+    message: Option<String>,
+    /// The 1-based line the failure happened on, or 0 when the runtime did not locate it.
+    line: Option<u64>,
+    /// The 1-based column the failure happened on, or 0 when the runtime did not locate it.
+    col: Option<u64>,
+    /// A nested error object, whose fields the failure is read from when the envelope carries one.
+    error: Option<Json>,
+    /// What the program logged, in order.
+    logs: Option<Vec<LogText>>,
+    /// The run's warnings, as the objects [`Diagnostic::from_json`] reads.
+    warnings: Option<Vec<Json>>,
+    /// Whether `max_output_bytes` cut logs or warnings.
+    truncated: Option<bool>,
+    /// The metadata the program set, or `null`.
+    metadata: Option<Json>,
+    /// Whether the run stopped on a durable host call.
+    suspended: Option<bool>,
+    /// The host call the run waits for while it is suspended.
+    pending: Option<Json>,
+}
+
+impl RawOutcome {
+    /// The outcome these fields name.
+    fn into_outcome(self) -> Outcome {
+        let RawOutcome {
+            ok,
+            value,
+            kind,
+            message,
+            line,
+            col,
+            error,
+            logs,
+            warnings,
+            truncated,
+            metadata,
+            suspended,
+            pending,
+        } = self;
+        let result = if ok.unwrap_or(false) {
+            Ok(value.unwrap_or(Json::Null))
+        } else {
+            Err(match error {
+                Some(error) => Diagnostic::from_json(&error),
+                None => Diagnostic::located(
+                    kind.unwrap_or_else(|| "ExecutionFailure".to_owned()),
+                    message.unwrap_or_default(),
+                    line.unwrap_or(0),
+                    col.unwrap_or(0),
+                ),
+            })
+        };
+        Outcome {
+            result,
+            logs: logs
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(LogText::into_string)
+                .collect(),
+            warnings: warnings
+                .unwrap_or_default()
+                .iter()
+                .map(Diagnostic::from_json)
+                .collect(),
+            truncated: truncated.unwrap_or(false),
+            metadata: metadata.unwrap_or(Json::Null),
+            suspended: suspended.unwrap_or(false),
+            pending: pending.as_ref().and_then(parse_pending),
+        }
+    }
+}
+
+/// One log line of an outcome envelope: its text when it is a string, and nothing when it is
+/// anything else, which the envelope's reader has always left out of the logs it reports.
+struct LogText(Option<String>);
+
+impl LogText {
+    /// The line's text, when the envelope held a string.
+    fn into_string(self) -> Option<String> {
+        self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for LogText {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct LogVisitor;
+
+        impl<'de> Visitor<'de> for LogVisitor {
+            type Value = LogText;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a log line")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<LogText, E> {
+                Ok(LogText(Some(value.to_owned())))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<LogText, E> {
+                Ok(LogText(Some(value)))
+            }
+
+            fn visit_some<D>(self, deserializer: D) -> Result<LogText, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                LogText::deserialize(deserializer)
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<LogText, E> {
+                Ok(LogText(None))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<LogText, E> {
+                Ok(LogText(None))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<LogText, E> {
+                Ok(LogText(None))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<LogText, E> {
+                Ok(LogText(None))
+            }
+
+            fn visit_unit<E>(self) -> Result<LogText, E> {
+                Ok(LogText(None))
+            }
+
+            fn visit_none<E>(self) -> Result<LogText, E> {
+                Ok(LogText(None))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<LogText, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(LogText(None))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<LogText, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(LogText(None))
+            }
+        }
+
+        deserializer.deserialize_any(LogVisitor)
+    }
 }
 
 /// A `{"call_id":N,"path":"...","args":[...]}` pending call.
@@ -1932,7 +2452,11 @@ fn elem_kind_of(value: &Json) -> Option<u32> {
             .ok()
             .filter(|kind| *kind <= ffi::ELEM_BIG_U64);
     }
-    let name = value.as_str()?;
+    elem_kind_of_name(value.as_str()?)
+}
+
+/// The element kind a name names, when it names one.
+fn elem_kind_of_name(name: &str) -> Option<u32> {
     let kind = match name {
         "Uint8Array" => ffi::ELEM_U8,
         "Uint16Array" => ffi::ELEM_U16,
@@ -2052,5 +2576,91 @@ fn abi_message(code: i64) -> String {
         ffi::PS_ERR_STATE => "the runtime is not in a state this call allows".to_owned(),
         ffi::PS_ERR_OVERFLOW => "the output length does not fit in i64".to_owned(),
         other => format!("the runtime answered {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn host_arguments_take_their_short_paths() {
+        assert!(parse_host_args(b"[]").is_empty());
+        assert_eq!(parse_host_args(b"[null]"), vec![HostValue::Null]);
+        assert_eq!(
+            parse_host_args(br#"[null,1,"two",{"k":null}]"#),
+            vec![
+                HostValue::Null,
+                HostValue::Number(1.0),
+                HostValue::String("two".to_owned()),
+                HostValue::object([("k", HostValue::Null)]),
+            ]
+        );
+        // A malformed array is no arguments, at either path.
+        assert!(parse_host_args(b"[null").is_empty());
+    }
+
+    #[test]
+    fn an_outcome_envelope_reads_every_field() {
+        let outcome = parse_envelope(
+            br#"{"ok":true,"value":{"a":[1,2]},"logs":["one",2],
+                "warnings":[{"kind":"Deprecation","message":"old","line":3,"col":4}],
+                "truncated":true,"metadata":{"m":1}}"#,
+        )
+        .expect("the envelope parses");
+        assert_eq!(outcome.value(), Some(&json!({"a": [1, 2]})));
+        assert_eq!(outcome.logs, vec!["one".to_owned()]);
+        assert_eq!(
+            outcome.warnings,
+            vec![Diagnostic {
+                kind: "Deprecation".to_owned(),
+                message: "old".to_owned(),
+                location: Some((3, 4)),
+            }]
+        );
+        assert!(outcome.truncated);
+        assert_eq!(outcome.metadata, json!({"m": 1}));
+        assert!(!outcome.suspended);
+        assert!(outcome.pending.is_none());
+    }
+
+    #[test]
+    fn a_failure_envelope_keeps_its_diagnostic() {
+        let outcome = parse_envelope(
+            br#"{"ok":false,"kind":"ParseError","message":"bad","line":2,"col":7,
+                "logs":[],"warnings":[],"truncated":false,"metadata":null}"#,
+        )
+        .expect("the envelope parses");
+        let diagnostic = outcome.error().expect("the run failed");
+        assert_eq!(diagnostic.kind, "ParseError");
+        assert_eq!(diagnostic.message, "bad");
+        assert_eq!(diagnostic.location, Some((2, 7)));
+        assert_eq!(outcome.metadata, Json::Null);
+
+        // A field the envelope leaves out is the default it always had.
+        let outcome = parse_envelope(br#"{"ok":false}"#).expect("the envelope parses");
+        let diagnostic = outcome.error().expect("the run failed");
+        assert_eq!(diagnostic.kind, "ExecutionFailure");
+        assert_eq!(diagnostic.message, "");
+        assert_eq!(diagnostic.location, None);
+        assert!(outcome.logs.is_empty());
+        assert!(outcome.warnings.is_empty());
+    }
+
+    #[test]
+    fn a_suspension_envelope_carries_its_pending_call() {
+        let outcome = parse_envelope(
+            br#"{"ok":true,"suspended":true,
+                "pending":{"call_id":7,"path":"db.read","args":[1]},
+                "logs":[],"warnings":[],"truncated":false,"metadata":null}"#,
+        )
+        .expect("the envelope parses");
+        assert!(outcome.suspended);
+        assert_eq!(outcome.value(), Some(&Json::Null));
+        let pending = outcome.pending.expect("the run waits for a call");
+        assert_eq!(pending.call_id, 7);
+        assert_eq!(pending.path, "db.read");
+        assert_eq!(pending.args, json!([1]));
     }
 }

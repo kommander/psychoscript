@@ -759,6 +759,12 @@ priv fn bi_core_array_push(mut vm: Vm, oid: u32, s: Slot) {
     vm.heap.arrays[idx].push(s)
 }
 
+/// The element store index of an array or arguments object, hoisted out of a push loop so the
+/// payload word is read once per call instead of once per element.
+priv fn bi_core_array_store(vm: Vm, oid: u32) -> u64 {
+    vm.heap.objs[oid.to_u64()].payload.to_u64()
+}
+
 /// Reads one own key of `src`, routing primitive string indexes and array elements through
 /// their element storage so a key read never depends on the property table.
 priv fn bi_core_read_key(mut vm: Vm, src: Slot, k: PropKey) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
@@ -865,12 +871,7 @@ priv fn bi_core_own_keys_vec(mut vm: Vm, s: Slot, include_non_enum: bool, includ
         return ops_ns_keys(mut vm, oid)
     }
     let full: Vec<PropKey> = ops_own_keys_full(mut vm, oid, include_non_enum, include_syms);
-    let j: u64 = 0u64;
-    while j < full.len() {
-        out.push(full[j]);
-        j = j + 1u64
-    }
-    .Some(out)
+    .Some(full)
 }
 
 /// Whether `value` has an own property `key`, primitive string indexes included.
@@ -1130,14 +1131,172 @@ priv fn bi_core_object_construct(mut vm: Vm, args: Vec<Slot>) -> Slot {
     bi_core_box(mut vm, first)
 }
 
+/// The oid of `s` when it is a plain ordinary object: live, `KIND_ORDINARY`, and every own
+/// property a non-index string key. With `need_data` the properties must be data properties
+/// too, so a value read is `p.val` rather than an accessor call. A property table that holds an
+/// index needs the integer ordering pass of the general key machinery, so the one-pass scans
+/// below refuse it: one O(1) `str_is_plain_non_index_ascii` per key, with no `Option`.
+priv fn bi_core_plain_oid(vm: Vm, s: Slot, need_data: bool) -> Option<u32> {
+    if !val_is_obj(s) { return .None }
+    let oid: u32 = val_as_id(s);
+    let at: u64 = oid.to_u64();
+    if at >= vm.heap.objs.len() { return .None }
+    if vm.heap.objs[at].alive == false { return .None }
+    if vm.heap.objs[at].kind != KIND_ORDINARY { return .None }
+    let n: u64 = vm.heap.objs[at].props.len();
+    let i: u64 = 0u64;
+    while i < n {
+        let p: Prop = vm.heap.objs[at].props[i];
+        if p.is_sym { return .None }
+        if !str_is_plain_non_index_ascii(vm.strs, p.key) { return .None }
+        if need_data && (p.flags & PROP_ACCESSOR) != 0u8 { return .None }
+        i = i + 1u64
+    }
+    .Some(oid)
+}
+
+/// `Object.keys` over a plain object: one pass over the property table, straight into a
+/// pre-sized result array. `None` means the general path must run.
+priv fn bi_core_keys_plain(mut vm: Vm, src: Slot) -> Option<Slot> {
+    let hit: Option<u32> = bi_core_plain_oid(vm, src, false);
+    if !(hit is .Some(_)) { return .None }
+    let oid: u32 = if hit is .Some(v) { v } else { 0u32 };
+    let n: u64 = vm.heap.objs[oid.to_u64()].props.len();
+    let arr: u32 = bi_core_new_array(mut vm);
+    let out: u64 = bi_core_array_store(vm, arr);
+    vm.heap.arrays[out].reserve(n);
+    let i: u64 = 0u64;
+    while i < n {
+        let p: Prop = vm.heap.objs[oid.to_u64()].props[i];
+        if (p.flags & PROP_ENUM) != 0u8 { vm.heap.arrays[out].push(val_str(p.key)) }
+        i = i + 1u64
+    }
+    .Some(val_obj(arr))
+}
+
+/// `Object.values` over a plain object: one pass over the property table pushes each stored
+/// value, with no key list and no per-key lookup.
+priv fn bi_core_values_plain(mut vm: Vm, src: Slot) -> Option<Slot> {
+    let hit: Option<u32> = bi_core_plain_oid(vm, src, true);
+    if !(hit is .Some(_)) { return .None }
+    let oid: u32 = if hit is .Some(v) { v } else { 0u32 };
+    let n: u64 = vm.heap.objs[oid.to_u64()].props.len();
+    let arr: u32 = bi_core_new_array(mut vm);
+    let out: u64 = bi_core_array_store(vm, arr);
+    vm.heap.arrays[out].reserve(n);
+    let i: u64 = 0u64;
+    while i < n {
+        let p: Prop = vm.heap.objs[oid.to_u64()].props[i];
+        if (p.flags & PROP_ENUM) != 0u8 { vm.heap.arrays[out].push(p.val) }
+        i = i + 1u64
+    }
+    .Some(val_obj(arr))
+}
+
+/// `Object.entries` over a plain object: one pass over the property table builds each
+/// `[key, value]` pair from the key text and the stored value directly.
+priv fn bi_core_entries_plain(mut vm: Vm, src: Slot) -> Option<Slot> {
+    let hit: Option<u32> = bi_core_plain_oid(vm, src, true);
+    if !(hit is .Some(_)) { return .None }
+    let oid: u32 = if hit is .Some(v) { v } else { 0u32 };
+    let n: u64 = vm.heap.objs[oid.to_u64()].props.len();
+    let arr: u32 = bi_core_new_array(mut vm);
+    let out: u64 = bi_core_array_store(vm, arr);
+    vm.heap.arrays[out].reserve(n);
+    let i: u64 = 0u64;
+    while i < n {
+        let p: Prop = vm.heap.objs[oid.to_u64()].props[i];
+        if (p.flags & PROP_ENUM) != 0u8 {
+            let pair: u32 = bi_core_new_array(mut vm);
+            let pair_at: u64 = bi_core_array_store(vm, pair);
+            vm.heap.arrays[pair_at].reserve(2u64);
+            vm.heap.arrays[pair_at].push(val_str(p.key));
+            vm.heap.arrays[pair_at].push(p.val);
+            vm.heap.arrays[out].push(val_obj(pair))
+        }
+        i = i + 1u64
+    }
+    .Some(val_obj(arr))
+}
+
+/// The value `Object.assign` copies for snapshot key `k`, which was the enumerable own
+/// property at index `at` of the source when the key list was taken. A key still at its snapshot
+/// index is read straight from the table with no lookup; otherwise the property is found by key,
+/// because a setter on the target may have moved, redefined or deleted it in between. `None`
+/// means the source no longer offers `k` as an enumerable own property, so the copy skips it; a
+/// getter that throws also answers `None`, with the throw already set, which is why the caller
+/// checks `vm.has_exception`.
+priv fn bi_core_assign_value(mut vm: Vm, src: Slot, sid: u32, at: u64, k: u32) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if at < vm.heap.objs[sid.to_u64()].props.len() {
+        let p: Prop = vm.heap.objs[sid.to_u64()].props[at];
+        if p.key == k && p.is_sym == false && (p.flags & PROP_ENUM) != 0u8 && (p.flags & PROP_ACCESSOR) == 0u8 {
+            return .Some(p.val)
+        }
+    }
+    let own: Option<Prop> = obj_get_own(vm.heap, sid, k, false);
+    if own is .Some(p) {
+        if (p.flags & PROP_ENUM) == 0u8 { return .None }
+        if (p.flags & PROP_ACCESSOR) != 0u8 {
+            return bi_core_read_key(mut vm, src, PropKey { key: k, is_sym: false })
+        }
+        return .Some(p.val)
+    }
+    .None
+}
+
+/// `Object.assign`'s write loop over one plain source. The enumerable own keys are snapshotted
+/// into one pre-sized list before the first write, exactly as the general path's key list is, so
+/// a setter on the target that adds, deletes or redefines a source property neither adds a key to
+/// the copy nor shifts an index past a key: every key is resolved again when its turn comes, and
+/// a deleted or no-longer-enumerable one is skipped. Reading a key still at its snapshot index is
+/// one compare and one field read. Every write still goes through `ops_set_prop`, so a setter, a
+/// frozen target and a non-writable property behave exactly as the general path makes them.
+/// `None` means the source is not plain; a `false` answer means the write was refused and the
+/// throw is set.
+priv fn bi_core_assign_plain(mut vm: Vm, target: Slot, src: Slot) -> Option<bool> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    let hit: Option<u32> = bi_core_plain_oid(vm, src, true);
+    if !(hit is .Some(_)) { return .None }
+    let sid: u32 = if hit is .Some(v) { v } else { 0u32 };
+    let n: u64 = vm.heap.objs[sid.to_u64()].props.len();
+    let keys: Vec<u32> = Vec.with_capacity<u32>(n);
+    let s: u64 = 0u64;
+    while s < n {
+        let sp: Prop = vm.heap.objs[sid.to_u64()].props[s];
+        if (sp.flags & PROP_ENUM) != 0u8 { keys.push(sp.key) }
+        s = s + 1u64
+    }
+    let i: u64 = 0u64;
+    while i < keys.len() {
+        let k: u32 = keys[i];
+        let got: Option<Slot> = bi_core_assign_value(mut vm, src, sid, i, k);
+        if !(got is .Some(_)) {
+            if vm.has_exception { return .Some(false) }
+        } else {
+            let v: Slot = if got is .Some(x) { x } else { SLOT_UNDEF };
+            let ok: bool = ops_set_prop(mut vm, target, k, false, v);
+            if ok == false {
+                vm_throw_type(mut vm, "Cannot assign to a read-only property.");
+                return .Some(false)
+            }
+        }
+        i = i + 1u64
+    }
+    .Some(true)
+}
+
 /// One `Object.*` static.
 priv fn bi_core_object_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     if op == BI_OS_KEYS {
-        let list: Option<Vec<PropKey>> = bi_core_own_keys_vec(mut vm, bi_core_arg(args, 0u64), false, false);
+        let src: Slot = bi_core_arg(args, 0u64);
+        let fast: Option<Slot> = bi_core_keys_plain(mut vm, src);
+        if fast is .Some(out) { return out }
+        let list: Option<Vec<PropKey>> = bi_core_own_keys_vec(mut vm, src, false, false);
         return bi_core_keys_array(mut vm, list)
     }
     if op == BI_OS_VALUES {
         let src: Slot = bi_core_arg(args, 0u64);
+        let fast: Option<Slot> = bi_core_values_plain(mut vm, src);
+        if fast is .Some(out) { return out }
         let list: Option<Vec<PropKey>> = bi_core_own_keys_vec(mut vm, src, false, true);
         if list is .Some(keys) {
             let arr: u32 = bi_core_new_array(mut vm);
@@ -1154,6 +1313,8 @@ priv fn bi_core_object_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot need
     }
     if op == BI_OS_ENTRIES {
         let src: Slot = bi_core_arg(args, 0u64);
+        let fast: Option<Slot> = bi_core_entries_plain(mut vm, src);
+        if fast is .Some(out) { return out }
         let list: Option<Vec<PropKey>> = bi_core_own_keys_vec(mut vm, src, false, true);
         if list is .Some(keys) {
             let arr: u32 = bi_core_new_array(mut vm);
@@ -1285,11 +1446,14 @@ priv fn bi_core_object_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot need
 /// Turns a key list into an array slot; `None` propagates a thrown conversion.
 priv fn bi_core_keys_array(mut vm: Vm, list: Option<Vec<PropKey>>) -> Slot {
     if list is .Some(keys) {
+        let n: u64 = keys.len();
         let arr: u32 = bi_core_new_array(mut vm);
+        let out: u64 = bi_core_array_store(vm, arr);
+        vm.heap.arrays[out].reserve(n);
         let i: u64 = 0u64;
-        while i < keys.len() {
+        while i < n {
             let k: PropKey = keys[i];
-            bi_core_array_push(mut vm, arr, bi_core_key_slot(k));
+            vm.heap.arrays[out].push(bi_core_key_slot(k));
             i = i + 1u64
         }
         return val_obj(arr)
@@ -1308,25 +1472,30 @@ priv fn bi_core_object_assign(mut vm: Vm, args: Vec<Slot>) -> Slot needs { PsHos
     while i < args.len() {
         let src: Slot = args[i];
         if val_is_nullish(src) == false {
-            let list: Option<Vec<PropKey>> = bi_core_own_keys_vec(mut vm, src, false, true);
-            if list is .Some(keys) {
-                let j: u64 = 0u64;
-                while j < keys.len() {
-                    let k: PropKey = keys[j];
-                    let v: Option<Slot> = bi_core_read_key(mut vm, src, k);
-                    if v is .Some(x) {
-                        let ok: bool = ops_set_prop(mut vm, target, k.key, k.is_sym, x);
-                        if ok == false {
-                            vm_throw_type(mut vm, "Cannot assign to a read-only property.");
+            let plain: Option<bool> = bi_core_assign_plain(mut vm, target, src);
+            if plain is .Some(done) {
+                if !done { return SLOT_UNDEF }
+            } else {
+                let list: Option<Vec<PropKey>> = bi_core_own_keys_vec(mut vm, src, false, true);
+                if list is .Some(keys) {
+                    let j: u64 = 0u64;
+                    while j < keys.len() {
+                        let k: PropKey = keys[j];
+                        let v: Option<Slot> = bi_core_read_key(mut vm, src, k);
+                        if v is .Some(x) {
+                            let ok: bool = ops_set_prop(mut vm, target, k.key, k.is_sym, x);
+                            if ok == false {
+                                vm_throw_type(mut vm, "Cannot assign to a read-only property.");
+                                return SLOT_UNDEF
+                            }
+                        } else {
                             return SLOT_UNDEF
                         }
-                    } else {
-                        return SLOT_UNDEF
+                        j = j + 1u64
                     }
-                    j = j + 1u64
+                } else {
+                    return SLOT_UNDEF
                 }
-            } else {
-                return SLOT_UNDEF
             }
         }
         i = i + 1u64
@@ -1339,6 +1508,10 @@ priv fn bi_core_integrity(mut vm: Vm, level: u64, value: Slot) -> Slot {
     if !val_is_obj(value) { return value }
     let oid: u32 = val_as_id(value);
     let old: u8 = vm.heap.objs[oid.to_u64()].flags;
+    // Already at (or past) the requested level: every property was fixed last time, so the
+    // walk below would rewrite the same flags. Answer in O(1) instead.
+    if level == 1u64 && (old & OBJ_SEALED) != 0u8 { return value }
+    if level == 2u64 && (old & OBJ_FROZEN) != 0u8 { return value }
     let add: u8 = if level == 0u64 {
         OBJ_NON_EXTENSIBLE
     } else if level == 1u64 {
@@ -1348,18 +1521,12 @@ priv fn bi_core_integrity(mut vm: Vm, level: u64, value: Slot) -> Slot {
     };
     vm.heap.objs[oid.to_u64()].flags = old | add;
     if level == 0u64 { return value }
-    let n: u64 = vm.heap.objs[oid.to_u64()].props.len();
     let i: u64 = 0u64;
-    while i < n {
-        let p: Prop = vm.heap.objs[oid.to_u64()].props[i];
-        let fixed: u8 = p.flags | PROP_FIXED;
-        let frozen: u8 = if level == 2u64 && (p.flags & PROP_ACCESSOR) == 0u8 { fixed & 0xFDu8 } else { fixed };
-        vm.heap.objs[oid.to_u64()].props[i] = Prop {
-            key: p.key,
-            is_sym: p.is_sym,
-            flags: frozen,
-            val: p.val,
-        };
+    while i < vm.heap.objs[oid.to_u64()].props.len() {
+        let f: u8 = vm.heap.objs[oid.to_u64()].props[i].flags;
+        let fixed: u8 = f | PROP_FIXED;
+        let frozen: u8 = if level == 2u64 && (f & PROP_ACCESSOR) == 0u8 { fixed & 0xFDu8 } else { fixed };
+        vm.heap.objs[oid.to_u64()].props[i].flags = frozen;
         i = i + 1u64
     }
     value
@@ -1369,7 +1536,12 @@ priv fn bi_core_integrity(mut vm: Vm, level: u64, value: Slot) -> Slot {
 priv fn bi_core_integrity_test(vm: Vm, value: Slot, frozen: bool) -> bool {
     if !val_is_obj(value) { return true }
     let oid: u32 = val_as_id(value);
-    if (vm.heap.objs[oid.to_u64()].flags & OBJ_NON_EXTENSIBLE) == 0u8 { return false }
+    let flags: u8 = vm.heap.objs[oid.to_u64()].flags;
+    if (flags & OBJ_NON_EXTENSIBLE) == 0u8 { return false }
+    // The level flag can only be set by a walk that fixed every property, so it answers both
+    // queries without touching the property table.
+    let done: u8 = if frozen { OBJ_FROZEN } else { OBJ_SEALED | OBJ_FROZEN };
+    if (flags & done) != 0u8 { return true }
     let n: u64 = vm.heap.objs[oid.to_u64()].props.len();
     let i: u64 = 0u64;
     while i < n {
@@ -1496,22 +1668,27 @@ priv fn bi_core_apply_descriptor(mut vm: Vm, target: Slot, key: u32, is_sym: boo
         vm_throw_type(mut vm, "Property description must be an object.");
         return false
     }
-    let has_value: bool = bi_core_has_prop(mut vm, desc, ATOM_VALUE);
-    let has_writable: bool = bi_core_has_prop(mut vm, desc, ATOM_WRITABLE);
-    let has_get: bool = bi_core_has_prop(mut vm, desc, ATOM_GET);
-    let has_set: bool = bi_core_has_prop(mut vm, desc, ATOM_SET);
+    // A plain descriptor whose only prototype is a clean `Object.prototype` can carry an
+    // attribute nowhere but its own table, so an own probe answers each attribute question and
+    // the six full `in` walks (key conversion plus chain) disappear. Any other descriptor,
+    // including one that inherits an attribute key, keeps the `in` path exactly as before.
+    let own_only: bool = bi_core_desc_own_only(vm, desc);
+    let has_value: bool = if own_only { bi_core_has_own(vm, desc, ATOM_VALUE, false) } else { bi_core_has_prop(mut vm, desc, ATOM_VALUE) };
+    let has_writable: bool = if own_only { bi_core_has_own(vm, desc, ATOM_WRITABLE, false) } else { bi_core_has_prop(mut vm, desc, ATOM_WRITABLE) };
+    let has_get: bool = if own_only { bi_core_has_own(vm, desc, ATOM_GET, false) } else { bi_core_has_prop(mut vm, desc, ATOM_GET) };
+    let has_set: bool = if own_only { bi_core_has_own(vm, desc, ATOM_SET, false) } else { bi_core_has_prop(mut vm, desc, ATOM_SET) };
     if (has_get || has_set) && (has_value || has_writable) {
         vm_throw_type(mut vm, "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute.");
         return false
     }
-    let enumerable: bool = bi_core_read_bool(mut vm, desc, ATOM_ENUMERABLE, false);
-    let configurable: bool = bi_core_read_bool(mut vm, desc, ATOM_CONFIGURABLE, false);
+    let enumerable: bool = bi_core_desc_bool(mut vm, desc, ATOM_ENUMERABLE, own_only);
+    let configurable: bool = bi_core_desc_bool(mut vm, desc, ATOM_CONFIGURABLE, own_only);
     let ebit: u8 = if enumerable { PROP_ENUM } else { 0u8 };
     let cbit: u8 = if configurable { 0u8 } else { PROP_FIXED };
     let flags: u8 = ebit | cbit;
     if has_get || has_set {
-        let getter: Slot = bi_core_read_prop(mut vm, desc, ATOM_GET);
-        let setter: Slot = bi_core_read_prop(mut vm, desc, ATOM_SET);
+        let getter: Slot = bi_core_desc_attr(mut vm, desc, ATOM_GET, own_only);
+        let setter: Slot = bi_core_desc_attr(mut vm, desc, ATOM_SET, own_only);
         if !val_is_undef(getter) && !ops_is_callable(vm, getter) {
             vm_throw_type(mut vm, "Getter must be a function.");
             return false
@@ -1523,10 +1700,65 @@ priv fn bi_core_apply_descriptor(mut vm: Vm, target: Slot, key: u32, is_sym: boo
         let acc: u32 = heap_alloc_accessor(mut vm.heap, getter, setter);
         return bi_core_store_prop(mut vm, target, key, is_sym, Slot { raw: acc.to_u64() }, flags | PROP_ACCESSOR)
     }
-    let value: Slot = bi_core_read_prop(mut vm, desc, ATOM_VALUE);
-    let writable: bool = bi_core_read_bool(mut vm, desc, ATOM_WRITABLE, false);
+    let value: Slot = bi_core_desc_attr(mut vm, desc, ATOM_VALUE, own_only);
+    let writable: bool = bi_core_desc_bool(mut vm, desc, ATOM_WRITABLE, own_only);
     let vflags: u8 = if writable { flags | PROP_WRIT } else { flags };
     bi_core_store_prop(mut vm, target, key, is_sym, value, vflags)
+}
+
+/// Whether every descriptor attribute of `desc` can only be an own property: a live plain
+/// `KIND_ORDINARY` object whose prototype is the intrinsic `Object.prototype`, and that
+/// intrinsic itself has a null prototype and no own property under any attribute key. Then an
+/// own probe and an `in` walk must agree, and one own probe replaces the walk.
+priv fn bi_core_desc_own_only(vm: Vm, desc: Slot) -> bool {
+    if !val_is_obj(desc) { return false }
+    let at: u64 = val_as_id(desc).to_u64();
+    if at >= vm.heap.objs.len() { return false }
+    if vm.heap.objs[at].alive == false { return false }
+    if vm.heap.objs[at].kind != KIND_ORDINARY { return false }
+    let op: u32 = vm.protos.object_proto;
+    if vm.heap.objs[at].proto != op.to_i32() { return false }
+    let op_at: u64 = op.to_u64();
+    if op_at >= vm.heap.objs.len() { return false }
+    if vm.heap.objs[op_at].alive == false { return false }
+    if vm.heap.objs[op_at].proto >= 0i32 { return false }
+    let n: u64 = vm.heap.objs[op_at].props.len();
+    let i: u64 = 0u64;
+    while i < n {
+        let p: Prop = vm.heap.objs[op_at].props[i];
+        if p.is_sym == false {
+            if p.key == ATOM_VALUE || p.key == ATOM_WRITABLE || p.key == ATOM_GET
+                || p.key == ATOM_SET || p.key == ATOM_ENUMERABLE || p.key == ATOM_CONFIGURABLE {
+                return false
+            }
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Reads descriptor attribute `key`. With `own_only` an own data property comes straight from
+/// the table; an own accessor still runs through `[[Get]]`, and every other descriptor stays
+/// on the general read, so a getter on the chain is called exactly once as before.
+priv fn bi_core_desc_attr(mut vm: Vm, desc: Slot, key: u32, own_only: bool) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if own_only {
+        let p: Option<Prop> = obj_get_own(vm.heap, val_as_id(desc), key, false);
+        if p is .Some(pr) {
+            if (pr.flags & PROP_ACCESSOR) == 0u8 { return pr.val }
+        }
+    }
+    bi_core_read_prop(mut vm, desc, key)
+}
+
+/// `bi_core_read_bool` with the same plain-descriptor shortcut as `bi_core_desc_attr`.
+priv fn bi_core_desc_bool(mut vm: Vm, desc: Slot, key: u32, own_only: bool) -> bool needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if own_only {
+        let p: Option<Prop> = obj_get_own(vm.heap, val_as_id(desc), key, false);
+        if p is .Some(pr) {
+            if (pr.flags & PROP_ACCESSOR) == 0u8 { return ops_truthy(vm, pr.val) }
+        }
+    }
+    bi_core_read_bool(mut vm, desc, key, false)
 }
 
 /// Stores one property, routing array indexes and `length` into the element list.
@@ -1751,6 +1983,7 @@ priv fn bi_core_from_entries(mut vm: Vm, args: Vec<Slot>) -> Slot needs { PsHost
     let keep_cur: u8 = bi_core_hold(mut vm, cur);
     let keep_out: u8 = bi_core_hold(mut vm, val_obj(out));
     let running: bool = true;
+    let seen: u64 = 0u64;
     while running {
         let step: Option<(Slot, bool)> = iter_next(mut vm, cur, SLOT_UNDEF);
         if !(step is .Some(_)) {
@@ -1771,12 +2004,17 @@ priv fn bi_core_from_entries(mut vm: Vm, args: Vec<Slot>) -> Slot needs { PsHost
                 return SLOT_UNDEF
             }
             bi_core_drop(mut vm, val, keep_entry);
-            if !vm_check_limits(mut vm, 8u64) {
-                bi_core_close_quiet(mut vm, cur);
-                bi_core_drop(mut vm, val_obj(out), keep_out);
-                bi_core_drop(mut vm, cur, keep_cur);
-                return SLOT_UNDEF
+            // One budget check per 64 entries: the entry work only touches the heap, so the
+            // clock is read once per batch instead of once per entry.
+            if (seen & 63u64) == 0u64 {
+                if !vm_check_limits(mut vm, 512u64) {
+                    bi_core_close_quiet(mut vm, cur);
+                    bi_core_drop(mut vm, val_obj(out), keep_out);
+                    bi_core_drop(mut vm, cur, keep_cur);
+                    return SLOT_UNDEF
+                }
             }
+            seen = seen + 1u64
         }
     }
     bi_core_drop(mut vm, val_obj(out), keep_out);
@@ -1845,11 +2083,15 @@ priv fn bi_core_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { PsHostAbi,
     let out: u32 = bi_core_new_object(mut vm, -1i32);
     let group_keys: Vec<PropKey> = Vec.new<PropKey>();
     let group_arrs: Vec<u32> = Vec.new<u32>();
+    // One two-slot argument vector for every call: the callback call already copies what it
+    // needs, so the per-item vector was pure allocation.
+    let cargs: Vec<Slot> = Vec.with_capacity<Slot>(2u64);
+    cargs.push(SLOT_UNDEF);
+    cargs.push(SLOT_UNDEF);
     let i: u64 = 0u64;
     while i < items.len() {
-        let cargs: Vec<Slot> = Vec.new<Slot>();
-        cargs.push(items[i]);
-        cargs.push(val_num(i.to_f64()));
+        cargs[0] = items[i];
+        cargs[1] = val_num(i.to_f64());
         let r: Option<Slot> = vm_call(mut vm, cb, SLOT_UNDEF, cargs);
         if r is .None { return SLOT_UNDEF }
         let keyv: Slot = if r is .Some(v) { v } else { SLOT_UNDEF };
@@ -2295,9 +2537,18 @@ priv fn bi_core_math(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot needs { PsHos
     val_num(bi_core_math_one(x, op))
 }
 
-/// The unary Math functions, all of which take one value.
+/// The unary Math functions, all of which take one value. The nine hot ones answer before the
+/// rest of the chain, which is where the interpreter spends its Math op time.
 priv fn bi_core_math_one(x: f64, op: u64) -> f64 {
+    if op == BI_M_FROUND { return val_fround(x) }
+    if op == BI_M_COS { return x.cos() }
+    if op == BI_M_SIN { return x.sin() }
+    if op == BI_M_FLOOR { return x.floor() }
     if op == BI_M_ABS { return x.abs() }
+    if op == BI_M_SQRT { return x.sqrt() }
+    if op == BI_M_TRUNC { return x.trunc() }
+    if op == BI_M_ROUND { return bi_core_math_round(x) }
+    if op == BI_M_CEIL { return x.ceil() }
     if op == BI_M_ACOS { return x.acos() }
     if op == BI_M_ACOSH { return bi_core_acosh(x) }
     if op == BI_M_ASIN { return x.asin() }
@@ -2305,27 +2556,19 @@ priv fn bi_core_math_one(x: f64, op: u64) -> f64 {
     if op == BI_M_ATAN { return x.atan() }
     if op == BI_M_ATANH { return bi_core_atanh(x) }
     if op == BI_M_CBRT { return x.cbrt() }
-    if op == BI_M_CEIL { return x.ceil() }
     if op == BI_M_CLZ32 { return bi_core_clz32(x) }
-    if op == BI_M_COS { return x.cos() }
     if op == BI_M_COSH { return bi_core_cosh(x) }
     if op == BI_M_EXP { return x.exp() }
     if op == BI_M_EXPM1 { return bi_core_expm1(x) }
-    if op == BI_M_FLOOR { return x.floor() }
-    if op == BI_M_FROUND { return val_fround(x) }
     if op == BI_M_F16ROUND { return val_f16round(x) }
     if op == BI_M_LOG { return x.ln() }
     if op == BI_M_LOG1P { return bi_core_log1p(x) }
     if op == BI_M_LOG10 { return x.log10() }
     if op == BI_M_LOG2 { return x.log2() }
-    if op == BI_M_ROUND { return bi_core_math_round(x) }
     if op == BI_M_SIGN { return bi_core_math_sign(x) }
-    if op == BI_M_SIN { return x.sin() }
     if op == BI_M_SINH { return bi_core_sinh(x) }
-    if op == BI_M_SQRT { return x.sqrt() }
     if op == BI_M_TAN { return x.tan() }
     if op == BI_M_TANH { return bi_core_tanh(x) }
-    if op == BI_M_TRUNC { return x.trunc() }
     std.f64.NAN
 }
 

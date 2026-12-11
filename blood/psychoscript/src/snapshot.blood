@@ -1078,7 +1078,7 @@ priv fn snap_w_user_strs(mut b: std.bytes.Bytes, vm: Vm) {
         snap_w_bool(mut b, ascii)
         if ascii {
             b.push_str(",\"s\":")
-            snap_w_escaped(mut b, vm.strs.entries[i].utf8)
+            snap_w_escaped(mut b, str_get_utf8(vm.strs, i.to_u32()))
         } else if vm.strs.entries[i].alive {
             b.push_str(",\"u16\":")
             snap_w_u16s(mut b, vm.strs.entries[i].utf16)
