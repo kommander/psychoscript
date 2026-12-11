@@ -710,3 +710,405 @@ fn failed_session_stays_poisoned_and_refuses_snapshot() {
     // Snapshotting a failed session must be refused!
     assert!(session.to_bytes().is_err());
 }
+
+#[test]
+fn grow_string_survives_snapshot_and_restore() {
+    // `+` keeps a short result in the arena and gives a long one a grow buffer of its own. Both
+    // shapes, a slice of one and a self-concat must come back byte for byte from a snapshot taken
+    // in one runtime and restored in another.
+    let (session, start) = Runtime::new().session(
+        r#"
+        const piece = "0123456789abcdefghij";
+        let short = "";
+        short = short + "ab";
+        short = short + "cd";
+        let long = "";
+        for (let i = 0; i < 10; i++) long = long + piece;
+        const slice = long.slice(7, 33);
+        let repeated = long;
+        repeated = repeated + repeated;
+        return {
+            short: () => short,
+            shortLength: () => short.length,
+            long: () => long,
+            longLength: () => long.length,
+            slice: () => slice,
+            sliceLength: () => slice.length,
+            repeated: () => repeated,
+            repeatedLength: () => repeated.length,
+            extend: () => long + "!",
+        };
+    "#,
+    );
+    assert!(start.result.is_ok(), "session start: {start:?}");
+
+    /// One grow string's exact text and its exact `length`; every string here is ASCII, so the
+    /// text's Rust byte length is its JavaScript code-unit length.
+    fn assert_text(session: &Session, name: &str, text: &str) {
+        assert_same(&value(&session.call(name, &json!([]))), &json!(text));
+        assert_same(
+            &value(&session.call(&format!("{name}Length"), &json!([]))),
+            &json!(text.len()),
+        );
+    }
+
+    let piece = "0123456789abcdefghij";
+    let long_text = piece.repeat(10);
+    let slice_text = &long_text[7..33];
+    let repeated_text = long_text.repeat(2);
+
+    assert_text(&session, "short", "abcd");
+    assert_text(&session, "long", &long_text);
+    assert_text(&session, "slice", slice_text);
+    assert_text(&session, "repeated", &repeated_text);
+    assert_same(
+        &value(&session.call("extend", &json!([]))),
+        &json!(format!("{long_text}!")),
+    );
+
+    let bytes = session.to_bytes().expect("the session saves");
+    drop(session);
+
+    // `Session::from_bytes` restores into a fresh runtime of its own.
+    let restored = Session::from_bytes(&bytes).expect("the session restores");
+    assert_text(&restored, "short", "abcd");
+    assert_text(&restored, "long", &long_text);
+    assert_text(&restored, "slice", slice_text);
+    assert_text(&restored, "repeated", &repeated_text);
+    // A restored grow-backed string can still take part in a fresh concatenation.
+    assert_same(
+        &value(&restored.call("extend", &json!([]))),
+        &json!(format!("{long_text}!")),
+    );
+}
+
+#[test]
+fn grow_string_aliasing_branching_and_property_keys() {
+    let outcome = Runtime::new().execute(
+        r#"
+        const piece = "0123456789abcdefghij";
+        let x = "";
+        for (let i = 0; i < 6; i++) x = x + piece;
+        const before = x;
+        const y = x + "a";
+        const z = x + "b";
+        let s = x;
+        s = s + s;
+        let key = x;
+        key = key + "!";
+        const o = {};
+        o[x] = "grow-key";
+        o.tail = 1;
+        const m = new Map();
+        m.set(x, "grow-map-key");
+        m.set(s, "self");
+        const lone = String.fromCharCode(0xD800);
+        const loneLow = String.fromCharCode(0xDC00);
+        const joined = [lone, "a", loneLow].join("");
+        const pair = String.fromCharCode(0xD83D, 0xDE00);
+        return {
+            xUnchanged: x === before,
+            xLength: x.length,
+            yIsXPlusA: y === before + "a",
+            zIsXPlusB: z === before + "b",
+            yAndZDiffer: y !== z,
+            yLength: y.length,
+            zLength: z.length,
+            sLength: s.length,
+            sHalves: s.slice(0, x.length) === x && s.slice(x.length) === x,
+            slice: x.slice(10, 70),
+            tail: x.substring(x.length - 15),
+            keyIsNew: key !== x,
+            propValue: o[x],
+            propKeyCount: Object.keys(o).length,
+            propKeyIsX: Object.keys(o)[0] === x,
+            propKeyLength: Object.keys(o)[0].length,
+            propMiss: o[key] === undefined,
+            mapValue: m.get(x),
+            mapSelf: m.get(s),
+            mapMiss: m.get(key) === undefined,
+            mapSize: m.size,
+            joinedLength: joined.length,
+            joinedCodes: [joined.charCodeAt(0), joined.charCodeAt(1), joined.charCodeAt(2)],
+            loneLength: lone.length,
+            loneCode: lone.charCodeAt(0),
+            loneLowCode: loneLow.charCodeAt(0),
+            pairLength: pair.length,
+            pairCodes: [pair.charCodeAt(0), pair.charCodeAt(1)],
+            pairCodePoint: pair.codePointAt(0),
+        };
+    "#,
+    );
+
+    let piece = "0123456789abcdefghij";
+    let x_text = piece.repeat(6);
+    assert_same(
+        &value(&outcome),
+        &json!({
+            "xUnchanged": true,
+            "xLength": 120,
+            "yIsXPlusA": true,
+            "zIsXPlusB": true,
+            "yAndZDiffer": true,
+            "yLength": 121,
+            "zLength": 121,
+            "sLength": 240,
+            "sHalves": true,
+            "slice": &x_text[10..70],
+            "tail": &x_text[105..],
+            "keyIsNew": true,
+            "propValue": "grow-key",
+            "propKeyCount": 2,
+            "propKeyIsX": true,
+            "propKeyLength": 120,
+            "propMiss": true,
+            "mapValue": "grow-map-key",
+            "mapSelf": "self",
+            "mapMiss": true,
+            "mapSize": 2,
+            "joinedLength": 3,
+            "joinedCodes": [55296, 97, 56320],
+            "loneLength": 1,
+            "loneCode": 55296,
+            "loneLowCode": 56320,
+            "pairLength": 2,
+            "pairCodes": [55357, 56832],
+            "pairCodePoint": 128512,
+        }),
+    );
+}
+
+#[test]
+fn json_stringify_mutating_getters_and_edge_cases() {
+    // B-1 and B-2 from the adversarial audit: a member's getter shrinking the array or deleting a
+    // sibling key during the walk must not trap it.
+    let outcome = Runtime::new().execute(
+        r#"
+        const a = [{ get x() { a.length = 0; return 1; } }, 2];
+        const shrinking = JSON.stringify(a);
+        const o = { a: { get x() { delete o.b; return 1; } }, b: 2 };
+        const deleted = JSON.stringify(o);
+
+        const proto = JSON.parse('{"__proto__":{"x":1},"a":1}');
+        const dup = JSON.parse('{"a":1,"a":2}');
+        const astralParsed = JSON.parse('"\\ud83d\\ude00"');
+        let leadingZero = "none";
+        try { JSON.parse("01"); } catch (e) { leadingZero = e.name; }
+        const negativeZero = JSON.parse("-0");
+
+        return {
+            shrinking,
+            shrinkingFirst: JSON.parse(shrinking)[0].x,
+            deleted,
+            edge: [
+                JSON.stringify(-0),
+                JSON.stringify(NaN),
+                JSON.stringify(Infinity),
+                JSON.stringify(1e21),
+            ],
+            protoText: JSON.stringify(proto),
+            protoOwn: Object.prototype.hasOwnProperty.call(proto, "__proto__"),
+            protoValue: proto.__proto__.x,
+            protoPrototypeUnchanged: Object.getPrototypeOf(proto) === Object.prototype,
+            dupValue: dup.a,
+            dupKeyCount: Object.keys(dup).length,
+            lone: JSON.stringify(String.fromCharCode(0xD800)),
+            astral: JSON.stringify(String.fromCharCode(0xD83D, 0xDE00)),
+            astralParsedLength: astralParsed.length,
+            astralParsedCodePoint: astralParsed.codePointAt(0),
+            leadingZero,
+            negativeZero: Object.is(negativeZero, -0),
+            negativeZeroReciprocal: Object.is(1 / negativeZero, -Infinity),
+        };
+    "#,
+    );
+
+    let result = value(&outcome);
+    // The walk may stop at the shrunken live length or keep the length it took at the start and
+    // read the removed slot as undefined; both avoid the trap B-1 reported.
+    let shrinking = result["shrinking"].as_str().expect("shrinking is a string");
+    assert!(
+        shrinking == "[{\"x\":1}]" || shrinking == "[{\"x\":1},null]",
+        "a getter that shrinks its array must not trap the walk: {shrinking}"
+    );
+    assert_same(
+        &result,
+        &json!({
+            "shrinking": shrinking,
+            "shrinkingFirst": 1,
+            "deleted": "{\"a\":{\"x\":1}}",
+            "edge": ["0", "null", "null", "1e+21"],
+            "protoText": "{\"__proto__\":{\"x\":1},\"a\":1}",
+            "protoOwn": true,
+            "protoValue": 1,
+            "protoPrototypeUnchanged": true,
+            "dupValue": 2,
+            "dupKeyCount": 1,
+            "lone": "\"\\ud800\"",
+            "astral": "\"\u{1F600}\"",
+            "astralParsedLength": 2,
+            "astralParsedCodePoint": 128512,
+            "leadingZero": "SyntaxError",
+            "negativeZero": true,
+            "negativeZeroReciprocal": true,
+        }),
+    );
+}
+
+#[test]
+fn array_copywithin_shrink_and_simd_typed_roundtrip() {
+    let outcome = Runtime::new().execute(
+        r#"
+        // copyWithin converts its target first; that valueOf shrinks the receiver below the range
+        // it was about to copy, so the removed slots read as holes instead of trapping.
+        const a = [1, 2, 3, 4, 5];
+        a.copyWithin({ valueOf() { a.length = 2; return 0; } }, 3);
+
+        // A stable sort keeps equal keys in insertion order, and a comparator that throws leaves
+        // the receiver untouched.
+        const records = [{ k: 1, v: "a" }, { k: 2, v: "b" }, { k: 1, v: "c" }, { k: 3, v: "d" }];
+        const sorted = records.slice().sort((x, y) => x.k - y.k).map((r) => r.v).join("");
+        const original = [3, 1, 2];
+        let thrown = "none";
+        try { original.sort(() => { throw new RangeError("boom"); }); } catch (e) { thrown = e.name; }
+
+        // Deleting an entry that forEach has not reached skips it; adding one appends it to the
+        // walk. Churn then overwrites and deletes keys already present.
+        const map = new Map([["a", 1], ["b", 2], ["c", 3]]);
+        const seen = [];
+        map.forEach((v, k) => { seen.push(k); if (k === "a") map.delete("b"); if (k === "c") map.set("d", 4); });
+        const mapSizeBefore = map.size;
+        const set = new Set([1, 2, 3]);
+        const setSeen = [];
+        set.forEach((v) => { setSeen.push(v); if (v === 1) { set.delete(2); set.add(4); } });
+        for (let i = 0; i < 100; i++) {
+            map.set("k" + (i % 5), i);
+            if (i % 7 === 0) map.delete("k" + (i % 3));
+        }
+
+        // Object.assign runs the target's setter for each copied key; a setter that adds another
+        // own property does not disturb the keys still to come.
+        const target = { seen: 0 };
+        Object.defineProperty(target, "x", {
+            set(v) { this.seen = this.seen + 1; this.doubled = v * 2; },
+            get() { return this.doubled; },
+            enumerable: true,
+            configurable: true,
+        });
+        Object.assign(target, { x: 7, y: 1 });
+
+        const fill = new Uint8Array(8);
+        fill.fill(7, 2, 5);
+        const buf = Buffer.alloc(8);
+        buf.fill(0xAB, 1, 4);
+        const s16 = Buffer.from([1, 2, 3, 4]);
+        s16.swap16();
+        const s32 = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]);
+        s32.swap32();
+        const s64 = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+        s64.swap64();
+
+        // A 64-byte buffer crosses several SIMD lanes: fill it, hex/base64 it, and swap it twice so
+        // every lane must come back unchanged.
+        const wide = new Uint8Array(64);
+        for (let i = 0; i < 64; i++) wide[i] = i;
+        wide.fill(0xFF, 8, 56);
+        const wideHex = wide.toHex();
+        const wideAgain = Buffer.from(wide);
+        const wide16 = Buffer.from(wide);
+        wide16.swap16();
+        wide16.swap16();
+        const wide32 = Buffer.from(wide);
+        wide32.swap32();
+        wide32.swap32();
+        const wide64 = Buffer.from(wide);
+        wide64.swap64();
+        wide64.swap64();
+
+        return {
+            copyLength: a.length,
+            copyHoles: !(0 in a) && !(1 in a) && typeof a[0] === "undefined" && typeof a[1] === "undefined",
+            sorted,
+            thrown,
+            original: original.join(","),
+            mapSeen: seen.join(","),
+            mapSize: mapSizeBefore,
+            mapHasB: map.has("b"),
+            mapGetD: map.get("d"),
+            churnSize: map.size,
+            churnK4: map.get("k4"),
+            churnK2: map.has("k2"),
+            churnK0: map.has("k0"),
+            setSeen: setSeen.join(","),
+            setSize: set.size,
+            setHas2: set.has(2),
+            setHas4: set.has(4),
+            assignX: target.x,
+            assignY: target.y,
+            assignSeen: target.seen,
+            fill: Array.from(fill).join(","),
+            bufHex: buf.toString("hex"),
+            hex: Uint8Array.fromHex("deadbeef").toHex(),
+            b64: Uint8Array.fromBase64("aGVsbG8=").toBase64(),
+            bufferHex: Buffer.from("hello").toString("hex"),
+            bufferBase64: Buffer.from("hello").toString("base64"),
+            bufferFromHex: Buffer.fromHex("deadbeef").toString("hex"),
+            bufferFromBase64: Buffer.fromBase64("aGVsbG8=").toString("utf8"),
+            swap16: s16.toString("hex"),
+            swap32: s32.toString("hex"),
+            swap64: s64.toString("hex"),
+            wideHexLength: wideHex.length,
+            wideHexRound: Uint8Array.fromHex(wideHex).toHex() === wideHex,
+            wideBase64Round: Uint8Array.fromBase64(wide.toBase64()).toHex() === wideHex,
+            wideSwap16Round: wide16.toString("hex") === wideAgain.toString("hex"),
+            wideSwap32Round: wide32.toString("hex") === wideAgain.toString("hex"),
+            wideSwap64Round: wide64.toString("hex") === wideAgain.toString("hex"),
+            wideEdges: [wide[7], wide[8], wide[55], wide[56]],
+        };
+    "#,
+    );
+
+    assert_same(
+        &value(&outcome),
+        &json!({
+            "copyLength": 2,
+            "copyHoles": true,
+            "sorted": "acbd",
+            "thrown": "RangeError",
+            "original": "3,1,2",
+            "mapSeen": "a,c,d",
+            "mapSize": 3,
+            "mapHasB": false,
+            "mapGetD": 4,
+            "churnSize": 7,
+            "churnK4": 99,
+            "churnK2": false,
+            "churnK0": true,
+            "setSeen": "1,3,4",
+            "setSize": 3,
+            "setHas2": false,
+            "setHas4": true,
+            "assignX": 14,
+            "assignY": 1,
+            "assignSeen": 1,
+            "fill": "0,0,7,7,7,0,0,0",
+            "bufHex": "00ababab00000000",
+            "hex": "deadbeef",
+            "b64": "aGVsbG8=",
+            "bufferHex": "68656c6c6f",
+            "bufferBase64": "aGVsbG8=",
+            "bufferFromHex": "deadbeef",
+            "bufferFromBase64": "hello",
+            "swap16": "02010403",
+            "swap32": "0403020108070605",
+            "swap64": "0807060504030201100f0e0d0c0b0a09",
+            "wideHexLength": 128,
+            "wideHexRound": true,
+            "wideBase64Round": true,
+            "wideSwap16Round": true,
+            "wideSwap32Round": true,
+            "wideSwap64Round": true,
+            "wideEdges": [7, 255, 255, 56],
+        }),
+    );
+}
