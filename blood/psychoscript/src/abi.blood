@@ -31,31 +31,45 @@ priv fn abi_write_out(src: [u8], mut out: [u8]) -> i64 {
     let need: u64 = src.len
     if need > std.i64.MAX.to_u64() { return PS_ERR_OVERFLOW }
     let count: u64 = if need < out.len { need } else { out.len }
-    let i: u64 = 0
-    while i < count {
-        out[i] = src[i]
-        i += 1
-    }
+    abi_copy_bytes(mut out, src, count)
     need.to_i64()
 }
 
+/// Copies `src[0..count]` over `dst[0..count]` a word at a time: whole `u64` moves in the body and a
+/// single overlapping word for a tail under eight bytes, so a 1 MiB envelope costs ~131k moves
+/// instead of a million byte stores. Both slices hold at least `count` bytes, so no move crosses
+/// either end, and every move is a safe `std.bytes` intrinsic.
+@inline
+@overflow(wrap)
+priv fn abi_copy_bytes(mut dst: [u8], src: [u8], count: u64) {
+    if count >= 8u64 {
+        let tail: u64 = count - 8u64
+        let i: u64 = 0u64
+        while i <= tail {
+            std.bytes.store_u64_le_slice(mut dst, i, std.bytes.load_u64_le(src, i))
+            i += 8u64
+        }
+        std.bytes.store_u64_le_slice(mut dst, tail, std.bytes.load_u64_le(src, tail))
+    } else {
+        let i: u64 = 0u64
+        while i < count {
+            dst[i] = src[i]
+            i += 1u64
+        }
+    }
+}
+
 /// The owned UTF-8 text of `src`, or `.None` when the bytes are not valid UTF-8.
+///
+/// `to_str_view` validates and copies in one pass, so the check and the conversion share a single
+/// scan of the bytes; an `is_valid_utf8` guard first would walk every byte twice for one answer.
 priv fn abi_text(src: [u8]) -> Option<str> {
-    if !std.bytes.is_valid_utf8(src) { return .None }
     let s: str = try {
         std.bytes.to_str_view(src)?
     } catch {
         std.Malformed { .. } => return .None,
     };
     .Some(s)
-}
-
-/// The text of `src` for a call that already validated it, or `""` (which every caller refuses).
-priv fn abi_text_or(src: [u8]) -> str {
-    match abi_text(src) {
-        .Some(value) => value,
-        .None => "",
-    }
 }
 
 /// Puts the runtime back on `handle`; `false` means the handle was closed while it was taken.
@@ -126,37 +140,52 @@ priv fn abi_apply_translate(mut held: PsRuntime, functions_mode: u32, promises_m
 }
 
 priv fn abi_register_host_fn(mut held: PsRuntime, name: [u8], arity: u32, flags: u32, cb_fn: u64, user_data: u64) -> i32 needs { std.sys.Clock, std.sys.Time } {
-    if !std.bytes.is_valid_utf8(name) { return PS_ERR_ARG.to_i32() }
-    let s: str = abi_text_or(name)
+    let s: str = match abi_text(name) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG.to_i32(),
+    }
     if s.len == 0u64 { return PS_ERR_ARG.to_i32() }
     rt_register_host_fn(mut held, s, arity, flags, cb_fn, user_data)
     0i32
 }
 
 priv fn abi_register_namespace(mut held: PsRuntime, name: [u8], keys_cb: u64, resolve_cb: u64, call_cb: u64, user_data: u64) -> i32 needs { std.sys.Clock, std.sys.Time } {
-    if !std.bytes.is_valid_utf8(name) { return PS_ERR_ARG.to_i32() }
-    let s: str = abi_text_or(name)
+    let s: str = match abi_text(name) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG.to_i32(),
+    }
     if s.len == 0u64 { return PS_ERR_ARG.to_i32() }
     rt_register_namespace(mut held, s, keys_cb, resolve_cb, call_cb, user_data)
     0i32
 }
 
 priv fn abi_set_bindings(mut held: PsRuntime, json: [u8]) -> i32 needs { std.sys.Clock, std.sys.Time } {
-    if !std.bytes.is_valid_utf8(json) { return PS_ERR_ARG.to_i32() }
-    let s: str = abi_text_or(json)
+    let s: str = match abi_text(json) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG.to_i32(),
+    }
     rt_set_bindings_json(mut held, s)
     0i32
 }
 
 /// Writes the runtime's current outcome envelope into `out_buf` and answers its byte length.
+///
+/// The stored envelope is copied straight from `last_outcome_json` into the caller's buffer:
+/// `rt_outcome_envelope` answers an owned `str`, so routing through it clones the whole envelope
+/// (megabytes for a large result) only for `abi_write_out` to read it once. The blank outcome that
+/// precedes the first run has no JSON text banked yet, and only that path builds it.
 priv fn abi_outcome_out(held: PsRuntime, mut out_buf: [u8]) -> i64 needs { std.sys.Clock, std.sys.Time } {
-    let envelope: str = rt_outcome_envelope(held)
-    abi_write_out(envelope, mut out_buf)
+    if held.last_outcome_json.len > 0u64 {
+        return abi_write_out(held.last_outcome_json, mut out_buf)
+    }
+    abi_write_out(diag_outcome_to_json(held.last_outcome.clone()), mut out_buf)
 }
 
 priv fn abi_eval(mut held: PsRuntime, source: [u8], mut out_buf: [u8]) -> i64 needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
-    if !std.bytes.is_valid_utf8(source) { return PS_ERR_ARG }
-    let s: str = abi_text_or(source)
+    let s: str = match abi_text(source) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
     let ran: OutcomeData = rt_eval(mut held, s)
     let _ = ran
     abi_outcome_out(held, mut out_buf)
@@ -171,16 +200,20 @@ priv fn abi_eval_compiled(mut held: PsRuntime, prog_id: u32, mut out_buf: [u8]) 
 }
 
 priv fn abi_eval_resumable(mut held: PsRuntime, source: [u8], mut out_buf: [u8]) -> i64 needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
-    if !std.bytes.is_valid_utf8(source) { return PS_ERR_ARG }
-    let s: str = abi_text_or(source)
+    let s: str = match abi_text(source) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
     let ran: OutcomeData = rt_eval_resumable(mut held, s)
     let _ = ran
     abi_outcome_out(held, mut out_buf)
 }
 
 priv fn abi_compile(mut held: PsRuntime, source: [u8]) -> i64 needs { std.sys.Clock, std.sys.Time } {
-    if !std.bytes.is_valid_utf8(source) { return PS_ERR_ARG }
-    let s: str = abi_text_or(source)
+    let s: str = match abi_text(source) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
     let compiled: Result<u32, Diagnostic> = rt_compile(mut held, s)
     match compiled {
         .Ok(prog_id) => prog_id.to_i64(),
@@ -194,16 +227,28 @@ priv fn abi_pending(held: PsRuntime, mut out_buf: [u8]) -> i64 needs { std.sys.C
 }
 
 priv fn abi_resume(mut held: PsRuntime, call_id: u64, is_err: u32, err_kind: [u8], val_json: [u8], mut out_buf: [u8]) -> i64 needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
-    if !std.bytes.is_valid_utf8(err_kind) { return PS_ERR_ARG }
-    if !std.bytes.is_valid_utf8(val_json) { return PS_ERR_ARG }
-    let kind: str = abi_text_or(err_kind)
-    let json: str = abi_text_or(val_json)
+    let kind: str = match abi_text(err_kind) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
+    let json: str = match abi_text(val_json) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
     let ran: OutcomeData = rt_resume_call(mut held, call_id, is_err != 0u32, kind, json)
     let _ = ran
     abi_outcome_out(held, mut out_buf)
 }
 
-priv fn abi_snapshot_out(held: PsRuntime, mut out_buf: [u8]) -> i64 needs { std.sys.Clock, std.sys.Time } {
+/// Writes the active run's snapshot, after flushing the heap's inline promise reactions back into
+/// `PromiseObj.reactions`: `snapshot.blood` serializes `reactions` and nothing else, so a pending
+/// promise whose one dependent still sits in `Heap.prom_r0` would otherwise lose that dependent,
+/// its handlers and its derived promise across a snapshot. The flush is skipped when there is no
+/// active run, because `rt_snapshot_to_bytes` refuses that runtime before reading the heap.
+priv fn abi_snapshot_out(mut held: PsRuntime, mut out_buf: [u8]) -> i64 needs { std.sys.Clock, std.sys.Time } {
+    if held.has_active_vm {
+        heap_flush_prom_r0(mut held.active_vm.heap)
+    }
     let snap: Result<Vec<u8>, str> = rt_snapshot_to_bytes(held)
     match snap {
         .Ok(bytes) => abi_write_out(bytes, mut out_buf),
@@ -220,28 +265,38 @@ priv fn abi_snapshot_in(mut held: PsRuntime, snap: [u8]) -> i32 needs { std.sys.
 }
 
 priv fn abi_session_start(mut held: PsRuntime, source: [u8], mut out_buf: [u8]) -> i64 needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
-    if !std.bytes.is_valid_utf8(source) { return PS_ERR_ARG }
-    let s: str = abi_text_or(source)
+    let s: str = match abi_text(source) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
     let ran: OutcomeData = rt_session_start(mut held, s)
     let _ = ran
     abi_outcome_out(held, mut out_buf)
 }
 
 priv fn abi_session_call(mut held: PsRuntime, name: [u8], args_json: [u8], mut out_buf: [u8]) -> i64 needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
-    if !std.bytes.is_valid_utf8(name) { return PS_ERR_ARG }
-    if !std.bytes.is_valid_utf8(args_json) { return PS_ERR_ARG }
-    let fn_name: str = abi_text_or(name)
-    let json: str = abi_text_or(args_json)
+    let fn_name: str = match abi_text(name) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
+    let json: str = match abi_text(args_json) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
     let ran: OutcomeData = rt_session_call(mut held, fn_name, json)
     let _ = ran
     abi_outcome_out(held, mut out_buf)
 }
 
 priv fn abi_session_module(mut held: PsRuntime, name: [u8], source: [u8], mut out_buf: [u8]) -> i64 needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
-    if !std.bytes.is_valid_utf8(name) { return PS_ERR_ARG }
-    if !std.bytes.is_valid_utf8(source) { return PS_ERR_ARG }
-    let module_name: str = abi_text_or(name)
-    let s: str = abi_text_or(source)
+    let module_name: str = match abi_text(name) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
+    let s: str = match abi_text(source) {
+        .Some(value) => value,
+        .None => return PS_ERR_ARG,
+    }
     let ran: OutcomeData = rt_session_eval_module(mut held, module_name, s)
     let _ = ran
     abi_outcome_out(held, mut out_buf)
@@ -422,7 +477,7 @@ fn ps_runtime_snapshot_to_bytes(rt: u64, mut out_buf: [u8]) -> i64 {
         .Some(value) => value,
         .None => return PS_ERR_HANDLE,
     }
-    let code: i64 = provide { PsHostAbi, std.sys.SystemClock, std.sys.SystemTime } { abi_snapshot_out(held, mut out_buf) }
+    let code: i64 = provide { PsHostAbi, std.sys.SystemClock, std.sys.SystemTime } { abi_snapshot_out(mut held, mut out_buf) }
     abi_finish_i64(rt, move held, code)
 }
 

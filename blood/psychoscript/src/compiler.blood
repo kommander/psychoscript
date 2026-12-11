@@ -117,10 +117,43 @@ namespace ps;
 // Modules
 //   OP_IMPORT a=sourceStrId [] -> [namespace]; a=0xFFFFFFFF [specifier] -> [promise]
 //
-// Fused loop ops
-//   OP_INC_LOCAL a=slot          locals[a] = locals[a] + 1
+// Fused local ops (exactly what the long form does, in one instruction)
+//   OP_INC_LOCAL a=slot          locals[a] = locals[a] + 1   (ops_add when not a number)
+//   OP_DEC_LOCAL a=slot          locals[a] = locals[a] - 1
+//   OP_ADD_LOCAL_I a=slot b=k    locals[a] = locals[a] + k   (k is an i32)
+//   OP_SUB_LOCAL_I a=slot b=k    locals[a] = locals[a] - k
 //   OP_FOR_LOOP_LT a=slot b=exit pop the bound; jump to `exit` when locals[a] >= bound
 //   OP_FOR_LOOP_LE a=slot b=exit the same with >
+//   OP_ADD_I a=k   [v] -> [v + k]     OP_MUL_I a=k  [v] -> [v * k]
+//   OP_MOD_I a=k   [v] -> [v % k]     OP_SUB_I a=k  [v] -> [v - k]
+//   OP_DIV_I a=k   [v] -> [v / k]     OP_MUL_CONST a=const  [v] -> [v * consts[a]]
+//   OP_ADD_LOCAL a=slot          locals[a] = locals[a] + pop()  (add or string append)
+//   OP_LOCAL_SUB_I a=slot b=k    push locals[a] - k
+//   OP_LOCAL_MUL_I a=slot b=k    push locals[a] * k
+//   OP_ARITH_LOCAL_R a=BC_ARITH_* b=slot   [v] -> [v op locals[slot]]
+//   OP_ARITH_LOCAL_L a=BC_ARITH_* b=slot   [v] -> [locals[slot] op v]
+//   OP_LOCAL_STORE a=BC_LSTORE_* | (dst << 8) | (src1 << 20) b=src2 slot or i32
+//                                locals[dst] = locals[src1] op locals[b], no stack traffic
+//
+// Fused returns (each arm returns its own value; no shared epilogue)
+//   a conditional test splits the return, so `n < 2 ? n : f(n - 1)` spends two
+//   instructions on the base case: the fused jump, then `OP_RETURN_LOCAL`
+//
+// Fused reads and calls (each the exact value the long form pushes)
+//   OP_GET_PROP_LOCAL a=StrId b=slot | (ic << 16)   locals[slot][StrId], inline-cached
+//   OP_GET_ELEM_K a=arr b=index                 push locals[arr][index]
+//   OP_GET_ELEM_LOCAL_OFF a=arr | (idx << 16) b=off
+//   OP_GET_ELEM_SCALE_OFF a=arr | (idx << 16) b=scale | (off << 16)
+//   OP_GET_ELEM_STRIDE    a=arr | (i << 16)   b=stride | (j << 16)
+//   OP_CALL_LOCAL_1 a=slot      [arg] -> [result]   locals[a](arg), this=undefined
+//   OP_CALL_UPVAL_1 a=upvalue   [arg] -> [result]   upvalues[a](arg), this=undefined
+//   OP_RETURN_LOCAL a=slot      return locals[a]
+//
+// Fused jumps (the target is operand `b`)
+//   OP_JUMP_UNLESS_LOCAL_I a=slot | (BC_CMP_* << 16) | (imm_i8 << 24) b=target
+//   OP_JUMP_IF_FALSE_LT_LOCAL / _LE_LOCAL a=slot1 | (slot2 << 16) b=target
+//   OP_FOR_LOOP_LT_K / _LE_K   a=idx | (body << 16) b=limit  idx += 1, loop while idx < / <= limit
+//   OP_FOR_LOOP_LT_FUSED / _LE_FUSED a=idx | (lim << 16) b=body  the same with a slot limit
 //
 // ---------------------------------------------------------------------------
 // Deliberate limits (each keeps behaviour identical for ordinary programs)
@@ -220,9 +253,36 @@ const COMP_TAG_STATIC: u64 = 5u64
 const COMP_TAG_FIELD_32: u32  = 4u32
 const COMP_TAG_STATIC_32: u32 = 5u32
 
+/// The element-index shapes the fused element ops take (`OP_GET_ELEM_K`,
+/// `OP_GET_ELEM_LOCAL_OFF`, `OP_GET_ELEM_SCALE_OFF`, `OP_GET_ELEM_STRIDE` and their
+/// store forms). Anything else keeps the general `OP_GET_ELEM` / `OP_SET_ELEM` path.
+const COMP_ELEM_NONE: u8      = 0u8
+const COMP_ELEM_K: u8         = 1u8
+const COMP_ELEM_LOCAL_OFF: u8 = 2u8
+const COMP_ELEM_SCALE_OFF: u8 = 3u8
+const COMP_ELEM_STRIDE: u8    = 4u8
+
+/// Marks a jump-patch handle whose target lives in operand `b`. The fused jumps keep
+/// their target there; `OP_JUMP_IF_FALSE` keeps it in `a`.
+const COMP_PATCH_B: u32 = 0x8000_0000u32
+
 // ---------------------------------------------------------------------------
 // Compiler state
 // ---------------------------------------------------------------------------
+
+/// One recognised `arr[key]` index shape.
+copy struct ElemKey {
+    /// `COMP_ELEM_*`, or `COMP_ELEM_NONE` when the expression takes the general path.
+    kind: u8
+    /// The constant index, or the index local.
+    slot: u32
+    /// The `scale` of `idx * scale + offset`, or the `stride` of `i * stride + j`.
+    scale: u32
+    /// The `off` of `idx + off` and of `idx * scale + off`.
+    offset: u32
+    /// The row local of `i * stride + j`.
+    row: u32
+}
 
 /// One local binding of the frame being compiled.
 copy struct LocalVar {
@@ -232,6 +292,16 @@ copy struct LocalVar {
     lexical: bool
     is_const: bool
     is_cell: bool
+    /// The declaration's own store has run, so a read cannot be inside its dead zone.
+    initialized: bool
+    /// Declared in a `switch` body, where another case can jump over that store.
+    switch_bound: bool
+    /// Every store so far has kept a number in the slot, so the fused integer
+    /// arithmetic is exact instead of falling back to `ops_add` on a non-number.
+    num_ok: bool
+    /// A `const` bound to a numeric literal: a read can push the literal instead.
+    has_const_num: bool
+    const_num: f64
 }
 
 /// One open block scope: the `locals` length at entry.
@@ -308,6 +378,11 @@ struct Comp {
     chain_pcs: Vec<u32>
     hoisted: Vec<u32>
     pending_labels: Vec<u32>
+    /// Bindings whose own initializer is being compiled and whose initializer is the
+    /// function expression being compiled: `(level << 32) | local index`. A closure
+    /// made there can only be called once the binding's store has run, so its calls
+    /// may skip the dead-zone check.
+    inits: Vec<u64>
     failed: bool
     error: Diagnostic
     /// Instructions this program may emit, and how many it has emitted.
@@ -520,6 +595,8 @@ priv fn comp_declare_at(mut c: Comp, name: u32, kind: u8, lexical: bool, is_cons
     }
     let slot: u32 = c.fns[f].next_slot
     c.fns[f].next_slot = slot + 1u32
+    // A lexical binding starts uninitialised (`OP_UNINIT`); everything else is
+    // already there when the frame starts.
     c.fns[f].locals.push(LocalVar {
         name: name
         slot: slot
@@ -527,6 +604,11 @@ priv fn comp_declare_at(mut c: Comp, name: u32, kind: u8, lexical: bool, is_cons
         lexical: lexical
         is_const: is_const
         is_cell: cell
+        initialized: lexical == false
+        switch_bound: false
+        num_ok: false
+        has_const_num: false
+        const_num: 0.0f64
     })
     slot
 }
@@ -549,6 +631,11 @@ priv fn comp_declare_slot(mut c: Comp, name: u32, kind: u8, lexical: bool, is_co
         lexical: lexical
         is_const: is_const
         is_cell: cell
+        initialized: true
+        switch_bound: false
+        num_ok: false
+        has_const_num: false
+        const_num: 0.0f64
     })
     slot
 }
@@ -636,29 +723,7 @@ priv fn comp_upval_for(mut c: Comp, own: u32, slot: u32) -> u32 {
 priv fn comp_load_name(mut c: Comp, name: u32, pos: u32) {
     let hit: RefHit = comp_find(c, name)
     if hit.found {
-        let lv: LocalVar = c.fns[hit.level].locals[hit.li]
-        if hit.level == c.cur_fn {
-            if lv.is_cell {
-                if lv.lexical {
-                    comp_emit(mut c, OP_GET_CELL_CHK, lv.slot, 0u32, pos)
-                } else {
-                    comp_emit(mut c, OP_GET_CELL, lv.slot, 0u32, pos)
-                }
-            } else {
-                if lv.lexical {
-                    comp_emit(mut c, OP_GET_LOCAL_CHK, lv.slot, 0u32, pos)
-                } else {
-                    comp_emit(mut c, OP_GET_LOCAL, lv.slot, 0u32, pos)
-                }
-            }
-            return
-        }
-        let uv: u32 = comp_upval_for(mut c, hit.level, lv.slot)
-        if lv.lexical {
-            comp_emit(mut c, OP_GET_UPVAL_CHK, uv, 0u32, pos)
-        } else {
-            comp_emit(mut c, OP_GET_UPVAL, uv, 0u32, pos)
-        }
+        comp_load_hit(mut c, hit, pos)
         return
     }
     let i: u32 = 0u32
@@ -1231,7 +1296,7 @@ priv fn comp_throw_unsupported(mut c: Comp, mut strs: StrTable, name: str, pos: 
 // ---------------------------------------------------------------------------
 
 /// Declares every name a pattern binds, emitting the block-entry `OP_UNINIT`.
-priv fn comp_declare_pat(mut c: Comp, a: AstArena, mut strs: StrTable, pid: u32, kind: u8, lexical: bool, is_const: bool) {
+priv fn comp_declare_pat(mut c: Comp, a: AstArena, mut strs: StrTable, pid: u32, kind: u8, lexical: bool, is_const: bool, tdz: bool) {
     if pid == AST_NONE { return }
     let f: u32 = c.cur_fn
     let key: u64 = c.fns[f].key
@@ -1240,7 +1305,7 @@ priv fn comp_declare_pat(mut c: Comp, a: AstArena, mut strs: StrTable, pid: u32,
         let nm: u32 = str_intern(mut strs, a.pats[pid].str_val)
         let cell: bool = comp_is_captured(c, key, nm)
         let slot: u32 = comp_declare(mut c, nm, kind, lexical, is_const, cell)
-        if lexical {
+        if lexical && tdz {
             comp_init_uninit(mut c, slot, cell)
         }
         return
@@ -1250,7 +1315,7 @@ priv fn comp_declare_pat(mut c: Comp, a: AstArena, mut strs: StrTable, pid: u32,
         let len: u32 = a.pats[pid].b
         let i: u32 = 0u32
         while i < len {
-            comp_declare_pat(mut c, a, mut strs, a.id_pool[start + i], kind, lexical, is_const)
+            comp_declare_pat(mut c, a, mut strs, a.id_pool[start + i], kind, lexical, is_const, tdz)
             i = i + 1u32
         }
         return
@@ -1260,17 +1325,17 @@ priv fn comp_declare_pat(mut c: Comp, a: AstArena, mut strs: StrTable, pid: u32,
         let len: u32 = a.pats[pid].b
         let i: u32 = 0u32
         while i < len {
-            comp_declare_pat(mut c, a, mut strs, a.props[start + i].val_expr, kind, lexical, is_const)
+            comp_declare_pat(mut c, a, mut strs, a.props[start + i].val_expr, kind, lexical, is_const, tdz)
             i = i + 1u32
         }
         return
     }
     if k == PAT_ASSIGN {
-        comp_declare_pat(mut c, a, mut strs, a.pats[pid].a, kind, lexical, is_const)
+        comp_declare_pat(mut c, a, mut strs, a.pats[pid].a, kind, lexical, is_const, tdz)
         return
     }
     if k == PAT_REST {
-        comp_declare_pat(mut c, a, mut strs, a.pats[pid].a, kind, lexical, is_const)
+        comp_declare_pat(mut c, a, mut strs, a.pats[pid].a, kind, lexical, is_const, tdz)
     }
 }
 
@@ -1287,11 +1352,17 @@ priv fn comp_bind_name(mut c: Comp, mut strs: StrTable, name: str, mode: u8, fre
         comp_throw_const(mut c, mut strs, pos)
         return
     }
-    if mode == COMP_BIND_ASSIGN && lv.lexical {
+    if mode == COMP_BIND_ASSIGN && lv.lexical && comp_chk_elided(c, hit) == false {
         comp_load_hit(mut c, hit, pos)
         comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
     }
     if hit.level == c.cur_fn {
+        // A store ends the binding's dead zone and can put anything in the slot.
+        c.fns[hit.level].locals[hit.li].num_ok = false
+        c.fns[hit.level].locals[hit.li].has_const_num = false
+        if mode == COMP_BIND_DECL {
+            c.fns[hit.level].locals[hit.li].initialized = true
+        }
         if fresh && lv.is_cell {
             comp_emit(mut c, OP_SET_LOCAL, lv.slot, 0u32, pos)
             comp_emit(mut c, OP_NEW_CELL, lv.slot, 0u32, pos)
@@ -1707,6 +1778,24 @@ priv fn comp_member_tail(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32,
     }
 }
 
+/// `local.prop` / `local[key]`: the base is a plain local, so the read names its slot
+/// and one instruction does the whole member access. False when the base is anything
+/// else, or when the index shape has no fused op, leaving the general path.
+priv fn comp_member_local(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) -> bool {
+    let pos: u32 = a.exprs[eid].pos
+    let arr: u32 = comp_small_local(c, a, mut strs, a.exprs[eid].a)
+    if arr == COMP_NONE { return false }
+    if a.exprs[eid].flag_a {
+        let key: ElemKey = comp_elem_key(c, a, mut strs, a.exprs[eid].b)
+        if key.kind == COMP_ELEM_NONE { return false }
+        comp_emit_elem_get(mut c, arr, key, pos)
+        return true
+    }
+    let atom: u32 = str_intern(mut strs, a.exprs[eid].str_val)
+    comp_emit(mut c, OP_GET_PROP_LOCAL, atom, arr, pos)
+    true
+}
+
 /// Compiles one node of an optional chain, one compile level deep.
 priv fn comp_chain(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32, keep: bool) {
     if eid == AST_NONE { return }
@@ -1738,6 +1827,9 @@ priv fn comp_chain_body(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32, 
         let obj: u32 = a.exprs[eid].a
         let is_super: bool = obj != AST_NONE && a.exprs[obj].kind == EXPR_SUPER
         if is_super == false {
+            // `local.prop` and `local[key]` read the base straight from its slot, so the
+            // push and the general member op both vanish.
+            if keep == false && comp_member_local(mut c, a, mut strs, eid) { return }
             comp_chain(mut c, a, mut strs, obj, false)
         }
         comp_member_tail(mut c, a, mut strs, eid, keep)
@@ -1805,6 +1897,8 @@ priv fn comp_call_core_body(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u
         comp_super_call(mut c, a, mut strs, eid)
         return
     }
+    // `f(x)` on a plain local or an upvalue: no receiver, no `OP_UNDEF`, no swap.
+    if comp_direct_call_1(mut c, a, mut strs, eid) { return }
     if ck == EXPR_MEMBER || ck == EXPR_OPT_MEMBER {
         comp_chain(mut c, a, mut strs, callee, true)
     } else {
@@ -1818,6 +1912,43 @@ priv fn comp_call_core_body(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u
     } else {
         comp_emit(mut c, OP_CALL, a.exprs[eid].d, 0u32, pos)
     }
+}
+
+/// `f(x)` where `f` is a plain local or an upvalue and `x` is an orderly argument: one
+/// instruction instead of a callee read, an `OP_UNDEF` receiver, a swap and the call.
+/// `this` is `undefined`, and the argument is evaluated first: `f` is a plain local (not
+/// a cell), so nothing the argument can reach assigns it, and the argument itself
+/// assigns nothing and calls nothing.
+priv fn comp_direct_call_1(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) -> bool {
+    let pos: u32 = a.exprs[eid].pos
+    let callee: u32 = a.exprs[eid].a
+    if callee == AST_NONE { return false }
+    if a.exprs[callee].kind != EXPR_IDENT { return false }
+    if a.exprs[eid].d != 1u32 { return false }
+    let arg: u32 = a.id_pool[a.exprs[eid].c]
+    if a.exprs[arg].kind == EXPR_SPREAD { return false }
+    if comp_orderly_expr(c, a, arg, 0u32) == false { return false }
+    let nm: u32 = str_intern(mut strs, a.exprs[callee].str_val)
+    let hit: RefHit = comp_find(c, nm)
+    if hit.found == false { return false }
+    let lv: LocalVar = c.fns[hit.level].locals[hit.li]
+    if hit.level == c.cur_fn {
+        // A local: `f` itself is in the slot (`f` captured by a closure is a cell and
+        // keeps the general path, which reads through `OP_GET_CELL`).
+        if lv.is_cell || lv.initialized == false || lv.switch_bound { return false }
+        comp_expr(mut c, a, mut strs, arg)
+        comp_emit(mut c, OP_CALL_LOCAL_1, lv.slot, 0u32, pos)
+        return true
+    }
+    // An upvalue: only immutable `const` bindings use OP_CALL_UPVAL_1; hoisted mutable
+    // `function` declarations keep OP_GET_UPVAL + OP_CALL. Its dead zone must be provably
+    // over, either because that frame's store has run or because the binding is being built.
+    if lv.is_const == false { return false }
+    if lv.lexical && lv.initialized == false && comp_bind_pending(c, hit) == false { return false }
+    let uv: u32 = comp_upval_for(mut c, hit.level, lv.slot)
+    comp_expr(mut c, a, mut strs, arg)
+    comp_emit(mut c, OP_CALL_UPVAL_1, uv, 0u32, pos)
+    true
 }
 
 /// `super(...)` in a derived constructor.
@@ -1929,18 +2060,41 @@ priv fn comp_is_logical_assign(op: u8) -> bool {
     op == TOK_AMPAMPEQ || op == TOK_PIPEPIPEEQ || op == TOK_QQEQ
 }
 
+/// True when a read of the resolved local `hit` needs no temporal-dead-zone check:
+/// the declaration's own store has already been compiled in this frame, and no
+/// `switch` case can jump over that store.
+///
+/// Straight-line top-level script code keeps the check: it runs once, and its bytecode
+/// is what a reader inspects to see the check on a `let`. Function and loop bodies —
+/// the code that repeats — read the plain `OP_GET_LOCAL`.
+priv fn comp_chk_elided(c: Comp, hit: RefHit) -> bool {
+    let lv: LocalVar = c.fns[hit.level].locals[hit.li]
+    if lv.initialized == false { return false }
+    if lv.switch_bound { return false }
+    let f: u32 = c.cur_fn
+    if c.fns[f].is_program && c.fns[f].loops.len() == 0u64 { return false }
+    true
+}
+
 /// Pushes the current value of a resolved binding.
 priv fn comp_load_hit(mut c: Comp, hit: RefHit, pos: u32) {
     let lv: LocalVar = c.fns[hit.level].locals[hit.li]
     if hit.level == c.cur_fn {
+        // A `const` bound to a numeric literal is that literal; the slot is not needed.
+        // `switch_bound` keeps the slot read so another case's jump still throws.
+        if lv.has_const_num && lv.is_cell == false && lv.switch_bound == false {
+            comp_push_num(mut c, lv.const_num, pos)
+            return
+        }
+        let plain: bool = comp_chk_elided(c, hit)
         if lv.is_cell {
-            if lv.lexical {
+            if lv.lexical && plain == false {
                 comp_emit(mut c, OP_GET_CELL_CHK, lv.slot, 0u32, pos)
             } else {
                 comp_emit(mut c, OP_GET_CELL, lv.slot, 0u32, pos)
             }
         } else {
-            if lv.lexical {
+            if lv.lexical && plain == false {
                 comp_emit(mut c, OP_GET_LOCAL_CHK, lv.slot, 0u32, pos)
             } else {
                 comp_emit(mut c, OP_GET_LOCAL, lv.slot, 0u32, pos)
@@ -1960,11 +2114,419 @@ priv fn comp_load_hit(mut c: Comp, hit: RefHit, pos: u32) {
 priv fn comp_store_hit(mut c: Comp, hit: RefHit, pos: u32) {
     let lv: LocalVar = c.fns[hit.level].locals[hit.li]
     if hit.level == c.cur_fn {
+        // The slot may now hold anything, so the number-only fast paths stop applying.
+        c.fns[hit.level].locals[hit.li].num_ok = false
         comp_store_slot(mut c, lv.slot, lv.is_cell, pos)
         return
     }
     let uv: u32 = comp_upval_for(mut c, hit.level, lv.slot)
     comp_emit(mut c, OP_SET_UPVAL, uv, 0u32, pos)
+}
+
+// ---------------------------------------------------------------------------
+// Literal facts: what the compiler knows before the program runs
+// ---------------------------------------------------------------------------
+
+/// `x` as the one-word `i32` operand of a fused op, when it round-trips exactly.
+/// `-0` is refused so it keeps its sign through `OP_CONST`.
+priv fn comp_fit_i32(x: f64) -> Option<i32> {
+    if val_is_neg_zero(x) { return .None }
+    let iv: i32 = val_to_int32(x)
+    if iv.to_f64() == x { return .Some(iv) }
+    .None
+}
+
+/// The `i32` an expression is as a literal: a number literal (a negated one too), or a
+/// read of a `const` bound to a numeric literal in this frame.
+priv fn comp_int_lit(c: Comp, a: AstArena, mut strs: StrTable, eid: u32) -> Option<i32> {
+    if eid == AST_NONE { return .None }
+    let k: u8 = a.exprs[eid].kind
+    if k == EXPR_NUM { return comp_fit_i32(a.exprs[eid].num_val) }
+    if k == EXPR_UNARY {
+        if a.exprs[eid].op != TOK_MINUS { return .None }
+        let inner: u32 = a.exprs[eid].a
+        if inner == AST_NONE { return .None }
+        if a.exprs[inner].kind != EXPR_NUM { return .None }
+        return comp_fit_i32(-a.exprs[inner].num_val)
+    }
+    if k != EXPR_IDENT { return .None }
+    let nm: u32 = str_intern(mut strs, a.exprs[eid].str_val)
+    let hit: RefHit = comp_find(c, nm)
+    if hit.found == false { return .None }
+    if hit.level != c.cur_fn { return .None }
+    let lv: LocalVar = c.fns[hit.level].locals[hit.li]
+    if lv.has_const_num == false || lv.is_cell { return .None }
+    comp_fit_i32(lv.const_num)
+}
+
+/// The value of `l op r` when both sides are number literals. The arithmetic is the
+/// same IEEE arithmetic the VM does, so the folded constant is the value it would push.
+priv fn comp_fold_num(a: AstArena, l: u32, r: u32, op: u8) -> Option<f64> {
+    if l == AST_NONE || r == AST_NONE { return .None }
+    if a.exprs[l].kind != EXPR_NUM { return .None }
+    if a.exprs[r].kind != EXPR_NUM { return .None }
+    let x: f64 = a.exprs[l].num_val
+    let y: f64 = a.exprs[r].num_val
+    if op == TOK_PLUS { return .Some(x + y) }
+    if op == TOK_MINUS { return .Some(x - y) }
+    if op == TOK_STAR { return .Some(x * y) }
+    if op == TOK_SLASH { return .Some(x / y) }
+    if op == TOK_PERCENT { return .Some(x % y) }
+    .None
+}
+
+/// True when `eid` reads the same local `hit` names.
+priv fn comp_is_same_local(c: Comp, a: AstArena, mut strs: StrTable, eid: u32, hit: RefHit) -> bool {
+    if eid == AST_NONE { return false }
+    if a.exprs[eid].kind != EXPR_IDENT { return false }
+    let nm: u32 = str_intern(mut strs, a.exprs[eid].str_val)
+    let other: RefHit = comp_find(c, nm)
+    if other.found == false { return false }
+    other.level == hit.level && other.li == hit.li
+}
+
+/// Emits `l <op> k` with the literal fused into the opcode. The fused ops reach the
+/// same `ops_add`/`ops_mul`/`ops_sub`/`ops_div`/`ops_mod` fallbacks, so a string or an
+/// object operand behaves exactly as the long form does.
+priv fn comp_emit_imm_binop(mut c: Comp, a: AstArena, mut strs: StrTable, op: u8, r: u32, pos: u32) -> bool {
+    // A float literal that is no exact `i32` (`i * 0.5`, `i * 0.001`) rides in the
+    // constant pool instead, so the multiply is still one dispatch.
+    if op == TOK_STAR && r != AST_NONE && a.exprs[r].kind == EXPR_NUM {
+        let x: f64 = a.exprs[r].num_val
+        if comp_fit_i32(x) is .None && val_is_neg_zero(x) == false {
+            let at: u32 = c.prog.consts.len().to_u32()
+            c.prog.consts.push(val_num(x))
+            comp_emit(mut c, OP_MUL_CONST, at, 0u32, pos)
+            return true
+        }
+    }
+    if op != TOK_PLUS && op != TOK_MINUS && op != TOK_STAR && op != TOK_SLASH && op != TOK_PERCENT { return false }
+    let lit: Option<i32> = comp_int_lit(c, a, mut strs, r)
+    if lit is .None { return false }
+    let k: i32 = if lit is .Some(v) { v } else { 0i32 }
+    if op == TOK_PLUS {
+        comp_emit(mut c, OP_ADD_I, k.to_u32(), 0u32, pos)
+    } else if op == TOK_MINUS {
+        comp_emit(mut c, OP_SUB_I, k.to_u32(), 0u32, pos)
+    } else if op == TOK_STAR {
+        comp_emit(mut c, OP_MUL_I, k.to_u32(), 0u32, pos)
+    } else if op == TOK_SLASH {
+        // `x / 0` is `Infinity` or `NaN`: the fused divide only takes a real divisor.
+        if k == 0i32 { return false }
+        comp_emit(mut c, OP_DIV_I, k.to_u32(), 0u32, pos)
+    } else {
+        comp_emit(mut c, OP_MOD_I, k.to_u32(), 0u32, pos)
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Fused operands: plain locals, small constants, element keys and fused jumps
+// ---------------------------------------------------------------------------
+
+/// The `BC_ARITH_*` kind of an arithmetic operator, or `COMP_NONE` for any other.
+priv fn comp_arith_kind(op: u8) -> u32 {
+    if op == TOK_PLUS { return BC_ARITH_ADD }
+    if op == TOK_MINUS { return BC_ARITH_SUB }
+    if op == TOK_STAR { return BC_ARITH_MUL }
+    if op == TOK_SLASH { return BC_ARITH_DIV }
+    if op == TOK_PERCENT { return BC_ARITH_MOD }
+    COMP_NONE
+}
+
+/// The `BC_LSTORE_*` kind of an arithmetic operator, or `COMP_NONE` for any other. The
+/// immediate forms sit exactly `BC_LSTORE_ADD_I - BC_LSTORE_ADD` above the slot forms.
+priv fn comp_lstore_kind(op: u8) -> u32 {
+    if op == TOK_PLUS { return BC_LSTORE_ADD }
+    if op == TOK_MINUS { return BC_LSTORE_SUB }
+    if op == TOK_STAR { return BC_LSTORE_MUL }
+    if op == TOK_SLASH { return BC_LSTORE_DIV }
+    if op == TOK_PERCENT { return BC_LSTORE_MOD }
+    COMP_NONE
+}
+
+/// The `OP_LOCAL_STORE` store-and-combine: `dst = locals[src1] op <b>`, where `b` is a
+/// slot for the `BC_LSTORE_ADD`..`_MOD` kinds and an `i32` immediate for the `_I` kinds.
+priv fn comp_emit_lstore(mut c: Comp, kind: u32, dst: u32, src1: u32, src2: u32, pos: u32) {
+    comp_emit(mut c, OP_LOCAL_STORE, kind | (dst << 8u32) | (src1 << 20u32), src2, pos)
+}
+
+/// The `BC_CMP_*` kind of `<`, `<=`, `>` and `>=`; `BC_CMP_LT` for anything else.
+priv fn comp_cmp_kind(op: u8) -> u32 {
+    if op == TOK_LE { return BC_CMP_LE }
+    if op == TOK_GT { return BC_CMP_GT }
+    if op == TOK_GE { return BC_CMP_GE }
+    BC_CMP_LT
+}
+
+/// The slot of a local this frame reads straight from the frame stack: not a cell (so no
+/// closure shares it), past its declaration's store (so no dead zone), and not a `switch`
+/// binding another case can jump over. `COMP_NONE` when `eid` is not such a read.
+priv fn comp_plain_local(c: Comp, a: AstArena, mut strs: StrTable, eid: u32) -> u32 {
+    if eid == AST_NONE { return COMP_NONE }
+    if a.exprs[eid].kind != EXPR_IDENT { return COMP_NONE }
+    let nm: u32 = str_intern(mut strs, a.exprs[eid].str_val)
+    let hit: RefHit = comp_find(c, nm)
+    if hit.found == false { return COMP_NONE }
+    if hit.level != c.cur_fn { return COMP_NONE }
+    let lv: LocalVar = c.fns[hit.level].locals[hit.li]
+    if lv.is_cell || lv.initialized == false || lv.switch_bound { return COMP_NONE }
+    lv.slot
+}
+
+/// `comp_plain_local` when the slot fits a fused 16-bit operand.
+priv fn comp_small_local(c: Comp, a: AstArena, mut strs: StrTable, eid: u32) -> u32 {
+    let slot: u32 = comp_plain_local(c, a, mut strs, eid)
+    if slot >= 65536u32 { return COMP_NONE }
+    slot
+}
+
+/// `eid` as a non-negative constant no greater than `max`, or `COMP_NONE`.
+priv fn comp_u32_const(c: Comp, a: AstArena, mut strs: StrTable, eid: u32, max: u32) -> u32 {
+    let lit: Option<i32> = comp_int_lit(c, a, mut strs, eid)
+    if lit is .None { return COMP_NONE }
+    let v: i32 = if lit is .Some(x) { x } else { 0i32 }
+    if v < 0i32 { return COMP_NONE }
+    let u: u32 = v.to_u32()
+    if u > max { return COMP_NONE }
+    u
+}
+
+/// True when `eid` assigns nothing, updates nothing and calls nothing: literals,
+/// identifier and member reads, unary and binary operators, and their logical,
+/// conditional and comma combinations. A fused op may then evaluate it before it reads
+/// the plain local (or the element base) it folds into: a plain local is not a cell, so
+/// nothing `eid` can reach can change it, and no store is reordered past another.
+priv fn comp_orderly_expr(c: Comp, a: AstArena, eid: u32, depth: u32) -> bool {
+    if eid == AST_NONE { return true }
+    if depth > 64u32 { return false }
+    let k: u8 = a.exprs[eid].kind
+    if k == EXPR_NUM || k == EXPR_STR || k == EXPR_BOOL || k == EXPR_NULL { return true }
+    if k == EXPR_BIGINT || k == EXPR_THIS || k == EXPR_IDENT { return true }
+    if k == EXPR_UNARY {
+        if a.exprs[eid].op == TOK_KW_DELETE { return false }
+        return comp_orderly_expr(c, a, a.exprs[eid].a, depth + 1u32)
+    }
+    if k == EXPR_MEMBER {
+        if comp_orderly_expr(c, a, a.exprs[eid].a, depth + 1u32) == false { return false }
+        if a.exprs[eid].flag_a == false { return true }
+        return comp_orderly_expr(c, a, a.exprs[eid].b, depth + 1u32)
+    }
+    if k == EXPR_BINARY || k == EXPR_LOGICAL {
+        if comp_orderly_expr(c, a, a.exprs[eid].a, depth + 1u32) == false { return false }
+        return comp_orderly_expr(c, a, a.exprs[eid].b, depth + 1u32)
+    }
+    if k == EXPR_COND {
+        if comp_orderly_expr(c, a, a.exprs[eid].a, depth + 1u32) == false { return false }
+        if comp_orderly_expr(c, a, a.exprs[eid].b, depth + 1u32) == false { return false }
+        return comp_orderly_expr(c, a, a.exprs[eid].c, depth + 1u32)
+    }
+    if k == EXPR_SEQ {
+        let start: u32 = a.exprs[eid].c
+        let len: u32 = a.exprs[eid].d
+        let i: u32 = 0u32
+        while i < len {
+            if comp_orderly_expr(c, a, a.id_pool[start + i], depth + 1u32) == false { return false }
+            i = i + 1u32
+        }
+        return true
+    }
+    false
+}
+
+/// True when `eid` is a numeric constant: an `i32` literal, a negated one, a float
+/// literal, or a `const` bound to one.
+priv fn comp_is_num_const(c: Comp, a: AstArena, mut strs: StrTable, eid: u32) -> bool {
+    if eid == AST_NONE { return false }
+    let lit: Option<i32> = comp_int_lit(c, a, mut strs, eid)
+    if lit is .Some(_) { return true }
+    a.exprs[eid].kind == EXPR_NUM
+}
+
+/// True when `hit` is the binding whose own function-valued initializer is open on the
+/// compile stack. The closure it makes cannot run before that initializer's store, so a
+/// call through it needs no dead-zone check.
+priv fn comp_bind_pending(c: Comp, hit: RefHit) -> bool {
+    let key: u64 = (hit.level.to_u64() << 32u64) | hit.li.to_u64()
+    let n: u32 = c.inits.len().to_u32()
+    let i: u32 = 0u32
+    while i < n {
+        if c.inits[i] == key { return true }
+        i = i + 1u32
+    }
+    false
+}
+
+/// Points the jump behind `handle` at `target`, whichever operand carries its target.
+priv fn comp_patch_jump(mut c: Comp, handle: u32, target: u32) {
+    if (handle & COMP_PATCH_B) != 0u32 {
+        comp_patch_b(mut c, handle & 0x7fff_ffffu32, target)
+    } else {
+        comp_patch(mut c, handle, target)
+    }
+}
+
+/// Compiles the test `cond` as a jump taken when it is false, and returns its patch
+/// handle. A plain local compared with a small constant, or two plain locals compared
+/// with `<`/`<=`, becomes one fused jump instead of a read, a push, a compare and a jump.
+priv fn comp_jump_if_false(mut c: Comp, a: AstArena, mut strs: StrTable, cond: u32, pos: u32) -> u32 {
+    if cond != AST_NONE && a.exprs[cond].kind == EXPR_BINARY {
+        let op: u8 = a.exprs[cond].op
+        if op == TOK_LT || op == TOK_LE || op == TOK_GT || op == TOK_GE {
+            let l: u32 = a.exprs[cond].a
+            let r: u32 = a.exprs[cond].b
+            let kind: u32 = comp_cmp_kind(op)
+            let slot: u32 = comp_small_local(c, a, mut strs, l)
+            if slot != COMP_NONE {
+                let lit: Option<i32> = comp_int_lit(c, a, mut strs, r)
+                if lit is .Some(k) {
+                    if k >= -128i32 && k <= 127i32 {
+                        let packed: u32 = slot | ((kind & 0xffu32) << 16u32) | ((k.to_u32() & 0xffu32) << 24u32)
+                        let at: u32 = comp_emit_at(mut c, OP_JUMP_UNLESS_LOCAL_I, packed, COMP_NONE, pos)
+                        return at | COMP_PATCH_B
+                    }
+                }
+            }
+            // Two plain locals: `a > b` is `b < a` and `a >= b` is `b <= a`, down to the
+            // order the operands are coerced in, so the fused `<`/`<=` forms cover both.
+            let slot1: u32 = comp_small_local(c, a, mut strs, l)
+            let slot2: u32 = comp_small_local(c, a, mut strs, r)
+            if slot1 != COMP_NONE && slot2 != COMP_NONE {
+                let swapped: bool = kind == BC_CMP_GT || kind == BC_CMP_GE
+                let first: u32 = if swapped { slot2 } else { slot1 }
+                let second: u32 = if swapped { slot1 } else { slot2 }
+                let opf: u8 = if kind == BC_CMP_LE || kind == BC_CMP_GE { OP_JUMP_IF_FALSE_LE_LOCAL } else { OP_JUMP_IF_FALSE_LT_LOCAL }
+                let at: u32 = comp_emit_at(mut c, opf, first | (second << 16u32), COMP_NONE, pos)
+                return at | COMP_PATCH_B
+            }
+        }
+    }
+    comp_expr(mut c, a, mut strs, cond)
+    comp_jump(mut c, OP_JUMP_IF_FALSE, pos)
+}
+
+// ---------------------------------------------------------------------------
+// Element keys: the shapes the fused element ops take
+// ---------------------------------------------------------------------------
+
+/// The empty key.
+priv fn comp_elem_none() -> ElemKey {
+    ElemKey { kind: COMP_ELEM_NONE, slot: 0u32, scale: 0u32, offset: 0u32, row: 0u32 }
+}
+
+/// `mul` as `local * scale` in either order, with `off` added: a scaled element key.
+priv fn comp_elem_scaled(c: Comp, a: AstArena, mut strs: StrTable, mul: u32, off: u32) -> ElemKey {
+    if mul == AST_NONE { return comp_elem_none() }
+    if a.exprs[mul].kind != EXPR_BINARY { return comp_elem_none() }
+    if a.exprs[mul].op != TOK_STAR { return comp_elem_none() }
+    let scale: u32 = comp_u32_const(c, a, mut strs, a.exprs[mul].b, 65535u32)
+    if scale != COMP_NONE && scale != 0u32 {
+        let idx: u32 = comp_small_local(c, a, mut strs, a.exprs[mul].a)
+        if idx != COMP_NONE {
+            return ElemKey { kind: COMP_ELEM_SCALE_OFF, slot: idx, scale: scale, offset: off, row: 0u32 }
+        }
+    }
+    let scale2: u32 = comp_u32_const(c, a, mut strs, a.exprs[mul].a, 65535u32)
+    if scale2 != COMP_NONE && scale2 != 0u32 {
+        let idx2: u32 = comp_small_local(c, a, mut strs, a.exprs[mul].b)
+        if idx2 != COMP_NONE {
+            return ElemKey { kind: COMP_ELEM_SCALE_OFF, slot: idx2, scale: scale2, offset: off, row: 0u32 }
+        }
+    }
+    comp_elem_none()
+}
+
+/// Recognises the element-index shapes the fused ops take: a constant, a plain local,
+/// `local + k`, `local * k`, `local * k + off`, `i * stride + j` and their mirrored
+/// spellings. Anything else answers `COMP_ELEM_NONE`, so `arr[key]` keeps the general
+/// `OP_GET_ELEM` / `OP_SET_ELEM` path.
+priv fn comp_elem_key(c: Comp, a: AstArena, mut strs: StrTable, eid: u32) -> ElemKey {
+    if eid == AST_NONE { return comp_elem_none() }
+    let k: u8 = a.exprs[eid].kind
+    if k == EXPR_NUM {
+        let at: u32 = comp_u32_const(c, a, mut strs, eid, 2147483647u32)
+        if at == COMP_NONE { return comp_elem_none() }
+        return ElemKey { kind: COMP_ELEM_K, slot: at, scale: 0u32, offset: 0u32, row: 0u32 }
+    }
+    let idx: u32 = comp_small_local(c, a, mut strs, eid)
+    if idx != COMP_NONE {
+        return ElemKey { kind: COMP_ELEM_LOCAL_OFF, slot: idx, scale: 0u32, offset: 0u32, row: 0u32 }
+    }
+    if k != EXPR_BINARY { return comp_elem_none() }
+    let op: u8 = a.exprs[eid].op
+    let l: u32 = a.exprs[eid].a
+    let r: u32 = a.exprs[eid].b
+    if op == TOK_STAR {
+        return comp_elem_scaled(c, a, mut strs, eid, 0u32)
+    }
+    if op != TOK_PLUS { return comp_elem_none() }
+    let off: u32 = comp_u32_const(c, a, mut strs, r, 65535u32)
+    if off != COMP_NONE {
+        let direct: u32 = comp_small_local(c, a, mut strs, l)
+        if direct != COMP_NONE {
+            return ElemKey { kind: COMP_ELEM_LOCAL_OFF, slot: direct, scale: 0u32, offset: off, row: 0u32 }
+        }
+        let scaled: ElemKey = comp_elem_scaled(c, a, mut strs, l, off)
+        if scaled.kind != COMP_ELEM_NONE { return scaled }
+    }
+    let off2: u32 = comp_u32_const(c, a, mut strs, l, 65535u32)
+    if off2 != COMP_NONE {
+        let direct2: u32 = comp_small_local(c, a, mut strs, r)
+        if direct2 != COMP_NONE {
+            return ElemKey { kind: COMP_ELEM_LOCAL_OFF, slot: direct2, scale: 0u32, offset: off2, row: 0u32 }
+        }
+        let scaled2: ElemKey = comp_elem_scaled(c, a, mut strs, r, off2)
+        if scaled2.kind != COMP_ELEM_NONE { return scaled2 }
+    }
+    // `i * stride + j` and `j + i * stride`: two index locals, one of them scaled.
+    let row_a: ElemKey = comp_elem_scaled(c, a, mut strs, l, 0u32)
+    if row_a.kind == COMP_ELEM_SCALE_OFF {
+        let j: u32 = comp_small_local(c, a, mut strs, r)
+        if j != COMP_NONE {
+            return ElemKey { kind: COMP_ELEM_STRIDE, slot: row_a.slot, scale: row_a.scale, offset: 0u32, row: j }
+        }
+    }
+    let row_b: ElemKey = comp_elem_scaled(c, a, mut strs, r, 0u32)
+    if row_b.kind == COMP_ELEM_SCALE_OFF {
+        let j2: u32 = comp_small_local(c, a, mut strs, l)
+        if j2 != COMP_NONE {
+            return ElemKey { kind: COMP_ELEM_STRIDE, slot: row_b.slot, scale: row_b.scale, offset: 0u32, row: j2 }
+        }
+    }
+    comp_elem_none()
+}
+
+/// Reads `local[arr][key]` with one fused element instruction.
+priv fn comp_emit_elem_get(mut c: Comp, arr: u32, key: ElemKey, pos: u32) {
+    if key.kind == COMP_ELEM_K {
+        comp_emit(mut c, OP_GET_ELEM_K, arr, key.slot, pos)
+        return
+    }
+    let pair: u32 = arr | (key.slot << 16u32)
+    if key.kind == COMP_ELEM_LOCAL_OFF {
+        comp_emit(mut c, OP_GET_ELEM_LOCAL_OFF, pair, key.offset, pos)
+    } else if key.kind == COMP_ELEM_SCALE_OFF {
+        comp_emit(mut c, OP_GET_ELEM_SCALE_OFF, pair, key.scale | (key.offset << 16u32), pos)
+    } else if key.kind == COMP_ELEM_STRIDE {
+        comp_emit(mut c, OP_GET_ELEM_STRIDE, pair, key.scale | (key.row << 16u32), pos)
+    }
+}
+
+/// Stores the value on top of the stack at `local[arr][key]` with one fused element
+/// instruction, consuming the value.
+priv fn comp_emit_elem_set(mut c: Comp, arr: u32, key: ElemKey, pos: u32) {
+    if key.kind == COMP_ELEM_K {
+        comp_emit(mut c, OP_SET_ELEM_K, arr, key.slot, pos)
+        return
+    }
+    let pair: u32 = arr | (key.slot << 16u32)
+    if key.kind == COMP_ELEM_LOCAL_OFF {
+        comp_emit(mut c, OP_SET_ELEM_LOCAL_OFF, pair, key.offset, pos)
+    } else if key.kind == COMP_ELEM_SCALE_OFF {
+        comp_emit(mut c, OP_SET_ELEM_SCALE_OFF, pair, key.scale | (key.offset << 16u32), pos)
+    } else if key.kind == COMP_ELEM_STRIDE {
+        comp_emit(mut c, OP_SET_ELEM_STRIDE, pair, key.scale | (key.row << 16u32), pos)
+    }
 }
 
 /// An assignment expression.
@@ -2014,7 +2576,8 @@ priv fn comp_assign_ident(mut c: Comp, a: AstArena, mut strs: StrTable, pat: u32
             return
         }
         comp_emit(mut c, OP_DUP, 0u32, 0u32, pos)
-        if lv.lexical {
+        // The target's own dead-zone check, skipped once its declaration has stored.
+        if lv.lexical && comp_chk_elided(c, hit) == false {
             comp_load_hit(mut c, hit, pos)
             comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
         }
@@ -2193,6 +2756,294 @@ priv fn comp_update(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Statement position: the value is thrown away, so the store is all that is left
+// ---------------------------------------------------------------------------
+
+/// `x++` / `--x` whose value is discarded, on a plain local of this frame: one
+/// `OP_INC_LOCAL` when the slot is known to hold a number, otherwise the exact
+/// ToNumeric-then-store the long form does.
+priv fn comp_update_drop(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32, pos: u32) -> bool {
+    let target: u32 = a.exprs[eid].a
+    if target == AST_NONE { return false }
+    if a.exprs[target].kind != EXPR_IDENT { return false }
+    let nm: u32 = str_intern(mut strs, a.exprs[target].str_val)
+    let hit: RefHit = comp_find(c, nm)
+    if hit.found == false { return false }
+    if hit.level != c.cur_fn { return false }
+    let lv: LocalVar = c.fns[hit.level].locals[hit.li]
+    if lv.is_cell || lv.is_const { return false }
+    if lv.initialized == false { return false }
+    // Another `switch` case can jump here with the binding still uninitialised.
+    if lv.switch_bound { return false }
+    let inc: bool = a.exprs[eid].op == TOK_PLUSPLUS
+    if lv.num_ok {
+        if inc {
+            comp_emit(mut c, OP_INC_LOCAL, lv.slot, 0u32, pos)
+        } else {
+            comp_emit(mut c, OP_DEC_LOCAL, lv.slot, 0u32, pos)
+        }
+        return true
+    }
+    comp_emit(mut c, OP_GET_LOCAL, lv.slot, 0u32, pos)
+    comp_emit(mut c, OP_TO_NUMERIC, 0u32, 0u32, pos)
+    if inc {
+        comp_emit(mut c, OP_INC, 0u32, 0u32, pos)
+    } else {
+        comp_emit(mut c, OP_DEC, 0u32, 0u32, pos)
+    }
+    comp_emit(mut c, OP_SET_LOCAL, lv.slot, 0u32, pos)
+    c.fns[hit.level].locals[hit.li].num_ok = true
+    true
+}
+
+/// `x = x + k`, `x = x - k`, `x = x * k`, `x = k * x`, `x = x % k`: the read and
+/// the write are the same slot, so one op suffices.
+priv fn comp_assign_self_step(mut c: Comp, a: AstArena, mut strs: StrTable, val: u32, hit: RefHit, lv: LocalVar, pos: u32) -> bool {
+    if val == AST_NONE { return false }
+    if a.exprs[val].kind != EXPR_BINARY { return false }
+    let op: u8 = a.exprs[val].op
+    if op != TOK_PLUS && op != TOK_MINUS && op != TOK_STAR && op != TOK_PERCENT { return false }
+    let lhs: u32 = a.exprs[val].a
+    let rhs: u32 = a.exprs[val].b
+    if comp_is_same_local(c, a, mut strs, lhs, hit) {
+        let lit: Option<i32> = comp_int_lit(c, a, mut strs, rhs)
+        if lit is .None { return false }
+        let k: i32 = if lit is .Some(v) { v } else { 0i32 }
+        if op == TOK_PLUS {
+            comp_emit(mut c, OP_ADD_LOCAL_I, lv.slot, k.to_u32(), pos)
+            return true
+        }
+        if op == TOK_MINUS {
+            comp_emit(mut c, OP_SUB_LOCAL_I, lv.slot, k.to_u32(), pos)
+            return true
+        }
+        // The read and the store are the same slot, so `OP_LOCAL_STORE` does
+        // `x = x * k` / `x = x % k` in one instruction, exactly as `OP_MUL_I` /
+        // `OP_MOD_I` followed by `OP_SET_LOCAL` does.
+        if lv.slot < 4096u32 {
+            let ikind: u32 = if op == TOK_STAR { BC_LSTORE_MUL_I } else { BC_LSTORE_MOD_I }
+            comp_emit_lstore(mut c, ikind, lv.slot, lv.slot, k.to_u32(), pos)
+            return true
+        }
+        comp_emit(mut c, OP_GET_LOCAL, lv.slot, 0u32, pos)
+        if op == TOK_STAR {
+            comp_emit(mut c, OP_MUL_I, k.to_u32(), 0u32, pos)
+        } else {
+            comp_emit(mut c, OP_MOD_I, k.to_u32(), 0u32, pos)
+        }
+        comp_emit(mut c, OP_SET_LOCAL, lv.slot, 0u32, pos)
+        return true
+    }
+    // `x = k * x`: multiplication commutes, and the literal has no effect to reorder.
+    if op != TOK_STAR { return false }
+    if comp_is_same_local(c, a, mut strs, rhs, hit) == false { return false }
+    let lit2: Option<i32> = comp_int_lit(c, a, mut strs, lhs)
+    if lit2 is .None { return false }
+    let k2: i32 = if lit2 is .Some(v) { v } else { 0i32 }
+    if lv.slot < 4096u32 {
+        comp_emit_lstore(mut c, BC_LSTORE_MUL_I, lv.slot, lv.slot, k2.to_u32(), pos)
+        return true
+    }
+    comp_emit(mut c, OP_GET_LOCAL, lv.slot, 0u32, pos)
+    comp_emit(mut c, OP_MUL_I, k2.to_u32(), 0u32, pos)
+    comp_emit(mut c, OP_SET_LOCAL, lv.slot, 0u32, pos)
+    true
+}
+
+/// `x = y op z` and `x = y op k` with a discarded value, where `y` is a plain local of
+/// this frame: one `OP_LOCAL_STORE` reads both operands out of their slots, applies the
+/// operator and writes `x`, with no operand-stack traffic at all (three instructions
+/// become one). Neither operand is a cell, so neither read has an effect to reorder, and the
+/// operand order is the order the operator needs: `OP_LOCAL_STORE` computes exactly the
+/// `OP_ADD`/`ops_arith` pair the long form emits.
+priv fn comp_assign_lstore(mut c: Comp, a: AstArena, mut strs: StrTable, val: u32, dst: u32, pos: u32) -> bool {
+    if val == AST_NONE { return false }
+    if a.exprs[val].kind != EXPR_BINARY { return false }
+    let bop: u8 = a.exprs[val].op
+    let kind: u32 = comp_lstore_kind(bop)
+    if kind == COMP_NONE { return false }
+    if dst >= 4096u32 { return false }
+    let lhs: u32 = a.exprs[val].a
+    let rhs: u32 = a.exprs[val].b
+    let src1: u32 = comp_plain_local(c, a, mut strs, lhs)
+    if src1 != COMP_NONE {
+        if src1 >= 4096u32 { return false }
+        let src2: u32 = comp_plain_local(c, a, mut strs, rhs)
+        if src2 != COMP_NONE {
+            comp_emit_lstore(mut c, kind, dst, src1, src2, pos)
+            return true
+        }
+        let lit: Option<i32> = comp_int_lit(c, a, mut strs, rhs)
+        if lit is .None { return false }
+        let k: i32 = if lit is .Some(x) { x } else { 0i32 }
+        // `x / 0` is `Infinity` or `NaN`: the immediate divide keeps the general shape.
+        if bop == TOK_SLASH && k == 0i32 { return false }
+        comp_emit(mut c, OP_LOCAL_STORE, (kind + BC_LSTORE_ADD_I) | (dst << 8u32) | (src1 << 20u32), k.to_u32(), pos)
+        return true
+    }
+    // `x = k * y` puts the literal first; multiplication commutes and a literal has no
+    // effect to reorder, so the immediate form still applies.
+    if bop != TOK_STAR { return false }
+    let lit2: Option<i32> = comp_int_lit(c, a, mut strs, lhs)
+    if lit2 is .None { return false }
+    let src3: u32 = comp_plain_local(c, a, mut strs, rhs)
+    if src3 == COMP_NONE || src3 >= 4096u32 { return false }
+    let k2: i32 = if lit2 is .Some(x) { x } else { 0i32 }
+    comp_emit(mut c, OP_LOCAL_STORE, (kind + BC_LSTORE_ADD_I) | (dst << 8u32) | (src3 << 20u32), k2.to_u32(), pos)
+    true
+}
+
+/// `x = (x + E) op k` with a discarded value: the inner add lands in `x` through
+/// `OP_ADD_LOCAL`, then the immediate `op` through `OP_LOCAL_STORE`, so no value ever
+/// reaches the operand stack. `sum = (sum + i * 3) % 1000003` becomes
+/// `OP_LOCAL_MUL_I`, `OP_ADD_LOCAL`, `OP_LOCAL_STORE` (three instructions, where the
+/// nested expression needs `OP_LOCAL_MUL_I`, `OP_ARITH_LOCAL_L`, `OP_MOD_I`,
+/// `OP_SET_LOCAL`).
+///
+/// Exact for numbers: the intermediate is the very `x + E` the long form computes, and a
+/// slot store is lossless, so the second operator sees the same value. `E` is orderly and
+/// `x` is not a cell, so evaluating `E` before the read of `x` is unobservable — the same
+/// reordering `OP_ARITH_LOCAL_L` already makes.
+///
+/// Only taken when the slot is known to hold a number (`num_ok`), which is what keeps the
+/// early store unobservable: a number plus anything either throws before the store (a
+/// Symbol, a BigInt) or yields a number or a string, and neither a number nor a string can
+/// make the immediate operator throw afterwards. Without that fact the intermediate would
+/// still sit in `x` if the second operator threw, where the long form leaves `x` alone.
+priv fn comp_assign_accum(mut c: Comp, a: AstArena, mut strs: StrTable, val: u32, hit: RefHit, lv: LocalVar, pos: u32) -> bool {
+    if val == AST_NONE { return false }
+    if lv.num_ok == false { return false }
+    if a.exprs[val].kind != EXPR_BINARY { return false }
+    let outer: u8 = a.exprs[val].op
+    let kind: u32 = comp_lstore_kind(outer)
+    if kind == COMP_NONE { return false }
+    if lv.slot >= 4096u32 { return false }
+    let lit: Option<i32> = comp_int_lit(c, a, mut strs, a.exprs[val].b)
+    if lit is .None { return false }
+    let k: i32 = if lit is .Some(x) { x } else { 0i32 }
+    if outer == TOK_SLASH && k == 0i32 { return false }
+    let inner: u32 = a.exprs[val].a
+    if inner == AST_NONE { return false }
+    if a.exprs[inner].kind != EXPR_BINARY { return false }
+    if a.exprs[inner].op != TOK_PLUS { return false }
+    if comp_is_same_local(c, a, mut strs, a.exprs[inner].a, hit) == false { return false }
+    let add: u32 = a.exprs[inner].b
+    if comp_orderly_expr(c, a, add, 0u32) == false { return false }
+    comp_expr(mut c, a, mut strs, add)
+    comp_emit(mut c, OP_ADD_LOCAL, lv.slot, 0u32, pos)
+    comp_emit(mut c, OP_LOCAL_STORE, (kind + BC_LSTORE_ADD_I) | (lv.slot << 8u32) | (lv.slot << 20u32), k.to_u32(), pos)
+    true
+}
+
+/// `x = v`, `x += k`, `x = x + k` with a discarded value, on a plain local of this
+/// frame. `OP_SET_LOCAL` pops, so a store is just the value and the store.
+priv fn comp_assign_drop(mut c: Comp, a: AstArena, mut strs: StrTable, pat: u32, op: u8, val: u32, pos: u32) -> bool {
+    let nm: u32 = str_intern(mut strs, a.pats[pat].str_val)
+    let hit: RefHit = comp_find(c, nm)
+    if hit.found == false { return false }
+    if hit.level != c.cur_fn { return false }
+    let lv: LocalVar = c.fns[hit.level].locals[hit.li]
+    if lv.is_cell || lv.is_const { return false }
+    if lv.initialized == false { return false }
+    // Another `switch` case can jump here with the binding still uninitialised.
+    if lv.switch_bound { return false }
+    if op == TOK_EQ {
+        if comp_assign_self_step(mut c, a, mut strs, val, hit, lv, pos) { return true }
+        if comp_assign_lstore(mut c, a, mut strs, val, lv.slot, pos) {
+            c.fns[hit.level].locals[hit.li].num_ok = false
+            return true
+        }
+        if comp_assign_accum(mut c, a, mut strs, val, hit, lv, pos) {
+            c.fns[hit.level].locals[hit.li].num_ok = false
+            return true
+        }
+        comp_expr(mut c, a, mut strs, val)
+        comp_emit(mut c, OP_SET_LOCAL, lv.slot, 0u32, pos)
+        let num: bool = val != AST_NONE && a.exprs[val].kind == EXPR_NUM
+        c.fns[hit.level].locals[hit.li].num_ok = num
+        return true
+    }
+    if op == TOK_PLUSEQ || op == TOK_MINUSEQ {
+        let lit: Option<i32> = comp_int_lit(c, a, mut strs, val)
+        if lit is .Some(k) {
+            if op == TOK_PLUSEQ {
+                comp_emit(mut c, OP_ADD_LOCAL_I, lv.slot, k.to_u32(), pos)
+            } else {
+                comp_emit(mut c, OP_SUB_LOCAL_I, lv.slot, k.to_u32(), pos)
+            }
+            c.fns[hit.level].locals[hit.li].num_ok = false
+            return true
+        }
+        // `x += y` / `x -= y` with a plain local on the right: one `OP_LOCAL_STORE`
+        // reads both slots and writes `x`, where the long form reads `y`, adds it to
+        // `x` in place and stores.
+        if lv.slot < 4096u32 {
+            let src2: u32 = comp_plain_local(c, a, mut strs, val)
+            if src2 != COMP_NONE {
+                let kind: u32 = if op == TOK_PLUSEQ { BC_LSTORE_ADD } else { BC_LSTORE_SUB }
+                comp_emit_lstore(mut c, kind, lv.slot, lv.slot, src2, pos)
+                c.fns[hit.level].locals[hit.li].num_ok = false
+                return true
+            }
+        }
+        // `x += expr`: the local read and the store fold away. Safe because a plain
+        // local of this frame is not a cell, so `expr` cannot write it, and `expr`
+        // itself is orderly (it may not assign anything). The fused op adds numbers
+        // and appends strings, exactly as the long form's `OP_ADD` does.
+        if op == TOK_PLUSEQ && comp_orderly_expr(c, a, val, 0u32) {
+            comp_expr(mut c, a, mut strs, val)
+            comp_emit(mut c, OP_ADD_LOCAL, lv.slot, 0u32, pos)
+            c.fns[hit.level].locals[hit.li].num_ok = false
+            return true
+        }
+        return false
+    }
+    false
+}
+
+/// Compiles an expression whose value is discarded. True when the emitted code left
+/// no value on the stack, so the caller can skip its `OP_POP`; false emits nothing.
+priv fn comp_expr_drop(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) -> bool {
+    if eid == AST_NONE { return true }
+    let k: u8 = a.exprs[eid].kind
+    let pos: u32 = a.exprs[eid].pos
+    if k == EXPR_UPDATE { return comp_update_drop(mut c, a, mut strs, eid, pos) }
+    if k == EXPR_ASSIGN {
+        let pat: u32 = a.exprs[eid].a
+        if pat == AST_NONE { return false }
+        let pk: u8 = a.pats[pat].kind
+        if pk == PAT_IDENT {
+            return comp_assign_drop(mut c, a, mut strs, pat, a.exprs[eid].op, a.exprs[eid].b, pos)
+        }
+        if pk == PAT_EXPR && a.exprs[eid].op == TOK_EQ {
+            return comp_assign_elem_drop(mut c, a, mut strs, a.pats[pat].a, a.exprs[eid].b, pos)
+        }
+        return false
+    }
+    false
+}
+
+/// `arr[key] = value` in statement position, with the array and the index read straight
+/// from their slots: one fused element store, no object, key or `OP_DUP` traffic. The
+/// value is compiled first and must be orderly: neither the array nor the index local
+/// can be a cell (so nothing the value runs can write them), and the value writes no
+/// binding itself, which makes the reordering unobservable.
+priv fn comp_assign_elem_drop(mut c: Comp, a: AstArena, mut strs: StrTable, mid: u32, val: u32, pos: u32) -> bool {
+    if mid == AST_NONE || val == AST_NONE { return false }
+    if a.exprs[mid].kind != EXPR_MEMBER { return false }
+    if a.exprs[mid].flag_a == false { return false }
+    if a.exprs[mid].a != AST_NONE && a.exprs[a.exprs[mid].a].kind == EXPR_SUPER { return false }
+    let arr: u32 = comp_small_local(c, a, mut strs, a.exprs[mid].a)
+    if arr == COMP_NONE { return false }
+    let key: ElemKey = comp_elem_key(c, a, mut strs, a.exprs[mid].b)
+    if key.kind == COMP_ELEM_NONE { return false }
+    if comp_orderly_expr(c, a, val, 0u32) == false { return false }
+    comp_expr(mut c, a, mut strs, val)
+    comp_emit_elem_set(mut c, arr, key, pos)
+    true
+}
+
 /// `delete o.x`.
 priv fn comp_delete(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
     let pos: u32 = a.exprs[eid].pos
@@ -2262,6 +3113,11 @@ priv fn comp_unary(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
         }
         comp_expr(mut c, a, mut strs, arg)
         comp_emit(mut c, OP_TYPEOF, 0u32, 0u32, pos)
+        return
+    }
+    // `-5` is the number, sign and all; `-0` keeps its sign through `OP_CONST`.
+    if op == TOK_MINUS && arg != AST_NONE && a.exprs[arg].kind == EXPR_NUM {
+        comp_push_num(mut c, -a.exprs[arg].num_val, pos)
         return
     }
     comp_expr(mut c, a, mut strs, arg)
@@ -2614,9 +3470,71 @@ priv fn comp_new(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
 /// `a + b`, `a in b`, ...
 priv fn comp_binary(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
     let pos: u32 = a.exprs[eid].pos
-    comp_expr(mut c, a, mut strs, a.exprs[eid].a)
-    comp_expr(mut c, a, mut strs, a.exprs[eid].b)
-    comp_emit(mut c, comp_binop(a.exprs[eid].op), 0u32, 0u32, pos)
+    let op: u8 = a.exprs[eid].op
+    let l: u32 = a.exprs[eid].a
+    let r: u32 = a.exprs[eid].b
+    // Two literals fold before either one is emitted.
+    let folded: Option<f64> = comp_fold_num(a, l, r, op)
+    if folded is .Some(v) {
+        comp_push_num(mut c, v, pos)
+        return
+    }
+    // `local - k` and `local * k`: one instruction reads the slot and applies the
+    // constant, pushing the result (the `*_LOCAL_I` forms store it instead).
+    if op == TOK_MINUS || op == TOK_STAR {
+        let slot: u32 = comp_plain_local(c, a, mut strs, l)
+        if slot != COMP_NONE {
+            let lit: Option<i32> = comp_int_lit(c, a, mut strs, r)
+            if lit is .Some(k) {
+                if op == TOK_MINUS {
+                    comp_emit(mut c, OP_LOCAL_SUB_I, slot, k.to_u32(), pos)
+                } else {
+                    comp_emit(mut c, OP_LOCAL_MUL_I, slot, k.to_u32(), pos)
+                }
+                return
+            }
+        }
+    }
+    // `k * x` puts the literal first; MUL commutes and a literal has no effect to
+    // reorder, so the fused op still applies.
+    if op == TOK_STAR {
+        let left: Option<i32> = comp_int_lit(c, a, mut strs, l)
+        if left is .Some(k) {
+            let slot: u32 = comp_plain_local(c, a, mut strs, r)
+            if slot != COMP_NONE {
+                comp_emit(mut c, OP_LOCAL_MUL_I, slot, k.to_u32(), pos)
+                return
+            }
+            comp_expr(mut c, a, mut strs, r)
+            comp_emit(mut c, OP_MUL_I, k.to_u32(), 0u32, pos)
+            return
+        }
+    }
+    let kind: u32 = comp_arith_kind(op)
+    if kind != COMP_NONE {
+        // `expr op local`: the local read folds into the arithmetic. A plain local of
+        // this frame cannot be a cell, so nothing can observe the read moving.
+        let slot_r: u32 = comp_plain_local(c, a, mut strs, r)
+        if slot_r != COMP_NONE {
+            comp_expr(mut c, a, mut strs, l)
+            comp_emit(mut c, OP_ARITH_LOCAL_R, kind, slot_r, pos)
+            return
+        }
+        // `local op expr`: evaluate `expr` first, then fold the local on the left. A
+        // constant on the right is left to the tail, which fuses it into
+        // `OP_ADD_I`/`OP_SUB_I`/`OP_MUL_I`/`OP_MOD_I`/`OP_MUL_CONST` instead.
+        let const_r: bool = comp_is_num_const(c, a, mut strs, r)
+        let slot_l: u32 = comp_plain_local(c, a, mut strs, l)
+        if const_r == false && slot_l != COMP_NONE && comp_orderly_expr(c, a, r, 0u32) {
+            comp_expr(mut c, a, mut strs, r)
+            comp_emit(mut c, OP_ARITH_LOCAL_L, kind, slot_l, pos)
+            return
+        }
+    }
+    comp_expr(mut c, a, mut strs, l)
+    if comp_emit_imm_binop(mut c, a, mut strs, op, r, pos) { return }
+    comp_expr(mut c, a, mut strs, r)
+    comp_emit(mut c, comp_binop(op), 0u32, 0u32, pos)
 }
 
 /// `a && b`, `a || b`, `a ?? b`.
@@ -2631,11 +3549,11 @@ priv fn comp_logical(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
 /// `test ? a : b`.
 priv fn comp_cond(mut c: Comp, a: AstArena, mut strs: StrTable, eid: u32) {
     let pos: u32 = a.exprs[eid].pos
-    comp_expr(mut c, a, mut strs, a.exprs[eid].a)
-    let els: u32 = comp_jump(mut c, OP_JUMP_IF_FALSE, pos)
+    let els: u32 = comp_jump_if_false(mut c, a, mut strs, a.exprs[eid].a, pos)
     comp_expr(mut c, a, mut strs, a.exprs[eid].b)
     let end: u32 = comp_jump(mut c, OP_JUMP, pos)
-    comp_patch_here(mut c, els)
+    let here: u32 = comp_here(c)
+    comp_patch_jump(mut c, els, here)
     comp_expr(mut c, a, mut strs, a.exprs[eid].c)
     comp_patch_here(mut c, end)
 }
@@ -2852,12 +3770,158 @@ priv fn comp_stmt_list(mut c: Comp, a: AstArena, mut strs: StrTable, start: u32,
     }
     let i: u32 = 0u32
     while i < len {
-        comp_stmt(mut c, a, mut strs, a.id_pool[start + i])
+        let sid: u32 = a.id_pool[start + i]
         if i + 1u32 < len || keep == false {
-            comp_emit(mut c, OP_POP, 0u32, 0u32, 0u32)
+            comp_stmt_noval(mut c, a, mut strs, sid)
+        } else {
+            comp_stmt(mut c, a, mut strs, sid)
         }
         i = i + 1u32
     }
+}
+
+/// Emits a return for `v` with each leaf of the expression going straight to its own
+/// `OP_RETURN_LOCAL` / `OP_RETURN`, instead of leaving every leaf's value on the stack for
+/// one shared epilogue. A conditional splits at its test, so `n < 2 ? n : f(n - 1) + f(n - 2)`
+/// returns its base case in two instructions (`OP_JUMP_UNLESS_LOCAL_I`,
+/// `OP_RETURN_LOCAL`) where the shared epilogue needed four (`OP_GET_LOCAL`,
+/// `OP_JUMP_IF_FALSE`, `OP_JUMP`, `OP_RETURN`). Answers true when it emitted the return.
+///
+/// Only reached with no open `try` region: a `finally` runs with the pending value on the
+/// stack, so that case keeps the value-then-return shape it was written for. The value of a
+/// conditional is the value of the arm it ran, so the split is unobservable; a plain local of
+/// this frame cannot be a cell, so no arm's effect can change the slot it returns.
+priv fn comp_return_leaf(mut c: Comp, a: AstArena, mut strs: StrTable, v: u32, pos: u32) -> bool {
+    if v == AST_NONE { return false }
+    if c.fns[c.cur_fn].tries.len() != 0u64 { return false }
+    if a.exprs[v].kind == EXPR_COND {
+        let epos: u32 = a.exprs[v].pos
+        let els: u32 = comp_jump_if_false(mut c, a, mut strs, a.exprs[v].a, epos)
+        // Both arms end in a return, so the then arm never falls into the else label.
+        if comp_return_leaf(mut c, a, mut strs, a.exprs[v].b, epos) == false {
+            comp_return_expr(mut c, a, mut strs, a.exprs[v].b, epos)
+        }
+        let here: u32 = comp_here(c)
+        comp_patch_jump(mut c, els, here)
+        if comp_return_leaf(mut c, a, mut strs, a.exprs[v].c, epos) == false {
+            comp_return_expr(mut c, a, mut strs, a.exprs[v].c, epos)
+        }
+        return true
+    }
+    let slot: u32 = comp_plain_local(c, a, mut strs, v)
+    if slot != COMP_NONE {
+        comp_emit(mut c, OP_RETURN_LOCAL, slot, 0u32, pos)
+        return true
+    }
+    false
+}
+
+/// The general return: the value on the stack, every `finally` above the base level run,
+/// then `OP_RETURN`.
+priv fn comp_return_expr(mut c: Comp, a: AstArena, mut strs: StrTable, v: u32, pos: u32) {
+    if v != AST_NONE {
+        comp_expr(mut c, a, mut strs, v)
+    } else {
+        comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
+    }
+    comp_unwind(mut c, a, mut strs, 0u32, pos)
+    comp_emit(mut c, OP_RETURN, 0u32, 0u32, pos)
+}
+
+/// `return [v]`.
+priv fn comp_return(mut c: Comp, a: AstArena, mut strs: StrTable, v: u32, pos: u32) {
+    if comp_return_leaf(mut c, a, mut strs, v, pos) == false {
+        comp_return_expr(mut c, a, mut strs, v, pos)
+    }
+}
+
+/// `if (test) then [else other]` with both branches' values discarded.
+priv fn comp_stmt_if_noval(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, pos: u32) {
+    let els: u32 = comp_jump_if_false(mut c, a, mut strs, a.stmts[sid].a, pos)
+    comp_stmt_noval(mut c, a, mut strs, a.stmts[sid].b)
+    if a.stmts[sid].c == AST_NONE {
+        let here: u32 = comp_here(c)
+        comp_patch_jump(mut c, els, here)
+        return
+    }
+    let end: u32 = comp_jump(mut c, OP_JUMP, pos)
+    let here: u32 = comp_here(c)
+    comp_patch_jump(mut c, els, here)
+    comp_stmt_noval(mut c, a, mut strs, a.stmts[sid].c)
+    comp_patch_here(mut c, end)
+}
+
+/// Compiles one statement whose completion value is discarded, leaving the operand
+/// stack as it found it. A value wrapper (`OP_UNDEF` plus `OP_POP`) is never emitted:
+/// statements that must produce one are compiled by `comp_stmt_body` and popped.
+priv fn comp_stmt_noval(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
+    if sid == AST_NONE { return }
+    if comp_enter(mut c, a.stmts[sid].pos) == false { return }
+    let k: u8 = a.stmts[sid].kind
+    let pos: u32 = a.stmts[sid].pos
+    if k == STMT_BLOCK {
+        comp_block_enter(mut c, a, mut strs, a.stmts[sid].a, a.stmts[sid].b)
+        comp_stmt_list(mut c, a, mut strs, a.stmts[sid].a, a.stmts[sid].b, false)
+        comp_scope_pop(mut c)
+        comp_leave(mut c)
+        return
+    }
+    if k == STMT_EXPR && comp_expr_drop(mut c, a, mut strs, a.stmts[sid].a) {
+        comp_leave(mut c)
+        return
+    }
+    if k == STMT_IF {
+        comp_stmt_if_noval(mut c, a, mut strs, sid, pos)
+        comp_leave(mut c)
+        return
+    }
+    // A declaration's completion value is not part of the declaration: `comp_stmt_body` adds an
+    // `OP_UNDEF` after `var`/`let`/`const` and after `function` only because every statement has
+    // one, and this position pops it. Skipping both leaves the store, which is the statement.
+    if k == STMT_VAR {
+        comp_var_stmt(mut c, a, mut strs, sid)
+        comp_leave(mut c)
+        return
+    }
+    if k == STMT_FUNC {
+        comp_func_decl(mut c, a, mut strs, sid)
+        comp_leave(mut c)
+        return
+    }
+    if k == STMT_EMPTY {
+        comp_leave(mut c)
+        return
+    }
+    if k == STMT_TRY {
+        comp_try_stmt(mut c, a, mut strs, sid)
+        comp_leave(mut c)
+        return
+    }
+    // A loop's own completion value is the constant `undefined`, so the loop header can leave
+    // none at all instead of this position popping the one `comp_stmt_body` adds.
+    if k == STMT_FOR {
+        comp_for_stmt(mut c, a, mut strs, sid, false)
+        comp_leave(mut c)
+        return
+    }
+    if k == STMT_WHILE {
+        comp_while_stmt(mut c, a, mut strs, sid, false)
+        comp_leave(mut c)
+        return
+    }
+    if k == STMT_DO_WHILE {
+        comp_do_stmt(mut c, a, mut strs, sid, false)
+        comp_leave(mut c)
+        return
+    }
+    if k == STMT_FOR_IN || k == STMT_FOR_OF {
+        comp_for_in_of(mut c, a, mut strs, sid, false)
+        comp_leave(mut c)
+        return
+    }
+    comp_stmt_body(mut c, a, mut strs, sid)
+    comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
+    comp_leave(mut c)
 }
 
 /// True when a local with `slot` already exists.
@@ -2872,18 +3936,62 @@ priv fn comp_local_exists(c: Comp, slot: u32) -> bool {
     false
 }
 
-/// Reserves the lexical names of one `let`/`const` declaration statement.
-priv fn comp_declare_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
+/// Adds the names a statement can read, leaving out the ones it declares: a `var`/`let`/`const`
+/// statement contributes its initialisers only, so `let x = 1` is no read of `x`. Every other
+/// shape contributes whatever the capture scan finds, which can only make a dead zone look
+/// needed when it is not.
+priv fn comp_scan_reads(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, mut ns: NameTable) {
+    if sid == AST_NONE { return }
+    if a.stmts[sid].kind == STMT_VAR {
+        let start: u32 = a.stmts[sid].a
+        let len: u32 = a.stmts[sid].b
+        let i: u32 = 0u32
+        while i < len {
+            if a.var_decls[start + i].init != AST_NONE {
+                comp_scan_expr(mut c, a, mut strs, a.var_decls[start + i].init, mut ns)
+            }
+            i = i + 1u32
+        }
+        return
+    }
+    comp_scan_stmt(mut c, a, mut strs, sid, mut ns)
+}
+
+/// True when the binding `pid` needs its temporal dead zone, so a read before its own store
+/// throws instead of answering a stale slot. `seen` holds every name the statements before the
+/// declaration (and its own initialisers) mention, so a hit is a possible read; a captured name
+/// keeps the zone because a closure can read the cell early, and a pattern that is not a plain
+/// name keeps it because its sub-bindings are not analysed here.
+///
+/// Only a block that runs again and again pays for the pair, so the elision is taken with a loop
+/// open: a loop body redeclares its bindings on every pass and the store is per-iteration traffic
+/// there, while a straight-line block pays it once and keeps the shape it was written with.
+priv fn comp_decl_tdz_needed(c: Comp, a: AstArena, mut strs: StrTable, pid: u32, key: u64, seen: NameTable) -> bool {
+    if c.fns[c.cur_fn].loops.len() == 0u64 { return true }
+    if a.pats[pid].kind != PAT_IDENT { return true }
+    let nm: u32 = str_intern(mut strs, a.pats[pid].str_val)
+    if comp_is_captured(c, key, nm) { return true }
+    comp_name_in(seen.used, nm)
+}
+
+/// Reserves the lexical names of one `let`/`const` declaration statement. `tdz_keep` forces the
+/// dead-zone store for a position where an earlier read is possible in ways `seen` cannot see (a
+/// `switch` body, where another case jumps over the store).
+priv fn comp_declare_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, tdz_keep: bool, seen: NameTable) {
     if a.stmts[sid].kind != STMT_VAR { return }
     let sub: u8 = a.stmts[sid].sub_kind
     if sub == VAR_VAR { return }
     let kind: u8 = if sub == VAR_CONST { COMP_LK_CONST } else { COMP_LK_LET }
     let is_const: bool = sub == VAR_CONST
+    let f: u32 = c.cur_fn
+    let key: u64 = c.fns[f].key
     let start: u32 = a.stmts[sid].a
     let len: u32 = a.stmts[sid].b
     let i: u32 = 0u32
     while i < len {
-        comp_declare_pat(mut c, a, mut strs, a.var_decls[start + i].pat, kind, true, is_const)
+        let dp: u32 = a.var_decls[start + i].pat
+        let tdz: bool = tdz_keep || comp_decl_tdz_needed(c, a, mut strs, dp, key, seen)
+        comp_declare_pat(mut c, a, mut strs, dp, kind, true, is_const, tdz)
         i = i + 1u32
     }
 }
@@ -3077,9 +4185,25 @@ priv fn comp_block_enter(mut c: Comp, a: AstArena, mut strs: StrTable, start: u3
     let f: u32 = c.cur_fn
     let key: u64 = c.fns[f].key
     comp_scope_push(mut c, COMP_SCOPE_BLOCK)
+    // The dead-zone stores of this block's lexical names. A name no earlier statement (and no
+    // initialiser of its own statement) mentions cannot be read before its own store, so it skips
+    // the `OP_UNINIT`; `seen` carries the names the block has read so far and is only built up to
+    // the last declaration statement, so a block without one walks nothing extra.
+    let last: u32 = COMP_NONE
+    let d: u32 = 0u32
+    while d < len {
+        let sd: u32 = a.id_pool[start + d]
+        if a.stmts[sd].kind == STMT_VAR && a.stmts[sd].sub_kind != VAR_VAR { last = d }
+        d = d + 1u32
+    }
+    let seen: NameTable = NameTable { used: [], child: [] }
     let i: u32 = 0u32
     while i < len {
-        comp_declare_stmt(mut c, a, mut strs, a.id_pool[start + i])
+        let sid: u32 = a.id_pool[start + i]
+        if last != COMP_NONE && i <= last {
+            comp_scan_reads(mut c, a, mut strs, sid, mut seen)
+        }
+        comp_declare_stmt(mut c, a, mut strs, sid, false, seen)
         i = i + 1u32
     }
     let j: u32 = 0u32
@@ -3171,7 +4295,7 @@ priv fn comp_fn_params(mut c: Comp, a: AstArena, mut strs: StrTable, ps: u32, pl
         } else {
             basic = false
             comp_emit(mut c, OP_GET_LOCAL, i, 0u32, a.pats[pid].pos)
-            comp_declare_pat(mut c, a, mut strs, pid, COMP_LK_PARAM, true, false)
+            comp_declare_pat(mut c, a, mut strs, pid, COMP_LK_PARAM, true, false, true)
             comp_bind_pat(mut c, a, mut strs, pid, COMP_BIND_DECL, false)
         }
         i = i + 1u32
@@ -3179,7 +4303,7 @@ priv fn comp_fn_params(mut c: Comp, a: AstArena, mut strs: StrTable, ps: u32, pl
     if rest_pos != COMP_NONE {
         let pid: u32 = a.id_pool[ps + rest_pos]
         comp_emit(mut c, OP_GET_LOCAL, rest_pos, 0u32, a.pats[pid].pos)
-        comp_declare_pat(mut c, a, mut strs, a.pats[pid].a, COMP_LK_PARAM, true, false)
+        comp_declare_pat(mut c, a, mut strs, a.pats[pid].a, COMP_LK_PARAM, true, false, true)
         comp_bind_pat(mut c, a, mut strs, a.pats[pid].a, COMP_BIND_DECL, false)
     }
     c.prog.protos[pi].length = length
@@ -3211,8 +4335,12 @@ priv fn comp_fn_body(mut c: Comp, a: AstArena, mut strs: StrTable, ps: u32, pl: 
         comp_emit(mut c, OP_GEN_START, 0u32, 0u32, 0u32)
     }
     if expr_body != AST_NONE {
-        comp_expr(mut c, a, mut strs, expr_body)
-        comp_emit(mut c, OP_RETURN, 0u32, 0u32, a.exprs[expr_body].pos)
+        // An expression body is a return: a conditional splits at its test so each arm
+        // returns its own value, and a plain local returns without a stack round trip.
+        if comp_return_leaf(mut c, a, mut strs, expr_body, a.exprs[expr_body].pos) == false {
+            comp_expr(mut c, a, mut strs, expr_body)
+            comp_emit(mut c, OP_RETURN, 0u32, 0u32, a.exprs[expr_body].pos)
+        }
     } else {
         comp_stmt_list(mut c, a, mut strs, bs, bl, false)
         comp_emit(mut c, OP_UNDEF, 0u32, 0u32, 0u32)
@@ -3331,8 +4459,89 @@ priv fn comp_fast_loop_slot(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u
     lv.slot
 }
 
+/// The counted loop's wave-2 shape, kept for limits no fused footer can take (a member
+/// read, a negative or an oversized constant): the limit is read every iteration and
+/// `OP_FOR_LOOP_LT` compares it against the index slot.
+priv fn comp_fast_loop_generic(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, fast: u32, pos: u32) {
+    let test_expr: u32 = a.stmts[sid].b
+    let body: u32 = a.stmts[sid].e
+    // The fast path only accepts an uncaptured index, so the head has no cell to copy.
+    let labels: Vec<u32> = comp_take_labels(mut c)
+    let top: u32 = comp_here(c)
+    comp_expr(mut c, a, mut strs, a.exprs[test_expr].b)
+    let op: u8 = if a.exprs[test_expr].op == TOK_LE { OP_FOR_LOOP_LE } else { OP_FOR_LOOP_LT }
+    let out: u32 = comp_emit_at(mut c, op, fast, COMP_NONE, pos)
+    comp_loop_push(mut c, COMP_LOOP_LOOP, labels, COMP_NONE, false, 0u32, COMP_ITER_NONE)
+    comp_stmt_noval(mut c, a, mut strs, body)
+    comp_loop_set_cont_here(mut c)
+    comp_emit(mut c, OP_INC_LOCAL, fast, 0u32, pos)
+    comp_emit(mut c, OP_JUMP, top, 0u32, pos)
+    let end: u32 = comp_here(c)
+    comp_patch_b(mut c, out, end)
+    comp_loop_patch_breaks(mut c, end)
+    comp_loop_drop(mut c)
+}
+
+/// True when a statement tree has no call/new expressions (a tight leaf loop body).
+priv fn comp_stmt_is_call_free(a: AstArena, sid: u32, depth: u32) -> bool {
+    if sid == AST_NONE || depth > 32u32 { return false }
+    let k: u8 = a.stmts[sid].kind
+    if k == STMT_EMPTY || k == STMT_BREAK || k == STMT_CONTINUE { return true }
+    if k == STMT_BLOCK {
+        let off: u32 = a.stmts[sid].a
+        let cnt: u32 = a.stmts[sid].b
+        let i: u32 = 0u32
+        while i < cnt {
+            if comp_stmt_is_call_free(a, a.id_pool[off + i], depth + 1u32) == false { return false }
+            i += 1u32
+        }
+        return true
+    }
+    if k == STMT_EXPR {
+        return comp_expr_is_call_free(a, a.stmts[sid].a, depth + 1u32)
+    }
+    if k == STMT_VAR {
+        let off: u32 = a.stmts[sid].a
+        let cnt: u32 = a.stmts[sid].b
+        let i: u32 = 0u32
+        while i < cnt {
+            let init_e: u32 = a.var_decls[off + i].init
+            if init_e != AST_NONE && comp_expr_is_call_free(a, init_e, depth + 1u32) == false { return false }
+            i += 1u32
+        }
+        return true
+    }
+    if k == STMT_FOR {
+        return comp_stmt_is_call_free(a, a.stmts[sid].e, depth + 1u32)
+    }
+    if k == STMT_IF {
+        if comp_expr_is_call_free(a, a.stmts[sid].a, depth + 1u32) == false { return false }
+        if comp_stmt_is_call_free(a, a.stmts[sid].b, depth + 1u32) == false { return false }
+        if a.stmts[sid].c != AST_NONE && comp_stmt_is_call_free(a, a.stmts[sid].c, depth + 1u32) == false { return false }
+        return true
+    }
+    false
+}
+
+priv fn comp_expr_is_call_free(a: AstArena, eid: u32, depth: u32) -> bool {
+    if eid == AST_NONE || depth > 32u32 { return false }
+    let k: u8 = a.exprs[eid].kind
+    if k == EXPR_CALL || k == EXPR_OPT_CALL || k == EXPR_NEW { return false }
+    if k == EXPR_NUM || k == EXPR_STR || k == EXPR_BOOL || k == EXPR_NULL || k == EXPR_IDENT || k == EXPR_THIS { return true }
+    if k == EXPR_UNARY || k == EXPR_UPDATE { return comp_expr_is_call_free(a, a.exprs[eid].a, depth + 1u32) }
+    if k == EXPR_BINARY || k == EXPR_LOGICAL || k == EXPR_ASSIGN || k == EXPR_MEMBER {
+        if comp_expr_is_call_free(a, a.exprs[eid].a, depth + 1u32) == false { return false }
+        if a.exprs[eid].b != AST_NONE && comp_expr_is_call_free(a, a.exprs[eid].b, depth + 1u32) == false { return false }
+        return true
+    }
+    if k == EXPR_COND {
+        return comp_expr_is_call_free(a, a.exprs[eid].a, depth + 1u32) && comp_expr_is_call_free(a, a.exprs[eid].b, depth + 1u32) && comp_expr_is_call_free(a, a.exprs[eid].c, depth + 1u32)
+    }
+    false
+}
+
 /// `for (...) body`, with the counted-loop peephole.
-priv fn comp_for_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
+priv fn comp_for_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, keep: bool) {
     let pos: u32 = a.stmts[sid].pos
     let is_decl: bool = a.stmts[sid].flag_a
     let init: u32 = a.stmts[sid].a
@@ -3341,7 +4550,11 @@ priv fn comp_for_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
     let body: u32 = a.stmts[sid].e
     comp_scope_push(mut c, COMP_SCOPE_LOOP)
     if is_decl && init != AST_NONE {
-        comp_declare_stmt(mut c, a, mut strs, init)
+        // Nothing runs before the head's initialisers, so a binding they never read needs no
+        // dead-zone store; `for (let i = i; ...)` does read `i` and keeps it.
+        let head: NameTable = NameTable { used: [], child: [] }
+        comp_scan_reads(mut c, a, mut strs, init, mut head)
+        comp_declare_stmt(mut c, a, mut strs, init, false, head)
     }
     if init != AST_NONE {
         if is_decl {
@@ -3353,21 +4566,66 @@ priv fn comp_for_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
     }
     let fast: u32 = comp_fast_loop_slot(mut c, a, mut strs, sid)
     if fast != COMP_NONE {
-        let labels: Vec<u32> = comp_take_labels(mut c)
-        let top: u32 = comp_here(c)
-        comp_expr(mut c, a, mut strs, a.exprs[test_expr].b)
-        let op: u8 = if a.exprs[test_expr].op == TOK_LE { OP_FOR_LOOP_LE } else { OP_FOR_LOOP_LT }
-        let out: u32 = comp_emit_at(mut c, op, fast, COMP_NONE, pos)
-        comp_loop_push(mut c, COMP_LOOP_LOOP, labels, COMP_NONE, false, 0u32, COMP_ITER_NONE)
-        comp_stmt(mut c, a, mut strs, body)
-        comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
-        comp_loop_set_cont_here(mut c)
-        comp_emit(mut c, OP_INC_LOCAL, fast, 0u32, pos)
-        comp_emit(mut c, OP_JUMP, top, 0u32, pos)
-        let end: u32 = comp_here(c)
-        comp_patch_b(mut c, out, end)
-        comp_loop_patch_breaks(mut c, end)
-        comp_loop_drop(mut c)
+        // The header's increment, comparison and jump become the loop's footer, so the
+        // test runs once on entry and once per iteration from the back edge. The footer
+        // re-reads the index slot, so a body that assigns `i` keeps JS semantics.
+        let le: bool = a.exprs[test_expr].op == TOK_LE
+        let limit: u32 = a.exprs[test_expr].b
+        let lim_slot: u32 = comp_small_local(c, a, mut strs, limit)
+        let lim_opt: Option<i32> = comp_int_lit(c, a, mut strs, limit)
+        let lim_k: i32 = if lim_opt is .Some(v) { v } else { -1i32 }
+        let small: bool = lim_k >= 0i32 && lim_k <= 127i32
+        let entry_len: u32 = if small { 1u32 } else { 4u32 }
+        let here: u32 = comp_here(c)
+        // A constant limit rides in the footer's `b`, but the body's start only has 16
+        // bits; a plain local limit takes two 16-bit slot fields instead. The constant
+        // wins when there is one: `const n = 100000` needs no slot read at all.
+        let fast_ok: bool = fast < 65536u32
+        let small_ok: bool = small == false || comp_stmt_is_call_free(a, body, 0u32)
+        let case_a: bool = lim_k >= 0i32 && fast_ok && small_ok && (here + entry_len) < 65536u32
+        let case_b: bool = case_a == false && lim_slot != COMP_NONE && lim_slot != fast && fast_ok
+        if case_b || case_a {
+            let labels: Vec<u32> = comp_take_labels(mut c)
+            let out: u32 = COMP_NONE
+            if case_b {
+                let opent: u8 = if le { OP_JUMP_IF_FALSE_LE_LOCAL } else { OP_JUMP_IF_FALSE_LT_LOCAL }
+                let at: u32 = comp_emit_at(mut c, opent, fast | (lim_slot << 16u32), COMP_NONE, pos)
+                out = at | COMP_PATCH_B
+            } else if small {
+                let kind: u32 = if le { BC_CMP_LE } else { BC_CMP_LT }
+                let packed: u32 = fast | ((kind & 0xffu32) << 16u32) | ((lim_k.to_u32() & 0xffu32) << 24u32)
+                let at: u32 = comp_emit_at(mut c, OP_JUMP_UNLESS_LOCAL_I, packed, COMP_NONE, pos)
+                out = at | COMP_PATCH_B
+            } else {
+                comp_emit(mut c, OP_GET_LOCAL, fast, 0u32, pos)
+                comp_emit(mut c, OP_INT, lim_k.to_u32(), 0u32, pos)
+                let cmpop: u8 = if le { OP_LE } else { OP_LT }
+                comp_emit(mut c, cmpop, 0u32, 0u32, pos)
+                out = comp_jump(mut c, OP_JUMP_IF_FALSE, pos)
+            }
+            comp_loop_push(mut c, COMP_LOOP_LOOP, labels, COMP_NONE, false, 0u32, COMP_ITER_NONE)
+            let body_pc: u32 = comp_here(c)
+            comp_stmt_noval(mut c, a, mut strs, body)
+            comp_loop_set_cont_here(mut c)
+            let foot: u8 = OP_FOR_LOOP_LT_K
+            if case_b {
+                foot = OP_FOR_LOOP_LT_FUSED
+                if le { foot = OP_FOR_LOOP_LE_FUSED }
+            } else {
+                if le { foot = OP_FOR_LOOP_LE_K }
+            }
+            if case_b {
+                comp_emit(mut c, foot, fast | (lim_slot << 16u32), body_pc, pos)
+            } else {
+                comp_emit(mut c, foot, fast | (body_pc << 16u32), lim_k.to_u32(), pos)
+            }
+            let end: u32 = comp_here(c)
+            comp_patch_jump(mut c, out, end)
+            comp_loop_patch_breaks(mut c, end)
+            comp_loop_drop(mut c)
+        } else {
+            comp_fast_loop_generic(mut c, a, mut strs, sid, fast, pos)
+        }
     } else {
         let labels: Vec<u32> = comp_take_labels(mut c)
         let copies: Vec<u32> = comp_loop_cells(mut c, a, mut strs, sid)
@@ -3375,56 +4633,58 @@ priv fn comp_for_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
         let top: u32 = comp_here(c)
         let out: u32 = COMP_NONE
         if test_expr != AST_NONE {
-            comp_expr(mut c, a, mut strs, test_expr)
-            out = comp_jump(mut c, OP_JUMP_IF_FALSE, pos)
+            out = comp_jump_if_false(mut c, a, mut strs, test_expr, pos)
         }
         comp_loop_push(mut c, COMP_LOOP_LOOP, labels, COMP_NONE, false, 0u32, COMP_ITER_NONE)
-        comp_stmt(mut c, a, mut strs, body)
-        comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
+        comp_stmt_noval(mut c, a, mut strs, body)
         comp_loop_set_cont_here(mut c)
         comp_loop_copy_cells(mut c, copies)
         if update != AST_NONE {
-            comp_expr(mut c, a, mut strs, update)
-            comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
+            // `i++` in a loop head is a statement: no value is wanted.
+            if comp_expr_drop(mut c, a, mut strs, update) == false {
+                comp_expr(mut c, a, mut strs, update)
+                comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
+            }
         }
         comp_emit(mut c, OP_JUMP, top, 0u32, pos)
         let end: u32 = comp_here(c)
         if out != COMP_NONE {
-            comp_patch(mut c, out, end)
+            comp_patch_jump(mut c, out, end)
         }
         comp_loop_patch_breaks(mut c, end)
         comp_loop_drop(mut c)
     }
     comp_scope_pop(mut c)
-    comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
+    if keep {
+        comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
+    }
 }
 
 /// `while (test) body`.
-priv fn comp_while_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
+priv fn comp_while_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, keep: bool) {
     let pos: u32 = a.stmts[sid].pos
     let top: u32 = comp_here(c)
-    comp_expr(mut c, a, mut strs, a.stmts[sid].a)
-    let out: u32 = comp_jump(mut c, OP_JUMP_IF_FALSE, pos)
+    let out: u32 = comp_jump_if_false(mut c, a, mut strs, a.stmts[sid].a, pos)
     let lbls: Vec<u32> = comp_take_labels(mut c)
     comp_loop_push(mut c, COMP_LOOP_LOOP, lbls, top, true, 0u32, COMP_ITER_NONE)
-    comp_stmt(mut c, a, mut strs, a.stmts[sid].b)
-    comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
+    comp_stmt_noval(mut c, a, mut strs, a.stmts[sid].b)
     comp_emit(mut c, OP_JUMP, top, 0u32, pos)
     let end: u32 = comp_here(c)
-    comp_patch(mut c, out, end)
+    comp_patch_jump(mut c, out, end)
     comp_loop_patch_breaks(mut c, end)
     comp_loop_drop(mut c)
-    comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
+    if keep {
+        comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
+    }
 }
 
 /// `do body while (test);`
-priv fn comp_do_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
+priv fn comp_do_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, keep: bool) {
     let pos: u32 = a.stmts[sid].pos
     let top: u32 = comp_here(c)
     let lbls: Vec<u32> = comp_take_labels(mut c)
     comp_loop_push(mut c, COMP_LOOP_LOOP, lbls, COMP_NONE, false, 0u32, COMP_ITER_NONE)
-    comp_stmt(mut c, a, mut strs, a.stmts[sid].a)
-    comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
+    comp_stmt_noval(mut c, a, mut strs, a.stmts[sid].a)
     comp_loop_set_cont_here(mut c)
     comp_expr(mut c, a, mut strs, a.stmts[sid].b)
     let back: u32 = comp_jump(mut c, OP_JUMP_IF_TRUE, pos)
@@ -3432,11 +4692,13 @@ priv fn comp_do_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
     let end: u32 = comp_here(c)
     comp_loop_patch_breaks(mut c, end)
     comp_loop_drop(mut c)
-    comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
+    if keep {
+        comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
+    }
 }
 
 /// `for (x of y)`, `for (x in y)`, `for await (x of y)`.
-priv fn comp_for_in_of(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
+priv fn comp_for_in_of(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32, keep: bool) {
     let pos: u32 = a.stmts[sid].pos
     let is_of: bool = a.stmts[sid].kind == STMT_FOR_OF
     let is_await: bool = a.stmts[sid].flag_a
@@ -3448,7 +4710,10 @@ priv fn comp_for_in_of(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
     // `for (let item of item)` reads the new binding and throws.
     comp_scope_push(mut c, COMP_SCOPE_LOOP)
     if decl != AST_NONE {
-        comp_declare_stmt(mut c, a, mut strs, decl)
+        // The right-hand side runs in the head's scope, so a name it reads keeps its dead zone.
+        let head: NameTable = NameTable { used: [], child: [] }
+        comp_scan_expr(mut c, a, mut strs, right, mut head)
+        comp_declare_stmt(mut c, a, mut strs, decl, false, head)
     }
     comp_expr(mut c, a, mut strs, right)
     let it: u32 = comp_new_tmp(mut c)
@@ -3472,8 +4737,7 @@ priv fn comp_for_in_of(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
     }
     comp_loop_push(mut c, COMP_LOOP_LOOP, labels, COMP_NONE, false, it, COMP_ITER_SYNC)
     comp_bind_loop(mut c, a, mut strs, decl, left_expr, pos)
-    comp_stmt(mut c, a, mut strs, body)
-    comp_emit(mut c, OP_POP, 0u32, 0u32, pos)
+    comp_stmt_noval(mut c, a, mut strs, body)
     comp_loop_set_cont_here(mut c)
     comp_emit(mut c, OP_JUMP, top, 0u32, pos)
     let done: u32 = comp_here(c)
@@ -3482,7 +4746,9 @@ priv fn comp_for_in_of(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
     comp_loop_drop(mut c)
     comp_emit(mut c, OP_ITER_CLOSE, it, 0u32, pos)
     comp_scope_pop(mut c)
-    comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
+    if keep {
+        comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
+    }
 }
 
 /// Binds the value on TOS to a `for..of`/`for..in` head.
@@ -3532,11 +4798,20 @@ priv fn comp_switch_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32)
         let cn0: u32 = a.cases[start + j].stmts_len
         let m: u32 = 0u32
         while m < cn0 {
-            comp_declare_stmt(mut c, a, mut strs, a.id_pool[cs0 + m])
+            comp_declare_stmt(mut c, a, mut strs, a.id_pool[cs0 + m], true, NameTable { used: [], child: [] })
             m = m + 1u32
         }
         comp_hoist_funcs(mut c, a, mut strs, cs0, cn0)
         j = j + 1u32
+    }
+    // A later case can jump over a `let` declared in this block, so every read of one
+    // keeps the temporal-dead-zone check even after its own case has stored.
+    let mark: u32 = comp_scope_start(c)
+    let bf: u32 = c.cur_fn
+    let bi: u32 = mark
+    while bi < c.fns[bf].locals.len().to_u32() {
+        c.fns[bf].locals[bi].switch_bound = true
+        bi = bi + 1u32
     }
     let case_pcs: Vec<u32> = []
     let default_at: u32 = COMP_NONE
@@ -3665,7 +4940,7 @@ priv fn comp_try_stmt_body(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u3
 priv fn comp_catch_body(mut c: Comp, a: AstArena, mut strs: StrTable, cb: u32, cp: u32, has_param: bool) {
     comp_scope_push(mut c, COMP_SCOPE_BLOCK)
     if has_param && cp != AST_NONE {
-        comp_declare_pat(mut c, a, mut strs, cp, COMP_LK_CATCH, true, false)
+        comp_declare_pat(mut c, a, mut strs, cp, COMP_LK_CATCH, true, false, true)
         comp_bind_pat(mut c, a, mut strs, cp, COMP_BIND_DECL, false)
     } else {
         comp_emit(mut c, OP_POP, 0u32, 0u32, a.stmts[cb].pos)
@@ -3732,6 +5007,26 @@ priv fn comp_labelled_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u3
     comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
 }
 
+/// Records a numeric literal initializer: the slot can keep a number, and a `const`
+/// read can push the literal instead of touching the slot.
+priv fn comp_mark_decl(mut c: Comp, a: AstArena, mut strs: StrTable, dp: u32, di: u32, sub: u8) {
+    if di == AST_NONE { return }
+    if a.pats[dp].kind != PAT_IDENT { return }
+    if a.exprs[di].kind != EXPR_NUM { return }
+    let nm: u32 = str_intern(mut strs, a.pats[dp].str_val)
+    let hit: RefHit = comp_find(c, nm)
+    if hit.found == false { return }
+    if hit.level != c.cur_fn { return }
+    let lv: LocalVar = c.fns[hit.level].locals[hit.li]
+    if lv.is_cell { return }
+    let num: f64 = a.exprs[di].num_val
+    c.fns[hit.level].locals[hit.li].num_ok = true
+    if sub == VAR_CONST {
+        c.fns[hit.level].locals[hit.li].has_const_num = true
+        c.fns[hit.level].locals[hit.li].const_num = num
+    }
+}
+
 /// Compiles a `var`/`let`/`const` statement.
 priv fn comp_var_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
     let sub: u8 = a.stmts[sid].sub_kind
@@ -3744,6 +5039,7 @@ priv fn comp_var_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
         let di: u32 = a.var_decls[start + i].init
         let k: u8 = a.pats[dp].kind
         let skip: bool = sub == VAR_VAR && di == AST_NONE && k == PAT_IDENT
+        let open: bool = comp_init_open(mut c, a, mut strs, dp, di)
         if skip == false {
             if di == AST_NONE {
                 comp_emit(mut c, OP_UNDEF, 0u32, 0u32, a.var_decls[start + i].pos)
@@ -3751,8 +5047,33 @@ priv fn comp_var_stmt(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
                 comp_expr(mut c, a, mut strs, di)
             }
             comp_bind_pat(mut c, a, mut strs, dp, mode, false)
+            comp_mark_decl(mut c, a, mut strs, dp, di, sub)
         }
+        if open { comp_init_close(mut c) }
         i = i + 1u32
+    }
+}
+
+/// Records that the initializer of `dp` is the function expression being compiled, so
+/// a call through that binding inside it needs no dead-zone check. Returns true when a
+/// mark was pushed and `comp_init_close` must pop it.
+priv fn comp_init_open(mut c: Comp, a: AstArena, mut strs: StrTable, dp: u32, di: u32) -> bool {
+    if di == AST_NONE || dp == AST_NONE { return false }
+    if a.exprs[di].kind != EXPR_FUNC && a.exprs[di].kind != EXPR_ARROW { return false }
+    if a.pats[dp].kind != PAT_IDENT { return false }
+    let nm: u32 = str_intern(mut strs, a.pats[dp].str_val)
+    let hit: RefHit = comp_find(c, nm)
+    if hit.found == false { return false }
+    if hit.level != c.cur_fn { return false }
+    c.inits.push((hit.level.to_u64() << 32u64) | hit.li.to_u64())
+    true
+}
+
+/// Drops the innermost pending-initializer mark.
+priv fn comp_init_close(mut c: Comp) {
+    let n: u32 = c.inits.len().to_u32()
+    if n > 0u32 {
+        c.inits.truncate((n - 1u32).to_u64())
     }
 }
 
@@ -3865,11 +5186,11 @@ priv fn comp_stmt_body(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
         comp_stmt_list(mut c, a, mut strs, a.stmts[sid].a, a.stmts[sid].b, true)
         comp_scope_pop(mut c)
     } else if k == STMT_IF {
-        comp_expr(mut c, a, mut strs, a.stmts[sid].a)
-        let els: u32 = comp_jump(mut c, OP_JUMP_IF_FALSE, pos)
+        let els: u32 = comp_jump_if_false(mut c, a, mut strs, a.stmts[sid].a, pos)
         comp_stmt(mut c, a, mut strs, a.stmts[sid].b)
         let end: u32 = comp_jump(mut c, OP_JUMP, pos)
-        comp_patch_here(mut c, els)
+        let here: u32 = comp_here(c)
+        comp_patch_jump(mut c, els, here)
         if a.stmts[sid].c != AST_NONE {
             comp_stmt(mut c, a, mut strs, a.stmts[sid].c)
         } else {
@@ -3877,13 +5198,13 @@ priv fn comp_stmt_body(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
         }
         comp_patch_here(mut c, end)
     } else if k == STMT_WHILE {
-        comp_while_stmt(mut c, a, mut strs, sid)
+        comp_while_stmt(mut c, a, mut strs, sid, true)
     } else if k == STMT_DO_WHILE {
-        comp_do_stmt(mut c, a, mut strs, sid)
+        comp_do_stmt(mut c, a, mut strs, sid, true)
     } else if k == STMT_FOR {
-        comp_for_stmt(mut c, a, mut strs, sid)
+        comp_for_stmt(mut c, a, mut strs, sid, true)
     } else if k == STMT_FOR_IN || k == STMT_FOR_OF {
-        comp_for_in_of(mut c, a, mut strs, sid)
+        comp_for_in_of(mut c, a, mut strs, sid, true)
     } else if k == STMT_SWITCH {
         comp_switch_stmt(mut c, a, mut strs, sid)
     } else if k == STMT_TRY {
@@ -3894,13 +5215,7 @@ priv fn comp_stmt_body(mut c: Comp, a: AstArena, mut strs: StrTable, sid: u32) {
         comp_emit(mut c, OP_THROW, 0u32, 0u32, pos)
         comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
     } else if k == STMT_RETURN {
-        if a.stmts[sid].a != AST_NONE {
-            comp_expr(mut c, a, mut strs, a.stmts[sid].a)
-        } else {
-            comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
-        }
-        comp_unwind(mut c, a, mut strs, 0u32, pos)
-        comp_emit(mut c, OP_RETURN, 0u32, 0u32, pos)
+        comp_return(mut c, a, mut strs, a.stmts[sid].a, pos)
         comp_emit(mut c, OP_UNDEF, 0u32, 0u32, pos)
     } else if k == STMT_BREAK {
         comp_break_stmt(mut c, a, mut strs, sid, true)
@@ -3953,6 +5268,7 @@ fn comp_compile_ast(arena: AstArena, body_start: u32, body_len: u32, src: str, m
         chain_pcs: []
         hoisted: []
         pending_labels: []
+        inits: []
         failed: false
         error: comp_diag(DIAG_PARSE_ERROR, "")
         max_insts: max_insts

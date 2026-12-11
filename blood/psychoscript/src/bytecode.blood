@@ -239,6 +239,141 @@ const OP_THROW_TYPE: u8 = 134u8
 const OP_THROW_UNSUPPORTED: u8 = 135u8
 const OP_IMPORT: u8 = 136u8
 
+// ---------------------------------------------------------------- wave-2 superinstructions
+
+// General-purpose fused opcodes, added after the original set. Each one stands in for a short
+// instruction sequence the compiler emits today (two local reads and an add, a loop's increment
+// plus its comparison, an element load with a constant index) so a hot loop dispatches once where
+// it used to dispatch three times. Nothing below renumbers `0..136`: existing programs, snapshots
+// and `tests_compiler.blood` keep their opcode values.
+
+/// `TOS = TOS - (a as i32)`: subtract a small constant from the value on top of the stack.
+const OP_SUB_I: u8 = 137u8
+/// `TOS = TOS / (a as i32)`: divide the value on top of the stack by a small constant.
+const OP_DIV_I: u8 = 138u8
+/// `push local[a]; push local[b]`: two local reads in one dispatch.
+const OP_GET_LOCAL2: u8 = 139u8
+/// `a = slot1 | (slot2 << 16)`, `b = target_pc`: jump when `!(local[slot1] < local[slot2])`.
+const OP_JUMP_IF_FALSE_LT_LOCAL: u8 = 140u8
+/// `a = slot1 | (slot2 << 16)`, `b = target_pc`: jump when `!(local[slot1] <= local[slot2])`.
+const OP_JUMP_IF_FALSE_LE_LOCAL: u8 = 141u8
+/// `a = (cmp_kind << 24) | (imm_i24 & 0xffffff)`, `b = target_pc`: pop TOS, compare it with the
+/// sign-extended 24-bit immediate and jump when the comparison is false. `cmp_kind` is one of the
+/// `BC_CMP_*` values.
+const OP_JUMP_UNLESS_I: u8 = 142u8
+/// `a = idx_slot | (lim_slot << 16)`, `b = body_pc`: the counted loop's back edge. `idx += 1` and
+/// while `idx < lim` the loop ticks (the interrupt check) and jumps to `body_pc`.
+const OP_FOR_LOOP_LT_FUSED: u8 = 143u8
+/// `a = idx_slot | (lim_slot << 16)`, `b = body_pc`: as `OP_FOR_LOOP_LT_FUSED` with `idx <= lim`.
+const OP_FOR_LOOP_LE_FUSED: u8 = 144u8
+/// `a = idx_slot | (body_pc << 16)`, `b = imm_limit_u32`: the back edge of a loop whose limit is a
+/// constant. `idx += 1` and while `idx < b` the loop ticks and jumps to `body_pc`.
+const OP_FOR_LOOP_LT_K: u8 = 145u8
+/// `a = idx_slot | (body_pc << 16)`, `b = imm_limit_u32`: as `OP_FOR_LOOP_LT_K` with `idx <= b`.
+const OP_FOR_LOOP_LE_K: u8 = 146u8
+/// `a = op_kind | (slot_a << 8) | (slot_b << 20)`: push `local[slot_a] op local[slot_b]`, where
+/// `op_kind` is one of the `BC_ARITH_*` values. Neither input touches the operand stack.
+const OP_ARITH_LOCALS: u8 = 147u8
+/// `a = op_kind`, `b = slot`: replace TOS with `TOS op local[slot]`. `op_kind` is `BC_ARITH_*`.
+const OP_ARITH_LOCAL_R: u8 = 148u8
+/// `a = op_kind`, `b = slot`: replace TOS with `local[slot] op TOS`. `op_kind` is `BC_ARITH_*`.
+const OP_ARITH_LOCAL_L: u8 = 149u8
+/// `a = slot`: `local[slot] += pop()`.
+const OP_ADD_LOCAL: u8 = 150u8
+/// `a = kind | (dst << 8) | (src1 << 20)`, `b = src2_or_imm`: `dst = src1 op src2` in one
+/// instruction with no stack traffic. `kind` is a `BC_LSTORE_*`: the first five read `b` as a
+/// slot, the `_I` kinds read `b` as the immediate operand.
+const OP_LOCAL_STORE: u8 = 151u8
+/// `a = arr_slot | (idx_slot << 16)`, `b = offset_u32`: push `local[arr][local[idx] + b]`.
+const OP_GET_ELEM_LOCAL_OFF: u8 = 152u8
+/// `a = arr_slot | (idx_slot << 16)`, `b = offset_u32`: pop a value and store it at
+/// `local[arr][local[idx] + b]`.
+const OP_SET_ELEM_LOCAL_OFF: u8 = 153u8
+/// `a = arr_slot | (idx_slot << 16)`, `b = scale | (offset << 16)`: push
+/// `local[arr][local[idx] * scale + offset]`.
+const OP_GET_ELEM_SCALE_OFF: u8 = 154u8
+/// `a = arr_slot | (idx_slot << 16)`, `b = scale | (offset << 16)`: pop a value and store it at
+/// `local[arr][local[idx] * scale + offset]`.
+const OP_SET_ELEM_SCALE_OFF: u8 = 155u8
+/// `a = arr_slot | (i_slot << 16)`, `b = stride | (j_slot << 16)`: push the row-major element
+/// `local[arr][local[i] * stride + local[j]]`, a matrix read.
+const OP_GET_ELEM_STRIDE: u8 = 156u8
+/// `a = arr_slot | (i_slot << 16)`, `b = stride | (j_slot << 16)`: pop a value and store it at
+/// `local[arr][local[i] * stride + local[j]]`.
+const OP_SET_ELEM_STRIDE: u8 = 157u8
+/// `a = slot`: return `local[slot]`, so a trailing `return x` is one dispatch instead of a local
+/// read followed by a return.
+const OP_RETURN_LOCAL: u8 = 158u8
+/// `a = atom_id`, `b = local_slot | (ic_slot << 16)`: push `local[local_slot][atom_id]`, reading
+/// through inline-cache slot `ic_slot` (assigned by `bc_assign_ic_slots`). The atom is a whole word
+/// in `a` because a `StrId` does not fit in 16 bits.
+const OP_GET_PROP_LOCAL: u8 = 159u8
+/// `a = slot`: `local[slot] = local[slot] + pop()`, appending a string in place; the hook the
+/// string-builder fast path uses.
+const OP_STR_APPEND_LOCAL: u8 = 160u8
+/// `obj[key] = val` in statement position: pop the value, the key and the object, in that order,
+/// and store without pushing the value back. Saves the `OP_DUP` + `OP_POP` around `OP_SET_ELEM`.
+const OP_SET_ELEM_DROP: u8 = 161u8
+/// `a = slot`: `local[slot] = pop()` in statement position, without the `OP_DUP` + `OP_POP` an
+/// assignment expression costs when its value is discarded.
+const OP_SET_LOCAL_DROP: u8 = 162u8
+
+// Wave-3 superinstructions: a constant element index, a local compared against a small signed
+// immediate, arithmetic against a constant, and one-argument calls through an upvalue or a local.
+// As with wave 2, nothing here renumbers `0..162`.
+
+/// `a = arr_slot`, `b = idx_u32`: push `local[a][b]`, a constant-index read of an array or a
+/// TypedArray (`m[0]`, `m[4]`, `out[15]`).
+const OP_GET_ELEM_K: u8 = 163u8
+/// `a = arr_slot`, `b = idx_u32`: pop a value and store it at `local[a][b]`, a constant-index
+/// write in statement position (`m[0] = c`).
+const OP_SET_ELEM_K: u8 = 164u8
+/// `a = (slot & 0xFFFF) | ((cmp_kind & 0xFF) << 16) | (((imm_i8 as u32) & 0xFF) << 24)`,
+/// `b = target_pc`: compare `local[slot]` with the signed 8-bit immediate and jump to `b` when the
+/// comparison is false. `cmp_kind` is one of the `BC_CMP_*` values, so `n < 2 ? ...` or
+/// `i < 10` tests the local in one dispatch instead of a local read, an integer push and a
+/// compare.
+const OP_JUMP_UNLESS_LOCAL_I: u8 = 165u8
+/// `a = slot`, `b = imm_i32_bits`: push `local[a] - imm` (`n - 1`, `n - 2`).
+const OP_LOCAL_SUB_I: u8 = 166u8
+/// `a = slot`, `b = imm_i32_bits`: push `local[a] * imm` (`i * 3`).
+const OP_LOCAL_MUL_I: u8 = 167u8
+/// `a = upval_idx`, `b = 0`: pop one argument `arg0` and call `upval[a](arg0)` with
+/// `this = undefined`.
+const OP_CALL_UPVAL_1: u8 = 168u8
+/// `a = local_slot`, `b = 0`: pop one argument `arg0` and call `local[a](arg0)` with
+/// `this = undefined`.
+const OP_CALL_LOCAL_1: u8 = 169u8
+/// `a = const_idx`, `b = 0`: replace TOS with `TOS * const[a]` in place (`i * 0.5`).
+const OP_MUL_CONST: u8 = 170u8
+
+// Sub-operation kinds, packed into the `a` operand (or the `kind` bits of it) of the fused
+// arithmetic, comparison and local-store opcodes.
+
+const BC_ARITH_ADD: u32 = 0u32
+const BC_ARITH_SUB: u32 = 1u32
+const BC_ARITH_MUL: u32 = 2u32
+const BC_ARITH_DIV: u32 = 3u32
+const BC_ARITH_MOD: u32 = 4u32
+
+const BC_CMP_LT: u32 = 0u32
+const BC_CMP_LE: u32 = 1u32
+const BC_CMP_GT: u32 = 2u32
+const BC_CMP_GE: u32 = 3u32
+const BC_CMP_EQ: u32 = 4u32
+const BC_CMP_NE: u32 = 5u32
+
+const BC_LSTORE_ADD: u32 = 0u32
+const BC_LSTORE_SUB: u32 = 1u32
+const BC_LSTORE_MUL: u32 = 2u32
+const BC_LSTORE_DIV: u32 = 3u32
+const BC_LSTORE_MOD: u32 = 4u32
+const BC_LSTORE_ADD_I: u32 = 5u32
+const BC_LSTORE_SUB_I: u32 = 6u32
+const BC_LSTORE_MUL_I: u32 = 7u32
+const BC_LSTORE_DIV_I: u32 = 8u32
+const BC_LSTORE_MOD_I: u32 = 9u32
+
 // ---------------------------------------------------------------- builders
 
 /// One instruction word.
@@ -338,10 +473,36 @@ fn bc_add_template(mut prog: ProgramData, move site: TemplateSite) -> u32 {
     idx
 }
 
+// ---------------------------------------------------------------- inline cache slots
+
+/// Gives every property site in the program its own inline-cache slot, so the VM can key a
+/// megamorphic-safe cache per site instead of sharing one per atom. `OP_GET_PROP`, `OP_SET_PROP`
+/// and `OP_GET_METHOD` carry the slot in `b`; `OP_GET_PROP_LOCAL` keeps its local slot in the low
+/// half of `b` and the cache slot in the high half, capped at `65535`. Returns the number of
+/// cache slots the program needs, so the reader sizes its table once.
+fn bc_assign_ic_slots(mut prog: ProgramData) -> u64 {
+    let ic_count: u64 = 0u64
+    for pi in 0..prog.protos.len() {
+        for ci in 0..prog.protos[pi].code.len() {
+            let op: u8 = prog.protos[pi].code[ci].op
+            if op == OP_GET_PROP || op == OP_SET_PROP || op == OP_GET_METHOD {
+                prog.protos[pi].code[ci].b = ic_count.to_u32()
+                ic_count = ic_count + 1u64
+            } else if op == OP_GET_PROP_LOCAL {
+                let slot: u32 = prog.protos[pi].code[ci].b & 0xffffu32
+                let ic: u32 = if ic_count < 65535u64 { ic_count.to_u32() } else { 65535u32 }
+                prog.protos[pi].code[ci].b = slot | (ic << 16u32)
+                ic_count = ic_count + 1u64
+            }
+        }
+    }
+    ic_count
+}
+
 // ---------------------------------------------------------------- disassembly
 
 /// The mnemonic of each opcode, indexed by opcode value.
-priv const BC_OP_NAMES: [str; 137] = [
+priv const BC_OP_NAMES: [str; 171] = [
     "OP_NOP", "OP_POP", "OP_DUP", "OP_DUP2", "OP_SWAP", "OP_ROT3", "OP_UNDEF", "OP_NULL",
     "OP_TRUE", "OP_FALSE", "OP_UNINIT", "OP_INT", "OP_CONST", "OP_STR", "OP_BIGINT", "OP_REGEXP",
     "OP_TEMPLATE",
@@ -368,12 +529,21 @@ priv const BC_OP_NAMES: [str; 137] = [
     "OP_ITER_NEXT", "OP_ITER_STEP", "OP_ITER_REST", "OP_ITER_CLOSE", "OP_FOR_IN", "OP_PUSH_CATCH",
     "OP_PUSH_FINALLY", "OP_POP_TRY", "OP_THROW", "OP_THROW_CONST", "OP_THROW_REF", "OP_THROW_TYPE",
     "OP_THROW_UNSUPPORTED", "OP_IMPORT",
+    "OP_SUB_I", "OP_DIV_I", "OP_GET_LOCAL2", "OP_JUMP_IF_FALSE_LT_LOCAL",
+    "OP_JUMP_IF_FALSE_LE_LOCAL", "OP_JUMP_UNLESS_I", "OP_FOR_LOOP_LT_FUSED", "OP_FOR_LOOP_LE_FUSED",
+    "OP_FOR_LOOP_LT_K", "OP_FOR_LOOP_LE_K", "OP_ARITH_LOCALS", "OP_ARITH_LOCAL_R",
+    "OP_ARITH_LOCAL_L", "OP_ADD_LOCAL", "OP_LOCAL_STORE", "OP_GET_ELEM_LOCAL_OFF",
+    "OP_SET_ELEM_LOCAL_OFF", "OP_GET_ELEM_SCALE_OFF", "OP_SET_ELEM_SCALE_OFF", "OP_GET_ELEM_STRIDE",
+    "OP_SET_ELEM_STRIDE", "OP_RETURN_LOCAL", "OP_GET_PROP_LOCAL", "OP_STR_APPEND_LOCAL",
+    "OP_SET_ELEM_DROP", "OP_SET_LOCAL_DROP",
+    "OP_GET_ELEM_K", "OP_SET_ELEM_K", "OP_JUMP_UNLESS_LOCAL_I", "OP_LOCAL_SUB_I", "OP_LOCAL_MUL_I",
+    "OP_CALL_UPVAL_1", "OP_CALL_LOCAL_1", "OP_MUL_CONST",
 ]
 
 /// The disassembly mnemonic for an opcode (`"OP_UNKNOWN"` past the defined range), so a trace or a
 /// compiler dump reads `OP_JUMP_IF_FALSE` instead of a bare number.
 fn bc_op_name(op: u8) -> str {
-    if op.to_u32() < 137u32 { BC_OP_NAMES[op.to_u64()] } else { "OP_UNKNOWN" }
+    if op.to_u32() < 171u32 { BC_OP_NAMES[op.to_u64()] } else { "OP_UNKNOWN" }
 }
 
 /// A readable dump of one prototype: its shape, its captures, then one line per instruction with
@@ -397,7 +567,7 @@ fn bc_disasm_proto(proto: FuncProto) -> str {
         let pos: u32 = 0u32
         if i < proto.pos.len() { pos = proto.pos[i] }
         s.push("  ${i}  ${bc_op_name(ins.op)}")
-        if ins.op.to_u32() >= 137u32 { s.push("(${ins.op})") }
+        if ins.op.to_u32() >= 171u32 { s.push("(${ins.op})") }
         s.push("  a=${ins.a} b=${ins.b}  @${pos}\n")
     }
     s

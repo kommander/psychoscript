@@ -90,6 +90,19 @@ priv fn cli_write_line(line: str) needs { std.sys.Stdio } {
     }
 }
 
+/// Writes the runtime's current outcome envelope, straight out of `last_outcome_json` when the run
+/// banked one: `rt_outcome_envelope` answers an owned `str`, so routing through it clones the whole
+/// envelope (megabytes for a large result) only to write it once. `abi_outcome_out` takes the same
+/// path for the C11 ABI. Only the blank outcome that precedes the first run has no JSON text banked
+/// yet, and only that path builds it.
+priv fn cli_write_envelope(rt: PsRuntime) needs { std.sys.Stdio } {
+    if rt.last_outcome_json.len > 0u64 {
+        cli_write_line(rt.last_outcome_json)
+    } else {
+        cli_write_line(rt_outcome_envelope(rt))
+    }
+}
+
 /// A non-negative millisecond count at exactly three decimal places, so a reported `0` reads
 /// `0.000` and two tools reporting the same run print the same text.
 priv fn cli_fixed3(x: f64) -> str {
@@ -114,8 +127,7 @@ priv fn cli_fixed3(x: f64) -> str {
 priv fn cli_eval(source: str) -> u8 needs { PsHostAbi, std.sys.Clock, std.sys.Stdio, std.sys.Time } {
     let rt: PsRuntime = rt_new()
     let outcome: OutcomeData = rt_eval(mut rt, source)
-    let envelope: str = rt_outcome_envelope(rt)
-    cli_write_line(envelope)
+    cli_write_envelope(rt)
     if outcome.ok { 0u8 } else { 1u8 }
 }
 
@@ -128,8 +140,7 @@ priv fn cli_file(path: str) -> u8 needs { PsHostAbi, std.sys.Clock, std.sys.Fs, 
     let rt: PsRuntime = rt_new()
     rt_register_namespace(mut rt, "tools", 0u64, 0u64, 0u64, HOST_NATIVE_NS_TAG)
     let outcome: OutcomeData = rt_eval(mut rt, source)
-    let envelope: str = rt_outcome_envelope(rt)
-    cli_write_line(envelope)
+    cli_write_envelope(rt)
     if outcome.ok { 0u8 } else { 1u8 }
 }
 
@@ -148,16 +159,14 @@ priv fn cli_bench(path: str, iterations: u64, compiled: bool) -> u8 needs { PsHo
         match rt_compile(mut rt, source) {
             .Ok(id) => prog_id = id,
             .Err(_) => {
-                let rejected: str = rt_outcome_envelope(rt)
-                cli_write_line(rejected)
+                cli_write_envelope(rt)
                 return 1u8
             },
         }
     }
     let warm: OutcomeData = if compiled { rt_eval_compiled(mut rt, prog_id) } else { rt_eval(mut rt, source) }
     if !warm.ok {
-        let failed: str = rt_outcome_envelope(rt)
-        cli_write_line(failed)
+        cli_write_envelope(rt)
         return 1u8
     }
     let times: Vec<u64> = []
@@ -175,8 +184,7 @@ priv fn cli_bench(path: str, iterations: u64, compiled: bool) -> u8 needs { PsHo
         i += 1
     }
     if broke {
-        let failed: str = rt_outcome_envelope(rt)
-        cli_write_line(failed)
+        cli_write_envelope(rt)
         return 1u8
     }
     let median_ms: f64 = 0.0f64

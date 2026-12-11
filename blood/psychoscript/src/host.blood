@@ -72,6 +72,19 @@ const HOST_NO_LEND_KIND: u32 = 255u32
 /// The modulus the bench upload tool sums bytes under, as conformance/reference.rs does.
 const HOST_UPLOAD_MOD: u64 = 1000003u64
 
+/// How many bytes one running sum carries before it is reduced modulo [[HOST_UPLOAD_MOD]]. A
+/// chunk of 1e9 bytes of 255 stays four orders of magnitude below 2^64, so reducing once per
+/// chunk answers exactly what reducing after every byte answered, without a division per byte.
+const HOST_SUM_CHUNK: u64 = 1_000_000_000u64
+
+/// How many bytes [[host_sum_bytes]] folds into one set of vector accumulators before draining
+/// them into its u64 running sum, and why it is exactly this: a `u16` lane of an accumulator
+/// takes every other byte of the 32-byte word it holds, so one fold adds at most `2 * 255 = 510`
+/// to a lane, and the four accumulators each fold `16_384 / 128 = 128` times per chunk:
+/// `128 * 510 = 65_280 <= 65_535`. No lane can wrap for a buffer of any size, and the drain then
+/// folds the sixteen lanes of each accumulator into the u64 sum, which is reduced once per chunk.
+const HOST_SUM_SIMD_CHUNK: u64 = 16_384u64
+
 // =========================================================================================
 // Public API
 // =========================================================================================
@@ -90,19 +103,26 @@ fn host_invoke_fn(mut vm: Vm, host_fn_idx: u32, args: Vec<Slot>) -> Slot needs {
         return SLOT_UNDEF
     }
     let at: u64 = host_fn_idx.to_u64()
-    let name: str = vm.host_fns[at].name.clone()
     let flags: u32 = vm.host_fns[at].flags
     let cb_fn: u64 = vm.host_fns[at].cb_fn
     let user_data: u64 = vm.host_fns[at].user_data
     let is_async: bool = (flags & HOST_FLAG_ASYNC) != 0u32
-    let ready_opt: Option<Vec<Slot>> = host_prepare_args(mut vm, name.clone(), args)
-    if ready_opt is .None {
-        return host_arg_failed(mut vm, is_async)
+    // Nothing to translate and nothing to copy: an argument list that holds no nesting container
+    // is passed on as it is, so a plain call allocates no Vec at all (and clones no name).
+    let ready: Vec<Slot> = if host_args_need_scan(vm, args) {
+        let prepared: Option<Vec<Slot>> = host_prepare_args(mut vm, at, args)
+        if prepared is .None {
+            return host_arg_failed(mut vm, is_async)
+        }
+        if prepared is .Some(v) { v } else { Vec.new<Slot>() }
+    } else {
+        args
     }
-    let ready: Vec<Slot> = if ready_opt is .Some(v) { v } else { args }
     if cb_fn < HOST_MIN_INDIRECT_FP {
-        return host_finish_native(mut vm, user_data, name, flags, ready)
+        return host_finish_native(mut vm, user_data, at, flags, ready)
     }
+    // The path text is the C ABI's business alone: the native tree above never clones it.
+    let name: str = vm.host_fns[at].name.clone()
     let lend_store: i64 = -1i64
     let lend_from: u64 = 0u64
     let lend_to: u64 = 0u64
@@ -159,9 +179,8 @@ fn host_invoke_fn(mut vm: Vm, host_fn_idx: u32, args: Vec<Slot>) -> Slot needs {
     let path_b: [u8] = name
     let args_b: [u8] = args_text
     let call_id: u64 = host_next_call_id(mut vm)
-    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(HOST_OUT_BUF_BYTES)
-    let out_b: [u8] = out.slice_mut(0u64, HOST_OUT_BUF_BYTES)
-    let rc: i64 = host_invoke_raw(vm, cb_fn, user_data, call_id, path_b, args_b, lend_store, lend_from, lend_to, lend_kind, mut out_b)
+    host_out_ensure(mut vm)
+    let rc: i64 = host_invoke_host_out(mut vm, cb_fn, user_data, call_id, path_b, args_b, lend_store, lend_from, lend_to, lend_kind)
     let code: i64 = rc
     let text: str = ""
     if rc > 65536i64 {
@@ -187,9 +206,9 @@ fn host_invoke_fn(mut vm: Vm, host_fn_idx: u32, args: Vec<Slot>) -> Slot needs {
             }
         }
     } else if rc >= 0i64 {
-        text = std.text.from_utf8_lossy(out.view_of()[0u64..rc.to_u64()])
+        text = std.text.from_utf8_lossy(vm.host_out.view_of()[0u64..rc.to_u64()])
     } else {
-        text = host_out_message(out.view_of())
+        text = host_out_message(vm.host_out.view_of())
     }
     if code == PS_CB_SUSPEND {
         return host_suspend(mut vm, call_id, name, args_text, flags)
@@ -432,6 +451,36 @@ fn host_invoke_raw(vm: Vm, cb_fn: u64, user_data: u64, call_id: u64, path_b: [u8
     rc
 }
 
+/// Makes [[Vm.host_out]] wide enough for one full [[HOST_OUT_BUF_BYTES]] answer. It is allocated
+/// on the first C-ABI call and then reused by every call for the life of the VM, never re-zeroed:
+/// a callback writes exactly the bytes its return code reports, and a negative code writes its
+/// message NUL-terminated at byte 0, so stale bytes past either are never read.
+priv fn host_out_ensure(mut vm: Vm) {
+    if vm.host_out.len() < HOST_OUT_BUF_BYTES {
+        vm.host_out = std.bytes.Bytes.zeroed(HOST_OUT_BUF_BYTES)
+    }
+}
+
+/// One `PsHostAbi.invoke` into the VM's reusable answer buffer, lending the typed array's storage
+/// when `lend_store` names one. The answer buffer and the storage are disjoint places of `vm`, so
+/// one mutable loan and one read loan live side by side without allocating a buffer per call.
+priv fn host_invoke_host_out(mut vm: Vm, cb_fn: u64, user_data: u64, call_id: u64, path_b: [u8], args_b: [u8], lend_store: i64, lend_from: u64, lend_to: u64, lend_kind: u32) -> i64 needs { PsHostAbi } {
+    let out_b: [u8] = vm.host_out.slice_mut(0u64, HOST_OUT_BUF_BYTES)
+    if lend_store >= 0i64 {
+        let sid: u64 = lend_store.to_u64()
+        if sid < vm.heap.storages.len() {
+            let data: [u8] = vm.heap.storages[sid].data.view_of()
+            if lend_to <= data.len {
+                let rc: i64 = PsHostAbi.invoke(cb_fn, user_data, call_id, path_b, args_b, data[lend_from..lend_to], lend_kind, mut out_b)
+                return rc
+            }
+        }
+    }
+    let none_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let rc: i64 = PsHostAbi.invoke(cb_fn, user_data, call_id, path_b, args_b, none_buf.view_of(), HOST_NO_LEND_KIND, mut out_b)
+    rc
+}
+
 /// The next durable-call id. Ids are never reused, so a resume cannot settle a later call.
 @overflow(wrap)
 fn host_next_call_id(mut vm: Vm) -> u64 {
@@ -486,8 +535,8 @@ fn host_suspend(mut vm: Vm, call_id: u64, path: str, args_json: str, flags: u32)
 }
 
 /// A native bench tool: answered entirely in Blood, as `(value, failed)`.
-fn host_finish_native(mut vm: Vm, tool: u64, name: str, flags: u32, args: Vec<Slot>) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
-    let (value, failed): (Slot, bool) = host_native_call(mut vm, tool, name, args)
+fn host_finish_native(mut vm: Vm, tool: u64, at: u64, flags: u32, args: Vec<Slot>) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    let (value, failed): (Slot, bool) = host_native_call(mut vm, tool, at, args)
     if vm.has_fatal { return SLOT_UNDEF }
     let is_async: bool = (flags & HOST_FLAG_ASYNC) != 0u32
     if failed { return host_finish_error(mut vm, value, is_async) }
@@ -502,24 +551,88 @@ fn host_finish_native(mut vm: Vm, tool: u64, name: str, flags: u32, args: Vec<Sl
 // Arguments and responses
 // =========================================================================================
 
+/// Whether some argument could nest a promise below its first level: a promise itself, or an
+/// array or ordinary object holding another container. Two levels decide every flat argument (a
+/// `{ id }` record, a byte array, a list of numbers) with no visited list at all, and only a
+/// nesting container falls through to [[host_arg_has_promise]]'s exact scan, so a promise nested
+/// any deeper is still found.
+priv fn host_args_need_scan(vm: Vm, args: Vec<Slot>) -> bool {
+    let n: u64 = args.len()
+    let i: u64 = 0u64
+    while i < n {
+        if host_arg_nests_container(vm, args[i]) { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Whether `s` is a promise, or an array or ordinary object with an item or data property that
+/// could hold one. A primitive, a callable and a dead slot never can, and neither can a container
+/// whose every value is one of those.
+priv fn host_arg_nests_container(vm: Vm, s: Slot) -> bool {
+    if !val_is_obj(s) { return false }
+    let id: u32 = val_as_id(s)
+    if !ops_obj_live(vm, id) { return false }
+    let kind: u8 = ops_obj_kind(vm, id)
+    if kind == KIND_PROMISE { return true }
+    if kind == KIND_ARRAY {
+        let n: u64 = ops_arr_len(vm, id)
+        let i: u64 = 0u64
+        while i < n {
+            let item: Option<Slot> = ops_dense_read(vm, id, i)
+            if item is .Some(v) {
+                if host_arg_may_nest(vm, v) { return true }
+            }
+            i = i + 1u64
+        }
+        return false
+    }
+    if kind == KIND_ORDINARY {
+        let nprops: u64 = vm.heap.objs[id.to_u64()].props.len()
+        let k: u64 = 0u64
+        while k < nprops {
+            let prop: Prop = vm.heap.objs[id.to_u64()].props[k]
+            if (prop.flags & PROP_ACCESSOR) == 0u8 {
+                if host_arg_may_nest(vm, prop.val) { return true }
+            }
+            k = k + 1u64
+        }
+    }
+    false
+}
+
+/// Whether a single slot is a promise or a container that could hold one, without descending.
+priv fn host_arg_may_nest(vm: Vm, s: Slot) -> bool {
+    if !val_is_obj(s) { return false }
+    let id: u32 = val_as_id(s)
+    if !ops_obj_live(vm, id) { return false }
+    let kind: u8 = ops_obj_kind(vm, id)
+    kind == KIND_PROMISE || kind == KIND_ARRAY || kind == KIND_ORDINARY
+}
+
 /// The arguments a host call receives, after the translation of any promise inside them. Under
 /// `promises: await` every promise in an argument is replaced by its settled value, and a
 /// rejection fails the call with its reason; otherwise a promise in an argument is the TypeError
-/// the reference throws.
-priv fn host_prepare_args(mut vm: Vm, name: str, args: Vec<Slot>) -> Option<Vec<Slot>> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+/// the reference throws. Only reached for an argument list [[host_args_need_scan]] flagged, so the
+/// common call never allocates a visited list or a copy of its arguments, and the function's name
+/// (needed by the refusal alone) is read here rather than on the call path.
+priv fn host_prepare_args(mut vm: Vm, at: u64, args: Vec<Slot>) -> Option<Vec<Slot>> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     let await_promises: bool = vm.translate.promises_mode == 1u32
     let n: u64 = args.len()
     let holds_promise: bool = false
     let i: u64 = 0u64
     while i < n {
-        let scan: Vec<u32> = Vec.new<u32>()
-        if host_arg_has_promise(vm, args[i], 0u32, mut scan) {
-            if !await_promises {
-                let label: str = "Argument ${i + 1u64} to ${name}"
-                vm_throw_type(mut vm, "${label} contains an un-awaited Promise, which cannot be passed to the host.")
-                return .None
+        if host_arg_nests_container(vm, args[i]) {
+            let scan: Vec<u32> = Vec.new<u32>()
+            if host_arg_has_promise(vm, args[i], 0u32, mut scan) {
+                if !await_promises {
+                    let who: str = vm.host_fns[at].name.clone()
+                    let label: str = "Argument ${i + 1u64} to ${who}"
+                    vm_throw_type(mut vm, "${label} contains an un-awaited Promise, which cannot be passed to the host.")
+                    return .None
+                }
+                holds_promise = true
             }
-            holds_promise = true
         }
         i = i + 1u64
     }
@@ -925,12 +1038,17 @@ fn host_parse_str_array(mut vm: Vm, text: str) -> Option<Vec<str>> {
 
 /// A native bench tool call, as `(value, failed)`; `failed` means `value` is the error to throw or
 /// reject. An unknown path is the async `NotFound` function the reference namespace resolves.
-fn host_native_call(mut vm: Vm, tool: u64, name: str, args: Vec<Slot>) -> (Slot, bool) {
+fn host_native_call(mut vm: Vm, tool: u64, at: u64, args: Vec<Slot>) -> (Slot, bool) {
     if tool == HOST_NATIVE_ECHO { return (host_native_echo(mut vm, args), false) }
     if tool == HOST_NATIVE_FAIL { return (host_make_failure(mut vm, "HostFailure", "boom"), true) }
     if tool == HOST_NATIVE_GIT_STATUS { return (host_native_status(mut vm), false) }
     if tool == HOST_NATIVE_UPLOAD { return (host_native_upload(mut vm, args), false) }
-    (host_make_failure(mut vm, "NotFound", "No function at ${name}."), true)
+    // Only this arm names the path, so a native call never builds its name text.
+    if at < vm.host_fns.len() {
+        let full: str = vm.host_fns[at].name.clone()
+        return (host_make_failure(mut vm, "NotFound", "No function at ${full}."), true)
+    }
+    (host_make_failure(mut vm, "NotFound", "No function at that path."), true)
 }
 
 /// `tools.echo(x)`: `x.id` when `x` is a data object with one, else `null`.
@@ -941,10 +1059,19 @@ fn host_native_echo(mut vm: Vm, args: Vec<Slot>) -> Slot {
     let id: u32 = val_as_id(first)
     if !ops_obj_live(vm, id) { return SLOT_NULL }
     if ops_obj_kind(vm, id) != KIND_ORDINARY { return SLOT_NULL }
-    let key: u32 = str_intern(mut vm.strs, "id")
+    let key: u32 = host_id_atom(mut vm)
     let found: Option<Prop> = obj_get_own(vm.heap, id, key, false)
     if found is .Some(prop) { return prop.val }
     SLOT_NULL
+}
+
+/// The interned `id` key: interned on the first echo, then read from the VM's cached atom so a
+/// repeated echo does no table lookup at all.
+priv fn host_id_atom(mut vm: Vm) -> u32 {
+    if vm.atom_id == 0u32 {
+        vm.atom_id = str_intern(mut vm.strs, "id")
+    }
+    vm.atom_id
 }
 
 /// `tools.git.status()`: a fresh `{ branch: "main", dirty: true }`.
@@ -988,13 +1115,63 @@ fn host_native_upload(mut vm: Vm, args: Vec<Slot>) -> Slot {
     val_num(sum.to_f64())
 }
 
-/// The sum of `b`'s bytes modulo 1000003.
+/// Folds one 32-byte machine word into a vector accumulator. A `u16` lane holds two adjacent
+/// bytes, so `w & 0xff` is the low byte of each pair and `w >> 8` the high one: two byte lanes per
+/// `u16` lane, both added in one chain, and the shift alone drops the high byte, so the second
+/// mask the `u32` shape needs is not there either. Sixteen `u16` lanes read a whole `v128` pair
+/// per word on Apple Silicon. The sum is byte-order independent: swapping the two bytes of a lane
+/// swaps the two addends.
+@inline
+@overflow(wrap)
+priv fn host_sum_words(acc: simd<u16, 16>, w: simd<u16, 16>) -> simd<u16, 16> {
+    let lo: simd<u16, 16> = w & std.simd.u16x16.splat(0x00ffu16)
+    let hi: simd<u16, 16> = w >> std.simd.u16x16.splat(8u16)
+    acc + lo + hi
+}
+
+/// The sixteen lanes of one drained accumulator as a u64.
+@inline
+priv fn host_sum_lanes(acc: simd<u16, 16>) -> u64 {
+    let lanes: [u16; 16] = std.simd.u16x16.to_array(acc)
+    let out: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 16u64 {
+        out = out + lanes[k].to_u64()
+        k = k + 1u64
+    }
+    out
+}
+
+/// The sum of `b`'s bytes modulo 1000003, 128 bytes per step: four `std.simd.u16x16` loads into
+/// four independent accumulators, so no loop-carried `uadd` latency and no bounds check per byte
+/// hold the loop back (the compiler emits one unaligned `load <16 x i16>, align 1` per 32 bytes).
+/// The accumulators drain into the u64 sum every [[HOST_SUM_SIMD_CHUNK]] bytes - once for a whole
+/// buffered upload - and any bytes the 128-byte step cannot reach land in the scalar tail, which
+/// is at most 127 bytes per buffer. On an M4 Max that is roughly twenty times the byte-at-a-time
+/// loop it replaced.
 fn host_sum_bytes(b: [u8]) -> u64 {
+    let n: u64 = b.len
     let sum: u64 = 0u64
     let i: u64 = 0u64
-    while i < b.len {
-        sum = (sum + b[i].to_u64()) % HOST_UPLOAD_MOD
-        i = i + 1u64
+    while i < n {
+        let stop: u64 = if n - i > HOST_SUM_SIMD_CHUNK { i + HOST_SUM_SIMD_CHUNK } else { n }
+        let acc0: simd<u16, 16> = std.simd.u16x16.splat(0u16)
+        let acc1: simd<u16, 16> = std.simd.u16x16.splat(0u16)
+        let acc2: simd<u16, 16> = std.simd.u16x16.splat(0u16)
+        let acc3: simd<u16, 16> = std.simd.u16x16.splat(0u16)
+        while i + 128u64 <= stop {
+            acc0 = host_sum_words(acc0, std.simd.u16x16.load(b, i))
+            acc1 = host_sum_words(acc1, std.simd.u16x16.load(b, i + 32u64))
+            acc2 = host_sum_words(acc2, std.simd.u16x16.load(b, i + 64u64))
+            acc3 = host_sum_words(acc3, std.simd.u16x16.load(b, i + 96u64))
+            i = i + 128u64
+        }
+        sum = sum + host_sum_lanes(acc0) + host_sum_lanes(acc1) + host_sum_lanes(acc2) + host_sum_lanes(acc3)
+        while i < stop {
+            sum = sum + b[i].to_u64()
+            i = i + 1u64
+        }
+        sum = sum % HOST_UPLOAD_MOD
     }
     sum
 }
@@ -1002,21 +1179,23 @@ fn host_sum_bytes(b: [u8]) -> u64 {
 /// The sum of a plain array's numbers as little-endian float32 bytes modulo 1000003; a hole or a
 /// non-number contributes the bytes of NaN, as the reference's `as f64` fallback does.
 fn host_sum_f32_array(vm: Vm, id: u32) -> u64 {
-    let sum: u64 = 0u64
     let n: u64 = ops_arr_len(vm, id)
+    let sum: u64 = 0u64
     let i: u64 = 0u64
     while i < n {
-        let x: f64 = std.f64.NAN
-        let item: Option<Slot> = ops_dense_read(vm, id, i)
-        if item is .Some(v) {
-            if val_is_num(v) { x = val_as_num(v) }
+        let stop: u64 = if n - i > HOST_SUM_CHUNK { i + HOST_SUM_CHUNK } else { n }
+        while i < stop {
+            let x: f64 = std.f64.NAN
+            let item: Option<Slot> = ops_dense_read(vm, id, i)
+            if item is .Some(v) {
+                if val_is_num(v) { x = val_as_num(v) }
+            }
+            let bits: u32 = x.to_f32().to_bits()
+            let byte_sum: u32 = (bits & 0xffu32) + ((bits >> 8u32) & 0xffu32) + ((bits >> 16u32) & 0xffu32) + ((bits >> 24u32) & 0xffu32)
+            sum = sum + byte_sum.to_u64()
+            i = i + 1u64
         }
-        let bits: u32 = x.to_f32().to_bits()
-        sum = (sum + (bits & 0xffu32).to_u64()) % HOST_UPLOAD_MOD
-        sum = (sum + ((bits >> 8u32) & 0xffu32).to_u64()) % HOST_UPLOAD_MOD
-        sum = (sum + ((bits >> 16u32) & 0xffu32).to_u64()) % HOST_UPLOAD_MOD
-        sum = (sum + ((bits >> 24u32) & 0xffu32).to_u64()) % HOST_UPLOAD_MOD
-        i = i + 1u64
+        sum = sum % HOST_UPLOAD_MOD
     }
     sum
 }
@@ -1100,10 +1279,20 @@ fn host_register_ns(mut vm: Vm, name: str, keys_cb: u64, resolve_cb: u64, call_c
     (vm.host_nss.len() - 1u64).to_u32()
 }
 
-/// A function object for registered host function `idx`.
+/// A function object for registered host function `idx`, materialized once and then handed back
+/// from [[Vm.host_fn_slots]]. A cached id is reused only while it still names this exact
+/// function's live `KIND_NATIVE` object, so a collected function or a reused heap slot is rebuilt
+/// rather than returned; the table grows with `-1` (empty) up to the entry it records.
 fn host_make_fn_slot(mut vm: Vm, idx: u32) -> Slot {
     let at: u64 = idx.to_u64()
     if at >= vm.host_fns.len() { return SLOT_UNDEF }
+    if at < vm.host_fn_slots.len() {
+        let cached: i64 = vm.host_fn_slots[at]
+        if cached >= 0i64 {
+            let id: u32 = cached.to_u64().to_u32()
+            if host_fn_slot_is(vm, id, idx) { return val_obj(id) }
+        }
+    }
     let full: str = vm.host_fns[at].name.clone()
     let arity: u32 = vm.host_fns[at].arity
     let leaf: str = host_leaf_name(full)
@@ -1112,7 +1301,27 @@ fn host_make_fn_slot(mut vm: Vm, idx: u32) -> Slot {
     let proto: i32 = vm.protos.function_proto.to_i32()
     let fn_id: u32 = heap_alloc_native(mut vm.heap, proto, 0u32, name_id, len, false, true, idx)
     vm_native_props(mut vm, fn_id, name_id, len)
+    host_fn_slot_put(mut vm, at, fn_id)
     val_obj(fn_id)
+}
+
+/// Whether object `id` is still the live host function object registered at `host_fns[idx]`.
+priv fn host_fn_slot_is(vm: Vm, id: u32, idx: u32) -> bool {
+    let at: u64 = id.to_u64()
+    if at >= vm.heap.objs.len() { return false }
+    if !vm.heap.objs[at].alive { return false }
+    if vm.heap.objs[at].kind != KIND_NATIVE { return false }
+    let payload: u64 = vm.heap.objs[at].payload.to_u64()
+    if payload >= vm.heap.natives.len() { return false }
+    vm.heap.natives[payload].is_host && vm.heap.natives[payload].host_fn_idx == idx
+}
+
+/// Records `id` as the materialized function object for `host_fns[at]`.
+priv fn host_fn_slot_put(mut vm: Vm, at: u64, id: u32) {
+    while vm.host_fn_slots.len() <= at {
+        vm.host_fn_slots.push(-1i64)
+    }
+    vm.host_fn_slots[at] = id.to_i64()
 }
 
 /// The last dotted segment of `full` (`status` for `tools.git.status`).

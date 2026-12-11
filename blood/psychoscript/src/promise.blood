@@ -51,6 +51,9 @@ const PROM_COMB_RACE: u8 = 3u8
 /// The Reaction.aux_id marker of a REACT_FINALLY phase two (the cleanup's result has settled).
 const PROM_FINALLY_DONE: u32 = 1u32
 
+/// One combinator element's share of the heap meter: a promise, its reaction and an array slot.
+const PROM_ELEM_BYTES: u64 = 512u64
+
 // -- installation -------------------------------------------------------------------------
 
 /// Installs the global Promise, its statics, its prototype methods and [Symbol.toStringTag].
@@ -292,29 +295,62 @@ fn prom_comb_name(kind: u8) -> str {
     "all"
 }
 
-/// Whether the combinator input carries an @@iterator entry at all: a nullish or absent method is
-/// refused with the combinator's own wording, while a present one is left to iteration to check.
-fn prom_iterable_ok(mut vm: Vm, iterable: Slot) -> bool needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
-    if val_is_nullish(iterable) { return false }
-    let method: Option<Slot> = ops_get_prop(mut vm, iterable, SYM_ITERATOR, true)
-    if method is .None { return false }
-    let fn_slot: Slot = if method is .Some(f) { f } else { SLOT_UNDEF }
-    !val_is_nullish(fn_slot)
+/// The combinator input's @@iterator method, looked up exactly once (a getter is observable, so the
+/// caller must not consult it again). `.None` covers a nullish input, an input without one and a
+/// getter that threw, which the caller tells apart through `vm.has_exception`.
+fn prom_iterable_method(mut vm: Vm, iterable: Slot) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if val_is_nullish(iterable) { return .None }
+    ops_get_prop(mut vm, iterable, SYM_ITERATOR, true)
+}
+
+/// Whether the combinator can walk `iterable` in place: a dense array whose @@iterator is still the
+/// built-in one. Anything else (an overridden `Symbol.iterator`, a subclass with holes, a generator,
+/// a Map, a Set) keeps the general iterator path.
+fn prom_dense_array_input(vm: Vm, iterable: Slot, method: Slot) -> bool {
+    if !val_is_obj(iterable) { return false }
+    let id: u32 = val_as_id(iterable)
+    if id.to_u64() >= vm.heap.objs.len() { return false }
+    if !vm.heap.objs[id.to_u64()].alive { return false }
+    if vm.heap.objs[id.to_u64()].kind != KIND_ARRAY { return false }
+    if ops_arr_sparse(vm, id) { return false }
+    prom_builtin_native(vm, method)
+}
+
+/// Whether a slot holds a live built-in (native) function: the test for "the array's @@iterator is
+/// still the engine's own", which is what makes walking the element list in place unobservable.
+fn prom_builtin_native(vm: Vm, s: Slot) -> bool {
+    if !val_is_obj(s) { return false }
+    let id: u32 = val_as_id(s)
+    if id.to_u64() >= vm.heap.objs.len() { return false }
+    if !vm.heap.objs[id.to_u64()].alive { return false }
+    vm.heap.objs[id.to_u64()].kind == KIND_NATIVE
 }
 
 /// Iterates iterable, resolving each element and attaching its combinator reaction. A failure while
 /// iterating closes the iterator and rejects the result.
 fn prom_collect_elements(mut vm: Vm, kind: u8, aux: u32, iterable: Slot, out: u32) -> bool needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
-    let opened: Option<Slot> = .None
-    if prom_iterable_ok(mut vm, iterable) {
-        opened = iter_get(mut vm, iterable)
-    } else if !vm.has_exception {
-        let op_name: str = prom_comb_name(kind)
-        let described: str = ops_describe(vm, iterable)
-        let refused: Slot = prom_type_error(mut vm, "Promise.${op_name} expects a synchronous iterable, received ${described}.")
-        prom_reject(mut vm, out, refused)
+    let found: Option<Slot> = prom_iterable_method(mut vm, iterable)
+    if found is .None {
+        // A throwing Symbol.iterator getter rejects with its own error, exactly as iteration does.
+        if vm.has_exception {
+            let err: Slot = vm.exception
+            vm.has_exception = false
+            prom_reject(mut vm, out, err)
+            return false
+        }
+        prom_reject_not_iterable(mut vm, kind, iterable, out)
         return false
     }
+    let method: Slot = if found is .Some(m) { m } else { SLOT_UNDEF }
+    if val_is_nullish(method) {
+        prom_reject_not_iterable(mut vm, kind, iterable, out)
+        return false
+    }
+    // The common Promise.all([...]) shape: no cursor object and no per-element dispatch.
+    if prom_dense_array_input(vm, iterable, method) {
+        return prom_collect_dense(mut vm, kind, aux, val_as_id(iterable), out)
+    }
+    let opened: Option<Slot> = iter_get(mut vm, iterable)
     let it: Slot = SLOT_UNDEF
     let have: bool = false
     if opened is .Some(found) { it = found; have = true }
@@ -327,14 +363,16 @@ fn prom_collect_elements(mut vm: Vm, kind: u8, aux: u32, iterable: Slot, out: u3
     let more: bool = true
     let index: u32 = 0u32
     let ok: bool = true
+    let tick: u64 = 0u64
     while more {
-        // Every element costs fuel, so an infinite iterator (`Promise.all(gen())`) stops on
-        // max_steps, timeout_ms or slice_ms instead of spinning forever inside one native call.
-        if !vm_check_limits(mut vm, 1u64) {
+        // Elements cost fuel in batches of 64, so an infinite iterator (`Promise.all(gen())`) still
+        // stops on max_steps, timeout_ms or slice_ms without a clock read per element.
+        if tick == 0u64 && !vm_check_limits(mut vm, 64u64) {
             iter_close(mut vm, it)
             ok = false
             more = false
         } else {
+            tick = if tick == 63u64 { 0u64 } else { tick + 1u64 }
             let stepped: Option<(Slot, bool)> = iter_next(mut vm, it, SLOT_UNDEF)
             let item: Slot = SLOT_UNDEF
             let finished: bool = true
@@ -350,6 +388,7 @@ fn prom_collect_elements(mut vm: Vm, kind: u8, aux: u32, iterable: Slot, out: u3
             } else if finished {
                 more = false
             } else {
+                let _ = gc_meter_charge(mut vm.meter, PROM_ELEM_BYTES)
                 let at: u64 = aux.to_u64()
                 let seen: u32 = vm.heap.combinators[at].remaining
                 // The combinator arena is bounded exactly like the pending-promise set: one element
@@ -398,11 +437,124 @@ fn prom_collect_elements(mut vm: Vm, kind: u8, aux: u32, iterable: Slot, out: u3
     ok
 }
 
-/// Charges the meter and re-measures the heap while a combinator builds its element list.
+/// Re-measures the heap while a combinator builds its element list. Every element already paid its
+/// `PROM_ELEM_BYTES` to the meter, so a walk only happens when `max_heap_bytes` is actually
+/// configured; an unbounded run never pays for a full mark and walk here.
 /// `.false` once the run is over its `max_heap_bytes` budget (the VM is then fatally stopped).
 fn prom_heap_room(mut vm: Vm) -> bool {
-    let _ = gc_meter_charge(mut vm.meter, 512u64)
+    if !vm.limits.has_max_heap_bytes { return true }
     vm_check_heap_limit(mut vm)
+}
+
+/// Walks a dense array's element list in place for a combinator: the built-in array cursor the
+/// general path would allocate adds only an object and a dispatch per element. The length is read
+/// again on every step, so an element's `then` getter that grows or shrinks the array is seen
+/// exactly as the cursor would see it.
+fn prom_collect_dense(mut vm: Vm, kind: u8, aux: u32, id: u32, out: u32) -> bool needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    let at: u64 = aux.to_u64()
+    let store: u64 = vm.heap.objs[id.to_u64()].payload.to_u64()
+    // One block for the whole walk: the element list is as long as the array, so the results list
+    // would otherwise be copied at every doubling. Only push extends the results list, so its
+    // length stays the collected-element count that remaining tracks.
+    if vm.heap.combinators[at].results.len() == 0u64 {
+        let room: u64 = vm.heap.arrays[store].len()
+        if room > 0u64 { vm.heap.combinators[at].results.reserve(room) }
+    }
+    let rkind: u8 = prom_comb_reaction(kind)
+    let i: u64 = 0u64
+    let index: u32 = 0u32
+    let ok: bool = true
+    let tick: u64 = 0u64
+    while i < vm.heap.arrays[store].len() {
+        let left: u64 = vm.heap.arrays[store].len() - i
+        if tick == 0u64 {
+            let batch: u64 = if left > 64u64 { 64u64 } else { left }
+            if !vm_check_limits(mut vm, batch) {
+                ok = false
+                break
+            }
+        }
+        tick = if tick == 63u64 { 0u64 } else { tick + 1u64 }
+        let _ = gc_meter_charge(mut vm.meter, PROM_ELEM_BYTES)
+        if (i & 255u64) == 0u64 && !prom_heap_room(mut vm) {
+            ok = false
+            break
+        }
+        let seen: u32 = vm.heap.combinators[at].remaining
+        // The combinator arena is bounded exactly like the pending-promise set: one element is one
+        // pending promise, so a giant input is refused instead of exhausting memory.
+        if seen >= PROM_MAX_PENDING.to_u32() {
+            let limit_err: Slot = prom_range_error(mut vm, "Too many elements in a promise combinator input (limit 10000).")
+            prom_reject(mut vm, out, limit_err)
+            ok = false
+            break
+        }
+        // The loop condition just checked i against the length, which is re-read every step so a
+        // then getter that grows or shrinks the array is seen exactly as a cursor would see it; the
+        // slot therefore needs no second check.
+        let item: Slot = vm.heap.arrays[store][i]
+        // One object-table read answers both questions the general path asked one after the other:
+        // "is this a promise" (prom_element's prom_is_promise) and "which heap.promises index" (the
+        // prom_payload call prom_element's caller made right after it). An element of Promise.all is a
+        // promise in exactly the shape this loop exists for, so the slot's id and its table entry are
+        // read once here; only an element that is not a live promise still goes through prom_element,
+        // which is where a thenable or a plain value becomes one (a getter may even throw there).
+        let element: u32 = PROM_BAD
+        let payload: u64 = vm.heap.promises.len()
+        if val_is_obj(item) {
+            let obj_id: u32 = val_as_id(item)
+            let obj_at: u64 = obj_id.to_u64()
+            if obj_at < vm.heap.objs.len() && vm.heap.objs[obj_at].alive && vm.heap.objs[obj_at].kind == KIND_PROMISE {
+                element = obj_id
+                payload = vm.heap.objs[obj_at].payload.to_u64()
+            }
+        }
+        if element == PROM_BAD {
+            element = prom_element(mut vm, item)
+            if element == PROM_BAD {
+                if vm.has_exception {
+                    let err: Slot = vm.exception
+                    vm.has_exception = false
+                    prom_reject(mut vm, out, err)
+                }
+                ok = false
+                break
+            }
+            payload = prom_payload(vm, element)
+        }
+        vm.heap.combinators[at].results.push(SLOT_UNDEF)
+        let now_seen: u32 = vm.heap.combinators[at].remaining
+        vm.heap.combinators[at].remaining = now_seen + 1u32
+        // Attaching to an element that is still pending and unobserved -- every promise of a
+        // `Promise.all` over calls that are still running -- lands in the promise's single inline
+        // slot. That is the same two stores `prom_attach_reaction` makes, minus the call and its
+        // second lookup of a payload this loop has just resolved.
+        let reaction: Reaction = Reaction {
+            kind: rkind,
+            on_fulfill: SLOT_UNDEF,
+            on_reject: SLOT_UNDEF,
+            child_promise: -1i32,
+            aux_id: aux,
+            aux_idx: index,
+        }
+        if prom_pending_unobserved(vm, payload) {
+            vm.heap.promises[payload].handled = true
+            heap_prom_set_r0(mut vm.heap, payload, reaction)
+        } else {
+            prom_attach_reaction(mut vm, element, reaction)
+        }
+        index += 1u32
+        i += 1u64
+    }
+    ok
+}
+
+/// Rejects a combinator whose input is not a synchronous iterable, with the operator's own wording.
+fn prom_reject_not_iterable(mut vm: Vm, kind: u8, iterable: Slot, out: u32) {
+    let op_name: str = prom_comb_name(kind)
+    let described: str = ops_describe(vm, iterable)
+    let refused: Slot = prom_type_error(mut vm, "Promise.${op_name} expects a synchronous iterable, received ${described}.")
+    prom_reject(mut vm, out, refused)
 }
 
 /// Promise.resolve(item) as the combinators need it: the promise itself, or a fresh one adopting a
@@ -634,6 +786,7 @@ fn prom_pending_recount(vm: Vm) -> u64 {
 }
 
 /// The heap.promises index of object pid, or an index past the arena when it is not a promise.
+@inline
 fn prom_payload(vm: Vm, pid: u32) -> u64 {
     if pid.to_u64() >= vm.heap.objs.len() { return vm.heap.promises.len() }
     if !vm.heap.objs[pid.to_u64()].alive { return vm.heap.promises.len() }
@@ -642,6 +795,7 @@ fn prom_payload(vm: Vm, pid: u32) -> u64 {
 }
 
 /// Whether s is a live KIND_PROMISE object (never a namespace, a thenable or a plain object).
+@inline
 fn prom_is_promise(vm: Vm, s: Slot) -> bool {
     if !val_is_obj(s) { return false }
     let id: u32 = val_as_id(s)
@@ -655,7 +809,17 @@ fn prom_resolve(mut vm: Vm, pid: u32, val: Slot) needs { PsHostAbi, std.sys.Cloc
     let payload: u64 = prom_payload(vm, pid)
     if payload >= vm.heap.promises.len() { return }
     if vm.heap.promises[payload].state != PROM_PENDING { return }
-    if val_is_obj(val) && prom_is_promise(vm, val) && val_as_id(val) == pid {
+    // A value that is not an object can be neither a promise nor a thenable, which is the common
+    // `resolve(i * 2)` / `resolve(null)` case: settle straight away instead of asking twice what
+    // kind of object it is and looking up a `then` it cannot have.
+    if !val_is_obj(val) {
+        // The payload this function just resolved is the one a settlement needs, so the pending
+        // promise is settled here rather than through prom_fulfill, which would look it up again.
+        prom_fulfill_payload(mut vm, pid, payload, val)
+        return
+    }
+    // Past the fast path val is an object, so the promise test doubles as the object test.
+    if prom_is_promise(vm, val) && val_as_id(val) == pid {
         let cycle: Slot = prom_type_error(mut vm, "Chaining cycle detected: a promise cannot resolve with itself.")
         prom_reject(mut vm, pid, cycle)
         return
@@ -692,10 +856,22 @@ fn prom_fulfill(mut vm: Vm, pid: u32, val: Slot) {
     let payload: u64 = prom_payload(vm, pid)
     if payload >= vm.heap.promises.len() { return }
     if vm.heap.promises[payload].state != PROM_PENDING { return }
+    prom_fulfill_payload(mut vm, pid, payload, val)
+}
+
+/// Settles the pending promise at heap index `payload` and queues its reactions.
+///
+/// The caller has already resolved that payload, bounds-checked it and found the promise pending, so
+/// settling a plain value (`resolve(i * 2)`, the body of every async helper) costs one object-table
+/// walk instead of three: the resolve, the fulfill and the queue each resolved the same pid before.
+/// `pid` is still carried because the queued jobs record it, and that field is what keeps the settled
+/// promise reachable for a collector running inside a reaction callback.
+@inline
+priv fn prom_fulfill_payload(mut vm: Vm, pid: u32, payload: u64, value: Slot) {
     vm.heap.promises[payload].state = PROM_FULFILLED
-    vm.heap.promises[payload].result = val
+    vm.heap.promises[payload].result = value
     if vm.pending_promises > 0u64 { vm.pending_promises -= 1u64 }
-    prom_queue_reactions(mut vm, pid)
+    prom_queue_reactions_at(mut vm, pid, payload)
 }
 
 /// Rejects pid with reason and hands every attached reaction to the job queue.
@@ -706,16 +882,58 @@ fn prom_reject(mut vm: Vm, pid: u32, reason: Slot) {
     vm.heap.promises[payload].state = PROM_REJECTED
     vm.heap.promises[payload].result = reason
     if vm.pending_promises > 0u64 { vm.pending_promises -= 1u64 }
-    prom_queue_reactions(mut vm, pid)
+    prom_queue_reactions_at(mut vm, pid, payload)
 }
 
 /// Moves every reaction of the settled promise pid to the job queue, in attach order.
+///
+/// The single-reaction side table holds the *first* reaction attached while the promise was pending,
+/// so it is queued before the `reactions` list: FIFO order is exactly what a single attachment
+/// order would have produced.
 fn prom_queue_reactions(mut vm: Vm, pid: u32) {
     let payload: u64 = prom_payload(vm, pid)
     if payload >= vm.heap.promises.len() { return }
+    prom_queue_reactions_at(mut vm, pid, payload)
+}
+
+/// Queues the reactions of the already-settled promise at heap index `payload`.
+///
+/// The promise a chain settles has exactly one observer and no `reactions` list -- every
+/// `p.then(f)`, every await, every combinator element -- so that shape takes a path of its own: the
+/// job is written straight out of the inline slot with a single `prom_r0_set` read, where the
+/// general path asks `heap_prom_has_r0` once here and once inside `heap_prom_clear_r0`, builds the
+/// job in `prom_reaction_job`, hands it to `prom_enqueue_job` and then finds the list already
+/// empty. The inline slot is cleared after the job is queued, so a dead promise keeps no handler
+/// reachable, exactly as before.
+priv fn prom_queue_reactions_at(mut vm: Vm, pid: u32, payload: u64) {
     let is_reject: bool = vm.heap.promises[payload].state == PROM_REJECTED
     let value: Slot = vm.heap.promises[payload].result
     let count: u64 = vm.heap.promises[payload].reactions.len()
+    if count == 0u64 {
+        if heap_prom_has_r0(vm.heap, payload) {
+            let first: Reaction = vm.heap.prom_r0[payload].clone()
+            vm.jobs.push(Job {
+                kind: JOB_REACTION,
+                reaction: first,
+                is_reject: is_reject,
+                value: value,
+                promise_id: pid,
+                thenable: SLOT_UNDEF,
+                then_fn: SLOT_UNDEF,
+            })
+            // What prom_enqueue_job charges for the same job, kept next to the push it pays for.
+            let _ = gc_meter_charge(mut vm.meter, VM_JOB_SIZE)
+            vm.heap.prom_r0[payload] = heap_reaction_blank()
+            vm.heap.prom_r0_set[payload] = false
+        }
+        return
+    }
+    if heap_prom_has_r0(vm.heap, payload) {
+        let first: Reaction = vm.heap.prom_r0[payload].clone()
+        heap_prom_clear_r0(mut vm.heap, payload)
+        let first_job: Job = prom_reaction_job(pid, first, is_reject, value)
+        prom_enqueue_job(mut vm, first_job)
+    }
     let i: u64 = 0u64
     while i < count {
         let reaction: Reaction = vm.heap.promises[payload].reactions[i].clone()
@@ -752,12 +970,30 @@ fn prom_attach_reaction(mut vm: Vm, pid: u32, move reaction: Reaction) {
     vm.heap.promises[payload].handled = true
     let state: u8 = vm.heap.promises[payload].state
     if state == PROM_PENDING {
-        vm.heap.promises[payload].reactions.push(reaction)
+        // The overwhelmingly common promise has exactly one observer (`p.then(f)`, an await, a
+        // combinator element). Holding that one inline costs no `reactions` allocation; a second
+        // observer moves the promise onto the list and every later one appends to it.
+        if !heap_prom_has_r0(vm.heap, payload) && vm.heap.promises[payload].reactions.len() == 0u64 {
+            heap_prom_set_r0(mut vm.heap, payload, reaction)
+        } else {
+            vm.heap.promises[payload].reactions.push(reaction)
+        }
         return
     }
     let value: Slot = vm.heap.promises[payload].result
     let job: Job = prom_reaction_job(pid, reaction, state == PROM_REJECTED, value)
     prom_enqueue_job(mut vm, job)
+}
+
+/// Whether the promise at payload `p` is still pending and has no observer yet, which is exactly
+/// when `prom_attach_reaction` stores its reaction in the promise's single inline slot
+/// (`prom_r0`) instead of appending to a `reactions` list that has to be allocated.
+@inline
+fn prom_pending_unobserved(vm: Vm, p: u64) -> bool {
+    if p >= vm.heap.promises.len() { return false }
+    if vm.heap.promises[p].state != PROM_PENDING { return false }
+    if heap_prom_has_r0(vm.heap, p) { return false }
+    vm.heap.promises[p].reactions.len() == 0u64
 }
 
 /// Appends a job to the microtask queue, charging its fixed size to the heap meter so a queue that
@@ -826,9 +1062,37 @@ fn prom_read_then(mut vm: Vm, val: Slot) -> Slot needs { PsHostAbi, std.sys.Cloc
 
 // -- await --------------------------------------------------------------------------------
 
-/// Attaches REACT_AWAIT for coroutine coro_id to awaited, wrapping a plain value in an
-/// already-fulfilled promise, so every await costs at least one microtask turn.
+/// Attaches REACT_AWAIT for coroutine coro_id to awaited, so every await costs at least one
+/// microtask turn.
+///
+/// A value that is not an object can be neither a promise nor a thenable, so it needs no wrapper
+/// promise at all: the reaction goes straight onto the job queue, which is the same single turn
+/// (and the same `REACT_AWAIT` shape) a settled wrapper would have produced, minus one promise
+/// allocation and one settlement.
 fn prom_enqueue_await(mut vm: Vm, awaited: Slot, coro_id: u32) {
+    if !val_is_obj(awaited) {
+        // The job is written straight into the queue (and paid for where it is written) instead of
+        // being built in a local and handed to prom_enqueue_job, which is one 88-byte job passed by
+        // value and pushed per await: the shape `await null` gives a fan-out thousands of times.
+        vm.jobs.push(Job {
+            kind: JOB_REACTION,
+            reaction: Reaction {
+                kind: REACT_AWAIT,
+                on_fulfill: SLOT_UNDEF,
+                on_reject: SLOT_UNDEF,
+                child_promise: -1i32,
+                aux_id: coro_id,
+                aux_idx: 0u32,
+            },
+            is_reject: false,
+            value: awaited,
+            promise_id: VM_NO_PROMISE,
+            thenable: SLOT_UNDEF,
+            then_fn: SLOT_UNDEF,
+        })
+        let _ = gc_meter_charge(mut vm.meter, VM_JOB_SIZE)
+        return
+    }
     let source: u32 = PROM_BAD
     if prom_is_promise(vm, awaited) {
         source = val_as_id(awaited)
@@ -854,23 +1118,102 @@ fn prom_enqueue_await(mut vm: Vm, awaited: Slot, coro_id: u32) {
 /// Jobs enqueued by other jobs run in the same drain, which is what lets a chain of then calls
 /// complete without ever running inside the call that settled the previous promise.
 fn prom_drain_jobs(mut vm: Vm) needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    let budget: u64 = 0u64
     while vm.jobs_head < vm.jobs.len() {
         if vm.has_fatal || vm.suspended || vm.has_exception { break }
-        if !vm_check_limits(mut vm, 1u64) { break }
-        let job: Job = vm.jobs[vm.jobs_head].clone()
-        vm.jobs_head += 1u64
-        if vm.jobs_head >= vm.jobs.len() {
-            vm.jobs.clear()
-            vm.jobs_head = 0u64
+        // Fuel is charged in batches of up to 64 microtasks: the clock and budget checks are what a
+        // drain pays for, and a chain of 5000 thens needs one check per batch, not one per job. The
+        // batch never exceeds what is actually queued, so a drain that runs a single job still
+        // charges a single step and max_steps keeps meaning the same thing.
+        if budget == 0u64 {
+            let left: u64 = vm.jobs.len() - vm.jobs_head
+            let batch: u64 = if left > 64u64 { 64u64 } else { left }
+            if !vm_check_limits(mut vm, batch) { break }
         }
-        // Publish the job the VM is about to run, so a collector inside the reaction callback keeps
-        // the derived promise, the handlers, the settled value and any thenable reachable.
-        vm.running_job = job.clone()
+        budget = if budget == 63u64 { 0u64 } else { budget + 1u64 }
+        // The job is read out of the queue into registers here and is never read back through
+        // `vm.running_job` again: publishing the 88-byte job as a single store and then loading a
+        // field out of it stalls on store-to-load forwarding, which cost a third of a Promise.all
+        // fan-out's whole time. The head still advances *before* the job runs, so a suspend in the
+        // middle of one never replays it after a resume.
+        let head: u64 = vm.jobs_head
+        let jkind: u8 = vm.jobs[head].kind
+        let rkind: u8 = vm.jobs[head].reaction.kind
+        let is_reject: bool = vm.jobs[head].is_reject
+        let value: Slot = vm.jobs[head].value
+        if jkind == JOB_REACTION && rkind == REACT_COMB_ALL && !is_reject {
+            // One element of a still-open `Promise.all`: record the value and count the element
+            // down, then go straight to the next job. Nothing here settles, allocates or can run a
+            // collection, so the step needs neither a published job nor a collector root, and the
+            // last element (the only one that can settle the result) takes the general path below.
+            let aux: u32 = vm.jobs[head].reaction.aux_id
+            let idx: u32 = vm.jobs[head].reaction.aux_idx
+            if prom_comb_all_step(mut vm, aux, idx, value) {
+                prom_drop_head(mut vm)
+                continue
+            }
+        }
+        let on_f: Slot = vm.jobs[head].reaction.on_fulfill
+        let on_r: Slot = vm.jobs[head].reaction.on_reject
+        let child: i32 = vm.jobs[head].reaction.child_promise
+        let aux_id: u32 = vm.jobs[head].reaction.aux_id
+        let aux_idx: u32 = vm.jobs[head].reaction.aux_idx
+        let promise_id: u32 = vm.jobs[head].promise_id
+        let thenable: Slot = vm.jobs[head].thenable
+        let then_fn: Slot = vm.jobs[head].then_fn
+        prom_drop_head(mut vm)
+        if jkind == JOB_THENABLE {
+            // Adopting a thenable calls program code, so the thenable, its then and the promise
+            // being adopted stay reachable through the published job for a collection running
+            // inside that call; the call itself then works from registers.
+            vm.running_job.thenable = thenable
+            vm.running_job.then_fn = then_fn
+            vm.running_job.promise_id = promise_id
+            vm.has_running_job = true
+            prom_run_thenable(mut vm, promise_id, thenable, then_fn)
+            vm.has_running_job = false
+            continue
+        }
+        if rkind == REACT_AWAIT {
+            // An await reaction carries nothing but the coroutine id and the value it resumes with,
+            // so only that value needs a collector root: it is the one slot the resumption can
+            // reach neither on the stack (it is pushed only once the frame is rebuilt) nor in the
+            // exception register. The resumption reads its arguments from registers.
+            vm.running_job.value = value
+            vm.has_running_job = true
+            prom_run_await(mut vm, aux_id, is_reject, value)
+            vm.has_running_job = false
+            continue
+        }
+        // Publish the job as it leaves the queue: `has_running_job` keeps the derived promise, the
+        // handlers and the settled value reachable for a collector running inside the reaction
+        // callback. `prom_run_reaction` then works from the registers read above, never from this
+        // copy.
+        vm.running_job.reaction.kind = rkind
+        vm.running_job.reaction.on_fulfill = on_f
+        vm.running_job.reaction.on_reject = on_r
+        vm.running_job.reaction.child_promise = child
+        vm.running_job.reaction.aux_id = aux_id
+        vm.running_job.reaction.aux_idx = aux_idx
+        vm.running_job.is_reject = is_reject
+        vm.running_job.value = value
+        vm.running_job.promise_id = promise_id
         vm.has_running_job = true
-        prom_run_job(mut vm, job)
+        prom_run_reaction(mut vm, rkind, on_f, on_r, child, aux_id, aux_idx, is_reject, value)
         vm.has_running_job = false
     }
     prom_compact_jobs(mut vm)
+}
+
+/// Drops the job at the head of the queue: the head advances before the job runs (so a suspension
+/// in the middle of one never replays it) and the whole queue is released once it is empty.
+@inline
+fn prom_drop_head(mut vm: Vm) {
+    vm.jobs_head += 1u64
+    if vm.jobs_head >= vm.jobs.len() {
+        vm.jobs.clear()
+        vm.jobs_head = 0u64
+    }
 }
 
 /// Drops the consumed prefix of the queue after an early stop, keeping the jobs still to run.
@@ -886,24 +1229,15 @@ fn prom_compact_jobs(mut vm: Vm) {
     vm.jobs_head = 0u64
 }
 
-/// Runs one job: a thenable adoption or a settled-promise reaction.
-fn prom_run_job(mut vm: Vm, move job: Job) needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
-    if job.kind == JOB_THENABLE {
-        prom_run_thenable(mut vm, job)
-        return
-    }
-    prom_run_reaction(mut vm, job)
-}
-
 /// Calls a thenable's then with a resolve/reject pair; a synchronous throw rejects the promise being
-/// adopted unless the pair was already used.
-fn prom_run_thenable(mut vm: Vm, move job: Job) needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
-    let pid: u32 = job.promise_id
+/// adopted unless the pair was already used. The job's fields arrive as arguments (the drain read
+/// them out of the queue before publishing the job for the collector).
+fn prom_run_thenable(mut vm: Vm, pid: u32, thenable: Slot, then_fn: Slot) needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     let (resolve_fn, reject_fn): (Slot, Slot) = prom_make_resolver_pair(mut vm, pid)
     let call_args: Vec<Slot> = []
     call_args.push(resolve_fn)
     call_args.push(reject_fn)
-    let out: Option<Slot> = vm_call(mut vm, job.then_fn, job.thenable, call_args)
+    let out: Option<Slot> = vm_call(mut vm, then_fn, thenable, call_args)
     if vm.has_fatal { return }
     if out is .Some(_) { return }
     let err: Slot = vm.exception
@@ -913,16 +1247,11 @@ fn prom_run_thenable(mut vm: Vm, move job: Job) needs { PsHostAbi, std.sys.Clock
     prom_reject(mut vm, pid, err)
 }
 
-/// Runs one settled-promise reaction by kind.
-fn prom_run_reaction(mut vm: Vm, move job: Job) needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
-    let kind: u8 = job.reaction.kind
-    let on_f: Slot = job.reaction.on_fulfill
-    let on_r: Slot = job.reaction.on_reject
-    let child: i32 = job.reaction.child_promise
-    let aux_id: u32 = job.reaction.aux_id
-    let aux_idx: u32 = job.reaction.aux_idx
-    let is_reject: bool = job.is_reject
-    let value: Slot = job.value
+/// Runs one settled-promise reaction by kind. The job's fields arrive as arguments: the drain read
+/// them out of the queue into registers before it published the job, so nothing here reads them back
+/// out of `vm.running_job` (a load behind the store that published the job stalls on store-to-load
+/// forwarding), and a job the reaction enqueues cannot disturb a value that never lived in the queue.
+fn prom_run_reaction(mut vm: Vm, kind: u8, on_f: Slot, on_r: Slot, child: i32, aux_id: u32, aux_idx: u32, is_reject: bool, value: Slot) needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     if kind == REACT_AWAIT {
         prom_run_await(mut vm, aux_id, is_reject, value)
         return
@@ -950,9 +1279,7 @@ fn prom_run_then(mut vm: Vm, child: i32, on_f: Slot, on_r: Slot, is_reject: bool
         prom_forward(mut vm, child, is_reject, value)
         return
     }
-    let call_args: Vec<Slot> = []
-    call_args.push(value)
-    let out: Option<Slot> = vm_call(mut vm, handler, SLOT_UNDEF, call_args)
+    let out: Option<Slot> = vm_call1(mut vm, handler, SLOT_UNDEF, value)
     if vm.has_fatal { return }
     let fulfilled: bool = false
     let returned: Slot = SLOT_UNDEF
@@ -1032,6 +1359,29 @@ fn prom_comb_store(mut vm: Vm, at: u64, index: u32, value: Slot) {
     vm.heap.combinators[at].results[i] = value
 }
 
+/// One fulfilled element of a `Promise.all` that still has another element to go: store the value
+/// and count the element down.
+///
+/// `.true` means the whole reaction was handled here: it cannot settle the result promise, so it
+/// allocates nothing, can trigger no collection and needs no published job. `.false` leaves the
+/// combinator untouched and means the general path must run it (a done, rejected, out-of-range or
+/// last-element step, which may settle the result and copy the values out).
+@inline
+fn prom_comb_all_step(mut vm: Vm, aux: u32, index: u32, value: Slot) -> bool {
+    let at: u64 = aux.to_u64()
+    if at >= vm.heap.combinators.len() { return false }
+    if vm.heap.combinators[at].kind != PROM_COMB_ALL { return false }
+    if vm.heap.combinators[at].done { return false }
+    let left: u32 = vm.heap.combinators[at].remaining
+    if left <= 1u32 { return false }
+    let i: u64 = index.to_u64()
+    if i < vm.heap.combinators[at].results.len() {
+        vm.heap.combinators[at].results[i] = value
+    }
+    vm.heap.combinators[at].remaining = left - 1u32
+    true
+}
+
 /// REACT_COMB_*: records one element's settlement and settles the result promise when the
 /// combinator is decided.
 fn prom_run_comb(mut vm: Vm, kind: u8, aux: u32, index: u32, is_reject: bool, value: Slot) needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
@@ -1102,6 +1452,9 @@ fn prom_results_array(mut vm: Vm, aux: u32) -> Slot {
     let at: u64 = aux.to_u64()
     if at >= vm.heap.combinators.len() { return val_obj(id) }
     let count: u64 = vm.heap.combinators[at].results.len()
+    // The result array is exactly as long as the element list, so room for all of it is taken up
+    // front: filling 5000 slots from empty grows and copies the block a dozen times instead.
+    if count > 0u64 { vm.heap.arrays[payload].reserve(count) }
     let i: u64 = 0u64
     while i < count {
         let item: Slot = vm.heap.combinators[at].results[i]
@@ -1150,6 +1503,29 @@ fn prom_range_error(mut vm: Vm, message: str) -> Slot {
 
 // -- coroutine resumption -----------------------------------------------------------------
 
+/// Empties a coroutine's saved frame in place: the four buffers keep their capacity for the next
+/// suspension that reuses this coroutine (and for the next async call that takes the slot off
+/// `coro_free`), while every dead slot is reset so a frame that no longer exists keeps neither a
+/// local, an operand, a try region nor an upvalue alive for the collector.
+fn prom_release_saved(mut vm: Vm, ci: u64) {
+    // The four buffers keep their capacity for the next suspension that reuses this coroutine, so
+    // only their contents are dropped -- and only when they hold any. A frame emptied by the
+    // resumption that rebuilt it is emptied a second time when its coroutine is recycled, and that
+    // pass finds all four already empty, which is the common shape for an async body.
+    if vm.coroutines[ci].saved.locals.len() > 0u64 { vm.coroutines[ci].saved.locals.clear() }
+    if vm.coroutines[ci].saved.stack.len() > 0u64 { vm.coroutines[ci].saved.stack.clear() }
+    if vm.coroutines[ci].saved.handlers.len() > 0u64 { vm.coroutines[ci].saved.handlers.clear() }
+    if vm.coroutines[ci].saved.upvals.len() > 0u64 { vm.coroutines[ci].saved.upvals.clear() }
+    vm.coroutines[ci].saved.proto_id = 0u32
+    vm.coroutines[ci].saved.pc = 0u32
+    vm.coroutines[ci].saved.this_val = SLOT_UNDEF
+    vm.coroutines[ci].saved.callee_val = SLOT_UNDEF
+    vm.coroutines[ci].saved.args_obj = -1i32
+    vm.coroutines[ci].saved.yield_pc = 0u32
+    vm.coroutines[ci].saved.is_ctor = false
+    vm.coroutines[ci].saved.ctor_obj = SLOT_UNDEF
+}
+
 /// Puts coroutine coro_id's saved frame back on the VM and resumes it with value as the result of
 /// OP_AWAIT (or as the exception thrown at the await site).
 ///
@@ -1159,43 +1535,81 @@ fn prom_run_await(mut vm: Vm, coro_id: u32, is_reject: bool, value: Slot) needs 
     let ci: u64 = coro_id.to_u64()
     if ci >= vm.coroutines.len() { return }
     if vm.coroutines[ci].done { return }
-    let saved: SavedFrame = vm.coroutines[ci].saved.clone()
+    // The saved frame is read field by field and then released: cloning it would copy every local,
+    // every stack slot and every try region of the suspended frame a second time just to hand it to
+    // the VM, and leaving it in place would keep those buffers alive for the whole resumed run.
+    let saved_proto: u32 = vm.coroutines[ci].saved.proto_id
+    let saved_pc: u32 = vm.coroutines[ci].saved.pc
+    let saved_this: Slot = vm.coroutines[ci].saved.this_val
+    let saved_callee: Slot = vm.coroutines[ci].saved.callee_val
+    let saved_args_obj: i32 = vm.coroutines[ci].saved.args_obj
+    let saved_is_ctor: bool = vm.coroutines[ci].saved.is_ctor
+    let saved_ctor_obj: Slot = vm.coroutines[ci].saved.ctor_obj
     let is_program: bool = vm.coroutines[ci].is_program
     let base: u64 = vm.stack.len()
-    let local_count: u64 = saved.locals.len()
-    let i: u64 = 0u64
-    while i < local_count {
-        let local: Slot = saved.locals[i]
-        vm.stack.push(local)
-        i += 1u64
-    }
-    let stack_count: u64 = saved.stack.len()
-    i = 0u64
-    while i < stack_count {
-        let slot: Slot = saved.stack[i]
-        vm.stack.push(slot)
-        i += 1u64
+    let local_count: u64 = vm.coroutines[ci].saved.locals.len()
+    let stack_count: u64 = vm.coroutines[ci].saved.stack.len()
+    if local_count == 1u64 && stack_count == 0u64 {
+        // `async (i) => { await null; return i * 2 }` suspends with exactly one local and no operand,
+        // which is the frame a fan-out resumes thousands of times: one push, no loop, and no reserve
+        // (a push takes the room itself when the block has none, and the block a drain resumes into
+        // almost always has it). `Vec.reserve` is spare-capacity based, so it is the loop setup this
+        // saves here, not an allocation.
+        vm.stack.push(vm.coroutines[ci].saved.locals[0u64])
+    } else {
+        // Locals and operands land on the stack as one block, so their room is taken once instead of
+        // at every push (the extra slot is the awaited value, pushed below).
+        if local_count + stack_count > 0u64 {
+            vm.stack.reserve(local_count + stack_count + 1u64)
+        }
+        let i: u64 = 0u64
+        while i < local_count {
+            let local: Slot = vm.coroutines[ci].saved.locals[i]
+            vm.stack.push(local)
+            i += 1u64
+        }
+        // A frame suspended between statements usually has no operand of its own; skipping the loop
+        // outright keeps the empty case off the push path.
+        if stack_count > 0u64 {
+            i = 0u64
+            while i < stack_count {
+                let slot: Slot = vm.coroutines[ci].saved.stack[i]
+                vm.stack.push(slot)
+                i += 1u64
+            }
+        }
     }
     let frame_index: u64 = vm.frames.len()
     let handler_base: u64 = vm.handlers.len()
     let frame_kind: u8 = if is_program { FRAME_NORMAL } else { FRAME_ASYNC }
+    // The frame names its closure by index (the upvalue cells are looked up through it), so a resume
+    // never copies an upvalue vector into the frame.
+    let closure_idx: u32 = vm_closure_idx_of(vm, saved_callee)
     vm.frames.push(Frame {
-        proto_id: saved.proto_id,
-        pc: saved.pc,
+        proto_id: saved_proto,
+        pc: saved_pc,
         base: base.to_u32(),
-        upvals: saved.upvals.clone(),
+        closure_idx: closure_idx,
         hbase: handler_base.to_u32(),
-        this_val: saved.this_val,
-        callee_val: saved.callee_val,
+        this_val: saved_this,
+        callee_val: saved_callee,
         argc: 0u32,
-        args_obj: saved.args_obj,
+        args_obj: saved_args_obj,
         kind: frame_kind,
         aux_id: coro_id,
-        is_ctor: saved.is_ctor,
-        ctor_obj: saved.ctor_obj,
+        is_ctor: saved_is_ctor,
+        ctor_obj: saved_ctor_obj,
         is_base: is_program,
+        stack_drop: 0u32,
     })
-    prom_restore_handlers(mut vm, saved, frame_index, base, local_count + stack_count)
+    // A frame with no try region of its own (the common case) has nothing to move onto the new base.
+    if vm.coroutines[ci].saved.handlers.len() > 0u64 {
+        prom_restore_handlers(mut vm, ci, frame_index, base, local_count + stack_count)
+    }
+    // The saved frame is emptied in place, never replaced by a blank one: the VM has already copied
+    // every local and operand onto its own stack, and the four buffers keep their capacity for the
+    // next suspension of this coroutine instead of being dropped and allocated again.
+    prom_release_saved(mut vm, ci)
     vm.coroutines[ci].done = false
     if is_reject {
         prom_deliver_throw(mut vm, frame_index, value)
@@ -1212,12 +1626,13 @@ fn prom_run_await(mut vm: Vm, coro_id: u32, is_reject: bool, value: Slot) needs 
     prom_after_resume(mut vm, ci, frame_index, base, handler_base)
 }
 
-/// Re-pushes a saved frame's try regions with their stack pointers moved to the new frame base.
-fn prom_restore_handlers(mut vm: Vm, saved: SavedFrame, frame_index: u64, base: u64, frame_slots: u64) {
-    let count: u64 = saved.handlers.len()
+/// Re-pushes coroutine ci's saved try regions with their stack pointers moved to the new frame base.
+/// The saved frame is still in place here, so nothing is copied that the VM is about to rebuild.
+fn prom_restore_handlers(mut vm: Vm, ci: u64, frame_index: u64, base: u64, frame_slots: u64) {
+    let count: u64 = vm.coroutines[ci].saved.handlers.len()
     let i: u64 = 0u64
     while i < count {
-        let handler: Handler = saved.handlers[i]
+        let handler: Handler = vm.coroutines[ci].saved.handlers[i]
         let relative: u64 = if handler.sp.to_u64() > frame_slots { frame_slots } else { handler.sp.to_u64() }
         vm.handlers.push(Handler {
             pc: handler.pc,
@@ -1254,15 +1669,57 @@ fn prom_deliver_throw(mut vm: Vm, frame_index: u64, value: Slot) {
 }
 
 /// After a resumption: an exception that escaped the coroutine's frame rejects its promise (or the
-/// program, when the coroutine is the top-level body).
+/// program, when the coroutine is the top-level body); a coroutine whose body finished hands its
+/// slot back for the next async call.
 fn prom_after_resume(mut vm: Vm, ci: u64, frame_index: u64, base: u64, handler_base: u64) {
     if vm.has_fatal { return }
     if ci >= vm.coroutines.len() { return }
+    // A frame still on the VM means the coroutine suspended at another `await` (which rewrote its
+    // saved frame) or is still running: only a coroutine that came back with no frame at all is done.
     if vm.frames.len() > frame_index { return }
-    if !vm.has_exception { return }
-    let reason: Slot = vm.exception
-    vm.has_exception = false
-    prom_coro_escape(mut vm, ci, frame_index, base, handler_base, reason)
+    if vm.has_exception {
+        let reason: Slot = vm.exception
+        vm.has_exception = false
+        prom_coro_escape(mut vm, ci, frame_index, base, handler_base, reason)
+        return
+    }
+    prom_recycle_coro(mut vm, ci)
+}
+
+/// Hands a finished coroutine's slot to `vm.coro_free` so the next async call reuses it instead of
+/// growing `vm.coroutines` (and the snapshot) forever.
+///
+/// Only a coroutine whose promise already settled is finished for good: a body that returned a
+/// thenable keeps its promise pending while the adoption runs, and a body that suspended again is
+/// still waiting. The slot's saved frame is emptied, its `promise_id`/program flag are cleared so no
+/// later scan can mistake the empty slot for a real coroutine, and the index goes on `coro_free` for
+/// the next async call to pick up.
+fn prom_recycle_coro(mut vm: Vm, ci: u64) {
+    if ci == 0u64 { return }
+    if vm.coroutines[ci].is_program { return }
+    let pid: i32 = vm.coroutines[ci].promise_id
+    if pid >= 0i32 {
+        let payload: u64 = prom_payload(vm, pid.to_u32())
+        if payload < vm.heap.promises.len() {
+            if vm.heap.promises[payload].state == PROM_PENDING { return }
+        }
+    }
+    // Neither the job queue nor the free list is scanned here. An async body suspends at one await
+    // at a time, and this runs only from the resumption of that await's own job, which was dequeued
+    // before it ran: a body that awaits again saves a new frame (so prom_after_resume never calls
+    // this at all) and a body that finishes has no waiter left. Scanning either list made a fan-out
+    // of N coroutines pay N^2/2 job inspections -- the single largest cost of Promise.all over
+    // thousands of awaits.
+    //
+    // A slot that already handed its promise back is the one way this can be entered twice for the
+    // same index (a second escape after the first recycled it); promise_id is -1 exactly then, and
+    // re-pushing it would let two async calls share one coroutine.
+    if vm.coroutines[ci].promise_id < 0i32 { return }
+    prom_release_saved(mut vm, ci)
+    vm.coroutines[ci].promise_id = -1i32
+    vm.coroutines[ci].is_program = false
+    vm.coroutines[ci].done = true
+    vm.coro_free.push(ci.to_u32())
 }
 
 /// Unwinds the restored frame and rejects what the coroutine stands for.
@@ -1291,7 +1748,9 @@ fn prom_coro_escape(mut vm: Vm, ci: u64, frame_index: u64, base: u64, handler_ba
         vm.program_result = reason
         vm.exception = reason
         vm.has_exception = true
+        return
     }
+    prom_recycle_coro(mut vm, ci)
 }
 
 // -- unhandled rejections -----------------------------------------------------------------

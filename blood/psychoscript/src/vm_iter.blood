@@ -7,7 +7,10 @@
 /// never drains its source ahead of the caller and never observes a callback it did not ask for.
 /// Generators are a saved `SavedFrame` in `GenObj`: resuming puts the frame back on `vm.frames`,
 /// hands the body its request as a `(value, kind)` pair on the operand stack, and runs
-/// `vm_resume_loop` until the body yields, returns or throws.
+/// `vm_resume_loop` until the body yields, returns or throws. The slots of that saved frame are
+/// copied straight out of the generator (a `vec[i]` place is a view, so nothing is cloned) and a
+/// generator no one has tampered with is stepped without a `next` call or a `{ value, done }`
+/// result at all (`iter_gen_can_direct_step`, `iter_gen_step`).
 ///
 /// Cross-module convention with `vm.blood` (the only other writer of `GenObj`/`SavedFrame`):
 /// `OP_YIELD` saves the generator frame, sets `GenObj.state = GEN_SUSPENDED_YIELD` and leaves the
@@ -124,11 +127,6 @@ priv fn iter_is_builtin_native(vm: Vm, s: Slot) -> bool {
     iter_is_kind(vm, s, KIND_NATIVE)
 }
 
-/// A fresh plain object with `Object.prototype`.
-priv fn iter_new_object(mut vm: Vm) -> u32 {
-    heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.object_proto.to_i32(), 0u32)
-}
-
 /// A fresh empty array with `Array.prototype`.
 priv fn iter_new_array(mut vm: Vm) -> u32 {
     heap_alloc_array(mut vm.heap, vm.protos.array_proto.to_i32())
@@ -154,10 +152,12 @@ priv fn iter_array_get(vm: Vm, oid: u32, i: u64) -> Slot {
 
 /// The iteration result `{ value, done }`. Both properties are always present; `undefined` values
 /// simply disappear from `JSON.stringify`, as ECMAScript does.
+///
+/// One arena slot and no property scan: `heap_alloc_iter_result` builds the object with both
+/// properties already in place, instead of two `obj_define_prop` calls that each look a key up.
 fn iter_make_result(mut vm: Vm, val: Slot, done: bool) -> Slot {
-    let oid: u32 = iter_new_object(mut vm)
-    obj_define_prop(mut vm.heap, oid, ATOM_VALUE, false, val, PROP_DEFAULT)
-    obj_define_prop(mut vm.heap, oid, ATOM_DONE, false, val_bool(done), PROP_DEFAULT)
+    let proto: u32 = vm.protos.object_proto
+    let oid: u32 = heap_alloc_iter_result(mut vm.heap, proto, ATOM_VALUE, val, ATOM_DONE, done)
     val_obj(oid)
 }
 
@@ -376,8 +376,9 @@ fn iter_get_async(mut vm: Vm, iterable: Slot) -> Option<Slot> needs { PsHostAbi,
 
 /// One step of an iterator record: `(value, done)`, or `None` when `next` threw.
 ///
-/// Built-in cursors answer from their arena without allocating a result object; every other
-/// iterator goes through its own `next` method, reads `value` and `done`, and is left untouched.
+/// Built-in cursors answer from their arena without allocating a result object; so does an
+/// untouched generator, which is resumed straight into its body. Every other iterator goes
+/// through its own `next` method, reads `value` and `done`, and is left untouched.
 fn iter_next(mut vm: Vm, iter: Slot, send_val: Slot) -> Option<(Slot, bool)> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     if val_is_obj(iter) {
         let id: u32 = val_as_id(iter)
@@ -386,6 +387,11 @@ fn iter_next(mut vm: Vm, iter: Slot, send_val: Slot) -> Option<(Slot, bool)> nee
         }
         if iter_is_afs(vm, iter) {
             return iter_afs_step_sync(mut vm, id, send_val)
+        }
+        // A sync generator nothing has been defined on: step the body directly and hand the
+        // caller the raw pair. No `@@next` lookup, no `{ value, done }`, no call frame.
+        if iter_gen_can_direct_step(vm, iter) {
+            return iter_gen_step(mut vm, id, send_val)
         }
         if iter_is_kind(vm, iter, KIND_ASYNC_GENERATOR) {
             return iter_async_gen_step(mut vm, id, send_val)
@@ -398,8 +404,7 @@ fn iter_next(mut vm: Vm, iter: Slot, send_val: Slot) -> Option<(Slot, bool)> nee
         vm_throw_type(mut vm, "Iterator next must be a function.")
         return .None
     }
-    let call_args: Vec<Slot> = [send_val]
-    let got: Option<Slot> = vm_call(mut vm, fn_slot, iter, call_args)
+    let got: Option<Slot> = vm_call1(mut vm, fn_slot, iter, send_val)
     if got is .None { return .None }
     let res: Slot = if got is .Some(s) { s } else { SLOT_UNDEF }
     // An async iterator's next() answers a promise. One that already settled -- an async function
@@ -440,18 +445,10 @@ priv fn iter_afs_step_sync(mut vm: Vm, oid: u32, send_val: Slot) -> Option<(Slot
 }
 
 /// One step of an async generator driven by a `for await` loop: the body runs synchronously as a
-/// generator does, and the loop's own `await` waits for the yielded value.
+/// generator does, and the loop's own `await` waits for the yielded value. The raw pair comes
+/// straight from the body, so no `{ value, done }` is built only to be read back here.
 priv fn iter_async_gen_step(mut vm: Vm, gid: u32, send_val: Slot) -> Option<(Slot, bool)> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
-    let res: Slot = iter_gen_resume(mut vm, gid, ITER_REQ_NEXT, send_val)
-    if vm.has_exception { return .None }
-    if !val_is_obj(res) { return .Some((SLOT_UNDEF, true)) }
-    let value: Option<Slot> = ops_get_prop(mut vm, res, ATOM_VALUE, false)
-    if value is .None { return .None }
-    let done: Option<Slot> = ops_get_prop(mut vm, res, ATOM_DONE, false)
-    if done is .None { return .None }
-    let v: Slot = if value is .Some(x) { x } else { SLOT_UNDEF }
-    let d: Slot = if done is .Some(x) { x } else { SLOT_UNDEF }
-    .Some((v, ops_truthy(vm, d)))
+    iter_gen_step_kind(mut vm, gid, ITER_REQ_NEXT, send_val)
 }
 
 /// Settles the iteration-result promise `pid` with `{ value, done }` once `value` itself has
@@ -1288,20 +1285,224 @@ priv fn iter_async_gen_call(mut vm: Vm, gid: Option<u32>, req_kind: u8, arg: Slo
         return val_obj(pid)
     }
     let id: u32 = if gid is .Some(x) { x } else { 0u32 }
-    let res: Slot = iter_gen_resume(mut vm, id, req_kind, arg)
+    let step: Option<(Slot, bool)> = iter_gen_step_kind(mut vm, id, req_kind, arg)
     if vm.has_exception {
         let err: Slot = vm.exception
         vm.has_exception = false
         prom_reject(mut vm, pid, err)
         return val_obj(pid)
     }
-    let value: Option<Slot> = ops_get_prop(mut vm, res, ATOM_VALUE, false)
-    let done: Option<Slot> = ops_get_prop(mut vm, res, ATOM_DONE, false)
-    if value is .None || done is .None { return val_obj(pid) }
-    let v: Slot = if value is .Some(x) { x } else { SLOT_UNDEF }
-    let d: Slot = if done is .Some(x) { x } else { SLOT_UNDEF }
-    iter_settle_awaited_record(mut vm, pid, v, ops_truthy(vm, d))
+    if step is .None { return val_obj(pid) }
+    let (v, d): (Slot, bool) = if step is .Some(pair) { pair } else { (SLOT_UNDEF, true) }
+    iter_settle_awaited_record(mut vm, pid, v, d)
     val_obj(pid)
+}
+
+/// Whether a single `next` on `iter` may run the generator body itself, with no `next` lookup,
+/// no `{ value, done }` result and no call: the value is a sync generator that nothing has been
+/// defined on (so `next` cannot be shadowed), that still inherits from `Generator.prototype`,
+/// and whose `next` there is still the built-in method as a data property.
+///
+/// Replacing `next` anywhere, adding an own property to the instance, moving the prototype or
+/// wrapping the generator in a proxy all answer `false`, so the slow path runs the real method and
+/// user-visible behaviour is unchanged. `vm_ops` can gate a direct `OP_ITER_STEP` on this same
+/// test and then call `iter_gen_step` for the pair.
+///
+/// The built-in check is one load, not a walk: `vm_init_builtins` records the index of `next` on
+/// `Generator.prototype` (`gen_next_idx`) and the exact slot the built-in method holds
+/// (`gen_next_slot`), so the hot `for..of` step compares that one `Prop` against both. The linear
+/// scan runs only when the index is unknown (`0xffff_ffff`, e.g. a heap restored from a snapshot
+/// that did not re-populate it), so both routes answer the same and a restore can never make it
+/// answer `true` for a `next` that was replaced.
+@inline
+fn iter_gen_can_direct_step(vm: Vm, iter: Slot) -> bool {
+    if !val_is_obj(iter) { return false }
+    let gid: u32 = val_as_id(iter)
+    // The kind is settled first: a plain object, an array, an async generator and a dead object all
+    // answer here, so the hot `for..of` step never reaches a property list for any of them.
+    if gid.to_u64() >= vm.heap.objs.len() { return false }
+    if !vm.heap.objs[gid.to_u64()].alive { return false }
+    if vm.heap.objs[gid.to_u64()].kind != KIND_GENERATOR { return false }
+    // Any own property at all may be (or may later become) a `next`, so the instance must be bare.
+    if vm.heap.objs[gid.to_u64()].props.len() != 0u64 { return false }
+    let proto: i32 = vm.heap.objs[gid.to_u64()].proto
+    if proto < 0i32 { return false }
+    if proto.to_u32() != vm.protos.gen_proto { return false }
+    let gen_proto: u32 = vm.protos.gen_proto
+    let gp: u64 = gen_proto.to_u64()
+    if gp >= vm.heap.objs.len() { return false }
+    if !vm.heap.objs[gp].alive { return false }
+    // `Generator.prototype.next` must still be the built-in method itself, as a data property: an
+    // accessor or a replacement function needs the real call.
+    //
+    // The recorded slot answers in constant time: the index `vm_init_builtins` saw `next` at, and
+    // the exact slot the built-in method was given. Both must still line up, because anything that
+    // moved the property (a delete, a redefinition, a prototype swap) makes the loop's `next`
+    // potentially somebody else's, and then only the slow path may run. A miss at the recorded
+    // index is answered `false` rather than re-scanned: a false answer costs a real `next` call,
+    // never a wrong step.
+    if vm.gen_next_idx != 0xffff_ffffu32 {
+        let idx: u64 = vm.gen_next_idx.to_u64()
+        if idx >= vm.heap.objs[gp].props.len() { return false }
+        let p: Prop = vm.heap.objs[gp].props[idx]
+        if p.is_sym || p.key != ATOM_NEXT { return false }
+        if (p.flags & PROP_ACCESSOR) != 0u8 { return false }
+        return p.val.raw == vm.gen_next_slot.raw
+    }
+    let pn: u64 = vm.heap.objs[gp].props.len()
+    let pi: u64 = 0u64
+    while pi < pn {
+        let p: Prop = vm.heap.objs[gp].props[pi]
+        if !p.is_sym && p.key == ATOM_NEXT {
+            if (p.flags & PROP_ACCESSOR) != 0u8 { return false }
+            if !val_is_obj(p.val) { return false }
+            let fid: u32 = val_as_id(p.val)
+            if fid.to_u64() >= vm.heap.objs.len() { return false }
+            if !vm.heap.objs[fid.to_u64()].alive { return false }
+            if vm.heap.objs[fid.to_u64()].kind != KIND_NATIVE { return false }
+            let np: u64 = vm.heap.objs[fid.to_u64()].payload.to_u64()
+            if np >= vm.heap.natives.len() { return false }
+            return vm.heap.natives[np].native_id == ITER_NATIVE_GEN_NEXT
+        }
+        pi += 1u64
+    }
+    false
+}
+
+/// [`iter_gen_can_direct_step`] for a `for..of` loop: leaves the generator's frame on `vm.frames`
+/// so its body runs in the caller's own exec loop, with no `next` call, no `{ value, done }`, no
+/// `SavedFrame` copy and no second `vm_exec_loop`.
+///
+/// `1` means the frame was pushed: it is a `FRAME_GEN_ITER` (`vm.blood`'s `3`) frame whose base is
+/// the stack length on entry, whose locals and operands were pushed straight out of `GenObj.saved`
+/// a slot at a time (so the generator's own copy is never cloned), whose `exit_pc` is parked in
+/// `vm.gen_resumer_exit[gi]`, and whose generator is now `GEN_EXECUTING`. The caller sets
+/// `frame_dirty` and stays in the same loop: `vm.blood` pops that frame at `OP_YIELD`, trims the
+/// stack back to the base, pushes the yielded value and continues, and at `OP_RETURN` trims the
+/// stack and parks `pc` on `exit_pc`. `2` means the generator had already finished, so the caller
+/// only has to jump to `exit_pc`. `0` means this generator is not one the inline path may run (not
+/// a bare sync generator, already running, async, past its call-depth limit, or carrying saved
+/// handlers), and the ordinary `iter_next` path answers instead.
+///
+/// A generator parked on a plain `yield` resumes one instruction past it, with `undefined` pushed
+/// as the yield's result -- or with nothing pushed at all when that `yield` is a whole statement
+/// and the `OP_POP` right after it would drop the result anyway. Re-dispatching `OP_YIELD` so it
+/// pops a `(arg, kind)` pair only to push the arg back, and then dispatching the `OP_POP` that
+/// discards it, is two opcode fetches and five stack operations per step that cannot change
+/// anything. The shortcut is skipped for `OP_YIELD_STAR`, which parks on its own instruction with
+/// the same `VM_YIELD_MARK` but resumes by reading the request pair to forward to its delegate.
+@inline
+fn iter_gen_enter_inline(mut vm: Vm, iter: Slot, exit_pc: u32) -> u8 {
+    if !iter_gen_can_direct_step(vm, iter) { return 0u8 }
+    let gid: u32 = val_as_id(iter)
+    let gi: u64 = vm.heap.objs[gid.to_u64()].payload.to_u64()
+    if gi >= vm.heap.generators.len() { return 0u8 }
+    let state: u8 = vm.heap.generators[gi].state
+    // A finished generator is stepped for free: the loop only jumps to its exit.
+    if state == GEN_COMPLETED { return 2u8 }
+    // Re-entering a running generator is the slow path's TypeError, never a frame push.
+    if state == GEN_EXECUTING { return 0u8 }
+    // An async generator answers promises, which this path does not build.
+    if vm.heap.generators[gi].is_async { return 0u8 }
+    // A generator suspended inside a `try` keeps its handlers on `SavedFrame.handlers`; those are
+    // restored frame-relative only by `iter_gen_step_kind`, so it stays on that path.
+    if vm.heap.generators[gi].saved.handlers.len() > 0u64 { return 0u8 }
+    if vm.frames.len() > VM_MAX_CALL_DEPTH { return 0u8 }
+
+    // Every generator the loop has stepped once already has its exit slot, so the steady state is
+    // one compare here and no loop.
+    if gi >= vm.gen_resumer_exit.len() {
+        let need: u64 = gi + 1u64
+        while vm.gen_resumer_exit.len() < need {
+            vm.gen_resumer_exit.push(0u32)
+        }
+    }
+    vm.gen_resumer_exit[gi] = exit_pc
+
+    let proto_id: u32 = vm.heap.generators[gi].saved.proto_id
+    let pc: u32 = vm.heap.generators[gi].saved.pc
+    let cpid: u64 = proto_id.to_u64()
+    let clen: u64 = 0u64
+    if cpid < vm.program.protos.len() {
+        clen = vm.program.protos[cpid].code.len()
+    }
+    // Is `pc` the plain `yield` this generator is parked on? `OP_YIELD_STAR` parks on its own
+    // instruction with the same mark, so the opcode -- not the mark alone -- decides. Both lookups
+    // are bounds-checked once here, and the `OP_POP` test below rides on the same `clen`.
+    let at_yield: bool = false
+    if state == GEN_SUSPENDED_YIELD && vm.heap.generators[gi].saved.yield_pc == VM_YIELD_MARK {
+        if pc.to_u64() < clen && vm.program.protos[cpid].code[pc.to_u64()].op == OP_YIELD {
+            at_yield = true
+        }
+    }
+
+    let n_locals: u64 = vm.heap.generators[gi].saved.locals.len()
+    let n_stack: u64 = vm.heap.generators[gi].saved.stack.len()
+    let base: u64 = vm.stack.len()
+    let li: u64 = 0u64
+    while li < n_locals {
+        let local: Slot = vm.heap.generators[gi].saved.locals[li]
+        vm.stack.push(local)
+        li += 1u64
+    }
+    let si: u64 = 0u64
+    while si < n_stack {
+        let item: Slot = vm.heap.generators[gi].saved.stack[si]
+        vm.stack.push(item)
+        si += 1u64
+    }
+    let resume_pc: u32 = pc
+    if at_yield {
+        // The yield already ran: its frame is saved and its value went to the loop. All this resume
+        // owes the body is the sent value as the yield's result, and `OP_ITER_STEP` sends nothing
+        // but `undefined`.
+        vm.heap.generators[gi].saved.yield_pc = 0u32
+        let after: u32 = pc + 1u32
+        resume_pc = after
+        let next_at: u64 = after.to_u64()
+        if next_at < clen && vm.program.protos[cpid].code[next_at].op == OP_POP {
+            // `yield` used as a whole statement: the result is discarded at once, so pushing it and
+            // dispatching the pop would be pure loss. Resume on the far side of the `OP_POP`.
+            resume_pc = after + 1u32
+        } else {
+            vm.stack.push(SLOT_UNDEF)
+        }
+    } else {
+        // The request pair `iter_gen_step_kind` would leave: `OP_ITER_STEP` only ever sends `next`
+        // with `undefined`, and `OP_GEN_START` (start), the resumed `OP_YIELD` (yield) or the
+        // resumed `OP_YIELD_STAR` (delegate) pops it back.
+        vm.stack.push(SLOT_UNDEF)
+        vm.stack.push(val_u32(ITER_REQ_NEXT.to_u32()))
+    }
+
+    let this_val: Slot = vm.heap.generators[gi].saved.this_val
+    let callee_val: Slot = vm.heap.generators[gi].saved.callee_val
+    let args_obj: i32 = vm.heap.generators[gi].saved.args_obj
+    let is_ctor: bool = vm.heap.generators[gi].saved.is_ctor
+    let ctor_obj: Slot = vm.heap.generators[gi].saved.ctor_obj
+    let closure_idx: u32 = vm_closure_idx_of(vm, callee_val)
+    let hbase: u64 = vm.handlers.len()
+    // `is_base: false` keeps the caller in `vm_exec_loop` instead of letting a `vm_resume_loop`
+    // call return; the frame is popped by the yield/return handling in `vm.blood`.
+    vm.frames.push(Frame {
+        proto_id: proto_id,
+        pc: resume_pc,
+        base: base.to_u32(),
+        closure_idx: closure_idx,
+        hbase: hbase.to_u32(),
+        this_val: this_val,
+        callee_val: callee_val,
+        argc: 0u32,
+        args_obj: args_obj,
+        kind: 3u8,
+        aux_id: gid,
+        is_ctor: is_ctor,
+        ctor_obj: ctor_obj,
+        is_base: false,
+        stack_drop: 0u32,
+    })
+    vm.heap.generators[gi].state = GEN_EXECUTING
+    1u8
 }
 
 /// Resumes generator `gen_obj_id` with one request.
@@ -1311,19 +1512,42 @@ priv fn iter_async_gen_call(mut vm: Vm, gid: Option<u32>, req_kind: u8, arg: Slo
 /// request as `(arg, kind)` on its operand stack, and `vm_resume_loop` runs until the body yields
 /// (`{value, false}`) or finishes (`{value, true}` or a propagated throw).
 fn iter_gen_resume(mut vm: Vm, gen_obj_id: u32, req_kind: u8, arg: Slot) -> Slot needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    let step: Option<(Slot, bool)> = iter_gen_step_kind(mut vm, gen_obj_id, req_kind, arg)
+    if step is .None { return SLOT_UNDEF }
+    let (v, d): (Slot, bool) = if step is .Some(pair) { pair } else { (SLOT_UNDEF, true) }
+    iter_make_result(mut vm, v, d)
+}
+
+/// One raw `next` of generator `gid`: the value the body yielded (or returned) and whether it
+/// finished. `None` means a throw was raised and left on the VM.
+///
+/// Nothing is allocated and nothing is looked up: a direct step costs the frame restore and the
+/// body itself.
+fn iter_gen_step(mut vm: Vm, gid: u32, send_val: Slot) -> Option<(Slot, bool)> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    iter_gen_step_kind(mut vm, gid, ITER_REQ_NEXT, send_val)
+}
+
+/// [`iter_gen_step`] for any request kind: `next`, `return` or `throw`.
+///
+/// The saved frame is read where it lies instead of being cloned. A `vec[i]` place is a view, so
+/// its `SavedFrame` cannot be moved out, and `.clone()` would copy every local, operand and
+/// handler twice; every one of those slots is `copy`, so they are pushed onto `vm.stack` one at a
+/// time and the generator's own copy stays untouched until the body saves a fresh frame on its
+/// next yield, exactly as it did when a clone was made.
+priv fn iter_gen_step_kind(mut vm: Vm, gen_obj_id: u32, req_kind: u8, arg: Slot) -> Option<(Slot, bool)> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     if gen_obj_id.to_u64() >= vm.heap.objs.len() {
         vm_throw_type(mut vm, "Generator is not a generator object.")
-        return SLOT_UNDEF
+        return .None
     }
     let gi: u64 = vm.heap.objs[gen_obj_id.to_u64()].payload.to_u64()
     if gi >= vm.heap.generators.len() {
         vm_throw_type(mut vm, "Generator is not a generator object.")
-        return SLOT_UNDEF
+        return .None
     }
     let state: u8 = vm.heap.generators[gi].state
     if state == GEN_EXECUTING {
         vm_throw_type(mut vm, "Generator is already running.")
-        return SLOT_UNDEF
+        return .None
     }
     if state == GEN_SUSPENDED_START && req_kind != ITER_REQ_NEXT {
         vm.heap.generators[gi].state = GEN_COMPLETED
@@ -1331,16 +1555,38 @@ fn iter_gen_resume(mut vm: Vm, gen_obj_id: u32, req_kind: u8, arg: Slot) -> Slot
     if vm.heap.generators[gi].state == GEN_COMPLETED {
         if req_kind == ITER_REQ_THROW {
             vm_throw(mut vm, arg)
-            return SLOT_UNDEF
+            return .None
         }
         let v: Slot = if req_kind == ITER_REQ_RETURN { arg } else { SLOT_UNDEF }
-        return iter_make_result(mut vm, v, true)
+        return .Some((v, true))
     }
 
-    let saved: SavedFrame = vm.heap.generators[gi].saved.clone()
+    let n_locals: u64 = vm.heap.generators[gi].saved.locals.len()
+    let n_stack: u64 = vm.heap.generators[gi].saved.stack.len()
+    let proto_id: u32 = vm.heap.generators[gi].saved.proto_id
+    let pc: u32 = vm.heap.generators[gi].saved.pc
+    let this_val: Slot = vm.heap.generators[gi].saved.this_val
+    let callee_val: Slot = vm.heap.generators[gi].saved.callee_val
+    let args_obj: i32 = vm.heap.generators[gi].saved.args_obj
+    let is_ctor: bool = vm.heap.generators[gi].saved.is_ctor
+    let ctor_obj: Slot = vm.heap.generators[gi].saved.ctor_obj
+    // The frame names the closure it runs instead of holding a copy of its upvalue list: the
+    // generator's `callee` is that closure, and its arena index is all the frame keeps.
+    let closure_idx: u32 = vm_closure_idx_of(vm, callee_val)
+
     let base: u64 = vm.stack.len()
-    for local in saved.locals { vm.stack.push(local) }
-    for item in saved.stack { vm.stack.push(item) }
+    let li: u64 = 0u64
+    while li < n_locals {
+        let local: Slot = vm.heap.generators[gi].saved.locals[li]
+        vm.stack.push(local)
+        li += 1u64
+    }
+    let si: u64 = 0u64
+    while si < n_stack {
+        let item: Slot = vm.heap.generators[gi].saved.stack[si]
+        vm.stack.push(item)
+        si += 1u64
+    }
     vm.stack.push(arg)
     vm.stack.push(val_u32(req_kind.to_u32()))
 
@@ -1349,11 +1595,14 @@ fn iter_gen_resume(mut vm: Vm, gen_obj_id: u32, req_kind: u8, arg: Slot) -> Slot
     // A handler's saved `sp` is relative to the frame, so it must land inside this frame's slots;
     // a restored one may name anything at all. Clamping it here (as `prom_restore_handlers` does)
     // keeps `sp + base` inside a `u32` and leaves every unwinding cut inside the stack.
-    let frame_slots: u64 = saved.locals.len() + saved.stack.len()
-    for h in saved.handlers {
+    let frame_slots: u64 = n_locals + n_stack
+    let nh: u64 = vm.heap.generators[gi].saved.handlers.len()
+    let hi: u64 = 0u64
+    while hi < nh {
+        let h: Handler = vm.heap.generators[gi].saved.handlers[hi]
         let want: u64 = h.sp.to_u64()
-        let relative: u64 = if want > frame_slots { frame_slots } else { want }
-        let absolute: u64 = gc_add_saturating(base, relative)
+        let rel: u64 = if want > frame_slots { frame_slots } else { want }
+        let absolute: u64 = gc_add_saturating(base, rel)
         let sp: u64 = if absolute > std.u32.MAX.to_u64() { std.u32.MAX.to_u64() } else { absolute }
         vm.handlers.push(Handler {
             pc: h.pc,
@@ -1361,25 +1610,36 @@ fn iter_gen_resume(mut vm: Vm, gen_obj_id: u32, req_kind: u8, arg: Slot) -> Slot
             is_finally: h.is_finally,
             frame_idx: fbase.to_u32(),
         })
+        hi += 1u64
     }
     vm.frames.push(Frame {
-        proto_id: saved.proto_id,
-        pc: saved.pc,
+        proto_id: proto_id,
+        pc: pc,
         base: base.to_u32(),
-        upvals: saved.upvals.clone(),
+        closure_idx: closure_idx,
         hbase: hbase.to_u32(),
-        this_val: saved.this_val,
-        callee_val: saved.callee_val,
+        this_val: this_val,
+        callee_val: callee_val,
         argc: 0u32,
-        args_obj: saved.args_obj,
+        args_obj: args_obj,
         kind: FRAME_GENERATOR,
         aux_id: gen_obj_id,
-        is_ctor: saved.is_ctor,
-        ctor_obj: saved.ctor_obj,
+        is_ctor: is_ctor,
+        ctor_obj: ctor_obj,
         is_base: true,
+        stack_drop: 0u32,
     })
+    if vm.native_depth >= VM_MAX_NATIVE_DEPTH {
+        if vm.frames.len() > fbase { vm.frames.truncate(fbase) }
+        if vm.handlers.len() > hbase { vm.handlers.truncate(hbase) }
+        vm.stack.truncate(base)
+        vm_throw_range(mut vm, "Maximum call stack size exceeded")
+        return .None
+    }
     vm.heap.generators[gi].state = GEN_EXECUTING
+    vm.native_depth += 1u32
     vm_resume_loop(mut vm)
+    if vm.native_depth > 0u32 { vm.native_depth -= 1u32 }
 
     // A yield or a return leaves nothing of the body on the VM; a host suspension keeps it.
     if !vm.suspended {
@@ -1388,14 +1648,14 @@ fn iter_gen_resume(mut vm: Vm, gen_obj_id: u32, req_kind: u8, arg: Slot) -> Slot
     }
     if vm.has_exception {
         vm.heap.generators[gi].state = GEN_COMPLETED
-        return SLOT_UNDEF
+        return .None
     }
     let out: Slot = vm.program_result
     if vm.heap.generators[gi].state == GEN_SUSPENDED_YIELD {
-        return iter_make_result(mut vm, out, false)
+        return .Some((out, false))
     }
     vm.heap.generators[gi].state = GEN_COMPLETED
-    iter_make_result(mut vm, out, true)
+    .Some((out, true))
 }
 
 // -- async-from-sync iterator --------------------------------------------------------------

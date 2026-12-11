@@ -43,6 +43,15 @@ const OPS_CYCLE_DEPTH: u32 = 512u32
 /// A kind byte for "no such object".
 const OPS_KIND_NONE: u8 = 255u8
 
+/// An inline cache slot that names no property: a site whose read or write has not resolved yet,
+/// or whose last receiver was not an ordinary object. Written by the VM when it sizes the cache.
+const OPS_IC_EMPTY: u32 = 0xFFFF_FFFFu32
+
+/// The largest magnitude an f64 holds as an exact integer, 2^53 - 1. A modulo whose operands both
+/// stay inside it takes the integer remainder, which is the same number fmod returns but without
+/// the libm call.
+const OPS_MOD_EXACT_MAX: f64 = 9007199254740991.0f64
+
 // -- value description --------------------------------------------------------------------
 
 /// The display form of a well-known symbol: the only symbols a program can make are these four.
@@ -66,6 +75,7 @@ fn ops_key_text(vm: Vm, key: u32, is_sym: bool) -> str {
 }
 
 /// Whether object kind `kind` is callable.
+@inline
 fn ops_is_callable_kind(kind: u8) -> bool {
     kind == KIND_CLOSURE || kind == KIND_NATIVE || kind == KIND_BOUND
 }
@@ -79,6 +89,7 @@ fn ops_is_opaque_kind(kind: u8) -> bool {
 }
 
 /// Whether object `id` names a live object.
+@inline
 fn ops_obj_live(vm: Vm, id: u32) -> bool {
     let at: u64 = id.to_u64()
     if at >= vm.heap.objs.len() { return false }
@@ -86,6 +97,7 @@ fn ops_obj_live(vm: Vm, id: u32) -> bool {
 }
 
 /// The kind of object `id`, or OPS_KIND_NONE for a dead or absent one.
+@inline
 fn ops_obj_kind(vm: Vm, id: u32) -> u8 {
     if !ops_obj_live(vm, id) { return OPS_KIND_NONE }
     vm.heap.objs[id.to_u64()].kind
@@ -502,7 +514,12 @@ fn ops_get_from(mut vm: Vm, start: i32, recv: Slot, key: u32, is_sym: bool) -> O
         if exotic is .Some(v) { return .Some(v) }
         if vm.has_exception { return .None }
         let own: Option<Prop> = obj_get_own(vm.heap, cid, key, is_sym)
-        if own is .Some(prop) { return ops_prop_read(mut vm, prop, recv) }
+        if own is .Some(prop) {
+            // A data property is the answer itself, exactly what ops_prop_read answers for it;
+            // only an accessor has to call its getter.
+            if (prop.flags & PROP_ACCESSOR) == 0u8 { return .Some(prop.val) }
+            return ops_prop_read(mut vm, prop, recv)
+        }
         cur = vm.heap.objs[cid.to_u64()].proto
     }
     .Some(SLOT_UNDEF)
@@ -585,6 +602,77 @@ fn ops_get_elem(mut vm: Vm, obj: Slot, key: Slot) -> Option<Slot> needs { PsHost
         }
     }
     ops_get_prop(mut vm, obj, k.key, false)
+}
+
+// -- a property read through its site's inline cache ----------------------------------------
+
+/// [[Get]] for a named property through the site's inline cache. A site that already resolved an
+/// own data property of this ordinary object answers from the cached index: one key compare and
+/// one index, with no prototype walk and no table probe. An array's or typed array's `length`
+/// answers from its own storage, exactly as the exotic read does. Everything else - a miss, an
+/// accessor, a dead object, another kind of object or a primitive receiver - takes
+/// `ops_get_prop`, so the cache can only ever cost a compare, never change an answer.
+///
+/// The ordinary-object check comes first, before the `length` test: most sites read a named
+/// property of a plain object, and an ordinary object keeps `length` in its own property table
+/// like any other key, so the key compare and the symbol test are dead work for it.
+fn ops_get_prop_ic(mut vm: Vm, target: Slot, key: u32, is_sym: bool, site: u32) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    if !val_is_obj(target) { return ops_get_prop(mut vm, target, key, is_sym) }
+    let id: u32 = val_as_id(target)
+    let at: u64 = id.to_u64()
+    if at >= vm.heap.objs.len() { return ops_get_prop(mut vm, target, key, is_sym) }
+    if !vm.heap.objs[at].alive { return ops_get_prop(mut vm, target, key, is_sym) }
+    let kind: u8 = vm.heap.objs[at].kind
+    if kind == KIND_ORDINARY {
+        let s: u64 = site.to_u64()
+        if s < vm.ic.len() {
+            let n: u64 = vm.heap.objs[at].props.len()
+            let hint: u32 = vm.ic[s]
+            if hint != OPS_IC_EMPTY {
+                let h: u64 = hint.to_u64()
+                if h < n {
+                    let p: Prop = vm.heap.objs[at].props[h]
+                    if p.key == key && p.is_sym == is_sym {
+                        if (p.flags & PROP_ACCESSOR) == 0u8 { return .Some(p.val) }
+                        // The hint names the property but an accessor has to run: the slow path does it.
+                        return ops_get_prop(mut vm, target, key, is_sym)
+                    }
+                }
+            }
+            // A miss on the hint is a miss on the site, not on the object: resolve the own property
+            // once and remember where it was. An accessor is left to the slow path, which runs it.
+            let idx: i64 = obj_find_prop(vm.heap.objs[at], key, is_sym)
+            if idx >= 0i64 {
+                let pi: u64 = idx.to_u64()
+                let p: Prop = vm.heap.objs[at].props[pi]
+                if (p.flags & PROP_ACCESSOR) == 0u8 {
+                    vm.ic[s] = pi.to_u32()
+                    return .Some(p.val)
+                }
+            }
+        }
+        return ops_get_prop(mut vm, target, key, is_sym)
+    }
+    if !is_sym && key == ATOM_LENGTH {
+        if kind == KIND_ARRAY {
+            // A sparse array keeps its length as an own property, so the ordinary path owns it.
+            if (vm.heap.objs[at].flags & OBJ_SPARSE) != 0u8 { return ops_get_prop(mut vm, target, key, is_sym) }
+            let store: u64 = vm.heap.objs[at].payload.to_u64()
+            if store >= vm.heap.arrays.len() { return .Some(val_num(0.0)) }
+            return .Some(val_num(vm.heap.arrays[store].len().to_f64()))
+        }
+        if kind == KIND_TYPED_VIEW {
+            // The view record is one payload hop away; asking ops_typed_view would repeat the kind
+            // test and the liveness load this function has already done.
+            let p: u64 = vm.heap.objs[at].payload.to_u64()
+            if p < vm.heap.typed_views.len() {
+                let v: TypedViewObj = vm.heap.typed_views[p]
+                if v.elem_kind != ELEM_DATA_VIEW { return .Some(val_num(v.elem_len.to_f64())) }
+            }
+            return ops_get_prop(mut vm, target, key, is_sym)
+        }
+    }
+    ops_get_prop(mut vm, target, key, is_sym)
 }
 
 // -- conversions --------------------------------------------------------------------------
@@ -848,6 +936,7 @@ fn ops_to_object(mut vm: Vm, s: Slot) -> Option<u32> {
 }
 
 /// ToBoolean: false for undefined, null, false, +0, -0, NaN, the empty string and 0n.
+@inline
 fn ops_truthy(vm: Vm, s: Slot) -> bool {
     if val_is_undef(s) || val_is_null(s) { return false }
     if val_is_bool(s) { return val_as_bool(s) }
@@ -881,6 +970,7 @@ fn ops_typeof(mut vm: Vm, s: Slot) -> u32 {
 }
 
 /// Whether a value can be called.
+@inline
 fn ops_is_callable(vm: Vm, s: Slot) -> bool {
     if !val_is_obj(s) { return false }
     ops_is_callable_kind(ops_obj_kind(vm, val_as_id(s)))
@@ -907,6 +997,16 @@ fn ops_big_zero(b: BigIntVal) -> bool {
 
 /// `a op b` for `-`, `*`, `/`, `%` and `**`, on numbers or on a matching pair of BigInts.
 fn ops_arith(mut vm: Vm, a: Slot, b: Slot, op: u8) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    // Two numbers need neither ToPrimitive nor ToNumeric: each is already the primitive and the
+    // numeric it converts to, and a number is neither opaque nor a symbol nor a BigInt, so the
+    // three guarded steps below answer here with one test each.
+    if val_is_num(a) && val_is_num(b) {
+        let dx: f64 = val_as_num(a)
+        let dy: f64 = val_as_num(b)
+        if op == OP_SUB { return .Some(val_num(dx - dy)) }
+        if op == OP_MUL { return .Some(val_num(dx * dy)) }
+        if op == OP_DIV { return .Some(val_num(dx / dy)) }
+    }
     let pa: Option<Slot> = ops_to_primitive(mut vm, a, HINT_NUMBER)
     if pa is .None { return .None }
     let pb: Option<Slot> = ops_to_primitive(mut vm, b, HINT_NUMBER)
@@ -959,12 +1059,28 @@ fn ops_arith(mut vm: Vm, a: Slot, b: Slot, op: u8) -> Option<Slot> needs { PsHos
     if op == OP_SUB { return .Some(val_num(fx - fy)) }
     if op == OP_MUL { return .Some(val_num(fx * fy)) }
     if op == OP_DIV { return .Some(val_num(fx / fy)) }
-    if op == OP_MOD { return .Some(val_num(fx % fy)) }
+    if op == OP_MOD {
+        // Both operands non-negative, positive and exact integers inside 2^53 - 1: the machine's
+        // integer remainder is the very number fmod computes, and `a % b` with `a >= 0` is never
+        // -0.0. Every other shape (a fraction, a huge magnitude, -0.0, a negative divisor, NaN or
+        // an infinity) keeps fmod, which alone gets the sign and the edge cases right.
+        if fx >= 0.0 && fy > 0.0 && fx <= OPS_MOD_EXACT_MAX && fy <= OPS_MOD_EXACT_MAX && !val_is_neg_zero(fx) {
+            let ia: u64 = fx.to_u64()
+            let ib: u64 = fy.to_u64()
+            if ia.to_f64() == fx && ib.to_f64() == fy {
+                return .Some(val_num((ia % ib).to_f64()))
+            }
+        }
+        return .Some(val_num(fx % fy))
+    }
     .Some(val_num(fx.pow(fy)))
 }
 
 /// The `+` operator: string concatenation when either primitive is a string, otherwise addition.
 fn ops_add(mut vm: Vm, a: Slot, b: Slot) -> Option<Slot> needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    // Two numbers add here: ToPrimitive of a number is the number itself and neither is a string,
+    // a symbol, an opaque value or a BigInt, so no conversion and no concatenation is involved.
+    if val_is_num(a) && val_is_num(b) { return .Some(val_num(val_as_num(a) + val_as_num(b))) }
     let pa: Option<Slot> = ops_to_primitive(mut vm, a, HINT_DEFAULT)
     if pa is .None { return .None }
     let pb: Option<Slot> = ops_to_primitive(mut vm, b, HINT_DEFAULT)
@@ -1534,6 +1650,72 @@ fn ops_set_prop(mut vm: Vm, obj: Slot, key: u32, is_sym: bool, val: Slot) -> boo
     ops_set_on(mut vm, id, kind, obj, key, is_sym, val)
 }
 
+/// [[Set]] for a named property through the site's inline cache: an existing own writable data
+/// property of an ordinary object is written in place, which is the write `ops_set_own` performs
+/// for the same property, without resolving the key again. A missing property, an accessor, a
+/// read-only property, a frozen object, any other kind of object and a primitive receiver all take
+/// `ops_set_prop`, so the cache never changes which write happens or which failure is reported.
+///
+/// `strict` is the site's strictness: a refused write is a TypeError on every path this VM has,
+/// so `ops_set_prop` reports it and the flag needs no branch of its own.
+fn ops_set_prop_ic(mut vm: Vm, target: Slot, key: u32, is_sym: bool, val: Slot, strict: bool, site: u32) -> bool needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
+    let _ = strict
+    if !val_is_obj(target) { return ops_set_prop(mut vm, target, key, is_sym, val) }
+    let id: u32 = val_as_id(target)
+    if !ops_obj_live(vm, id) { return ops_set_prop(mut vm, target, key, is_sym, val) }
+    let at: u64 = id.to_u64()
+    if vm.heap.objs[at].kind != KIND_ORDINARY { return ops_set_prop(mut vm, target, key, is_sym, val) }
+    if (vm.heap.objs[at].flags & OBJ_FROZEN) != 0u8 { return ops_set_prop(mut vm, target, key, is_sym, val) }
+    let s: u64 = site.to_u64()
+    if s < vm.ic.len() {
+        let n: u64 = vm.heap.objs[at].props.len()
+        let hint: u32 = vm.ic[s]
+        if hint != OPS_IC_EMPTY {
+            let h: u64 = hint.to_u64()
+            if h < n {
+                let p: Prop = vm.heap.objs[at].props[h]
+                if p.key == key && p.is_sym == is_sym {
+                    // The hint names the property; only a plain writable data property is written
+                    // here. A read-only one or an accessor is the slow path's decision to make.
+                    if (p.flags & (PROP_WRIT | PROP_ACCESSOR)) != PROP_WRIT {
+                        return ops_set_prop(mut vm, target, key, is_sym, val)
+                    }
+                    if val_is_obj(val) {
+                        if ops_check_cycle(mut vm, target, val, "Object assignment result") { return false }
+                    }
+                    vm.heap.objs[at].props[h] = Prop {
+                        key: p.key,
+                        is_sym: p.is_sym,
+                        flags: p.flags,
+                        val: val,
+                    }
+                    return true
+                }
+            }
+        }
+        // The hint missed, so find the own property once and keep its index for the next write.
+        let idx: i64 = obj_find_prop(vm.heap.objs[at], key, is_sym)
+        if idx >= 0i64 {
+            let pi: u64 = idx.to_u64()
+            let p: Prop = vm.heap.objs[at].props[pi]
+            if (p.flags & (PROP_WRIT | PROP_ACCESSOR)) == PROP_WRIT {
+                if val_is_obj(val) {
+                    if ops_check_cycle(mut vm, target, val, "Object assignment result") { return false }
+                }
+                vm.ic[s] = pi.to_u32()
+                vm.heap.objs[at].props[pi] = Prop {
+                    key: p.key,
+                    is_sym: p.is_sym,
+                    flags: p.flags,
+                    val: val,
+                }
+                return true
+            }
+        }
+    }
+    ops_set_prop(mut vm, target, key, is_sym, val)
+}
+
 /// [[Set]] for a computed key.
 fn ops_set_elem(mut vm: Vm, obj: Slot, key: Slot, val: Slot) -> bool needs { PsHostAbi, std.sys.Clock, std.sys.Time } {
     if val_is_nullish(obj) {
@@ -1961,6 +2143,7 @@ fn ops_fn_length(vm: Vm, s: Slot) -> u64 {
 ///
 /// The number test is IEEE equality, not SameValueZero: `NaN === NaN` is false and `0 === -0` is
 /// true. SameValueZero, which treats NaN as equal to itself, is Map/Set key equality alone.
+@inline
 fn ops_strict_eq(vm: Vm, a: Slot, b: Slot) -> bool {
     if val_is_num(a) && val_is_num(b) { return val_as_num(a) == val_as_num(b) }
     if val_is_str(a) && val_is_str(b) { return str_eq(vm.strs, val_as_id(a), val_as_id(b)) }
